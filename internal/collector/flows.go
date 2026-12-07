@@ -85,7 +85,11 @@ func (c *Collector) Flows(now time.Time) []Flow {
 				f.Down += float64(v[1]) * k
 			}
 		}
-		w.tracker.Conns(func(d tally.Dims) { at(d).Open++ })
+		// The counters of a kernel that counts by outbound are no
+		// connections that idle.
+		if !w.status.Aggregate {
+			w.tracker.Conns(func(d tally.Dims) { at(d).Open++ })
+		}
 	}
 	out := make([]Flow, 0, len(sum))
 	for _, f := range sum {
