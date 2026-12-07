@@ -143,6 +143,85 @@ func BenchmarkStoreQueries(b *testing.B) {
 			}
 		}
 	})
+
+	// The questions above are answered from what the store kept of them
+	// after the first time. The same questions follow twice more, so that
+	// what the database itself takes is measured too.
+	queries := []struct {
+		name string
+		ask  func() error
+	}{
+		{"Span", func() error { _, _, err := st.Span(); return err }},
+		{"Sources", func() error { _, err := st.Sources(); return err }},
+		{"TotalsToday", func() error { _, err := st.Totals(fToday); return err }},
+		{"Totals30d", func() error { _, err := st.Totals(f30); return err }},
+		{"SeriesDays30d", func() error { _, err := st.Series(f30, false); return err }},
+		{"SeriesHours30d", func() error { _, err := st.Series(f30, true); return err }},
+		{"TopDomain30d", func() error { _, err := st.Top(f30, DimDomain, 100); return err }},
+		{"TopNode30d", func() error { _, err := st.Top(f30, DimNode, 100); return err }},
+		{"SeriesOf60Domains30d", func() error { _, err := st.SeriesOf(f30, DimDomain, domains, false); return err }},
+		{"LinksGroupNode30d", func() error { _, err := st.Links(f30, DimGroup, DimNode, 0); return err }},
+	}
+
+	// Cold: nothing is kept from one question to the next, so each is read
+	// from the database in full.
+	for _, q := range queries {
+		b.Run("Cold/"+q.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				forgetAll(st)
+				if err := q.ask(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+
+	// Refresh: what the window does every few seconds while traffic comes
+	// in. A row is written to this hour, then the question is asked again:
+	// the write forgets what was kept of today, and leaves the days before
+	// it. Write is the write alone, to take off the others. The store is
+	// told the time the ledger was made for, so that its today is today.
+	forgetAll(st)
+	st.cache.pastLine, st.cache.today = 0, daySpan{}
+	st.now = func() time.Time { return now }
+	defer func() { st.now = time.Now }()
+	hour := now.Truncate(time.Hour).Unix()
+	fresh := tally.Ledger{{Hour: hour, Dims: tally.Dims{
+		Kind: tally.Proxy, Host: "cdn0.site-000.example.com", Domain: "site-000.example.com",
+		Node: "香港 01 [2x]", Group: "🚀 节点选择", Rule: "RuleSet(proxy)", Process: "chrome.exe",
+	}}: {Upload: 512, Download: 4096, Conns: 1}}
+	refresh := append([]struct {
+		name string
+		ask  func() error
+	}{{"Write", func() error { return nil }}}, queries...)
+	for _, q := range refresh {
+		b.Run("Refresh/"+q.name, func(b *testing.B) {
+			if err := q.ask(); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := st.Write(`pipe:Sparkle\mihomo`, fresh); err != nil {
+					b.Fatal(err)
+				}
+				if err := q.ask(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// forgetAll makes the store forget all it kept of the traffic, as one just
+// opened has: the answers, the time of the first traffic and the sources.
+func forgetAll(st *Store) {
+	c := &st.cache
+	c.mu.Lock()
+	c.entries, c.bytes = nil, 0
+	c.spanKnown, c.sourcesKnown = false, false
+	c.mu.Unlock()
 }
 
 func BenchmarkStoreWrite200(b *testing.B) {
