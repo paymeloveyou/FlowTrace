@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,37 @@ type shell struct {
 	// own is false when the data is elsewhere than its usual place, as in
 	// a trial run: the system's settings are then left alone.
 	own bool
+	// lean is whether the icon is all that shows, and the heap is kept
+	// close to what is live (trayGC); windowGC is the percent the process
+	// had before, which the window gets back.
+	lean     bool
+	windowGC int
+}
+
+// trayGC is the garbage collector's percent while the window is closed:
+// the heap grows a quarter past what is live before it is collected, not
+// twice as large, as little is made then.
+const trayGC = 25
+
+// setLean keeps the heap lean while the window is closed, and gives it
+// its usual room while it shows.
+func (s *shell) setLean(on bool) {
+	switch {
+	case on && !s.lean:
+		s.windowGC = debug.SetGCPercent(trayGC)
+	case !on && s.lean:
+		debug.SetGCPercent(s.windowGC)
+	}
+	s.lean = on
+}
+
+// forget drops what the window showed, to be read again when it opens:
+// the answer, the rows listed, the live flow and the rows in view.
+func (a *app) forget() {
+	a.data = data{}
+	a.list = listing{}
+	a.live = liveState{}
+	a.inView, a.inViewKey = nil, ""
 }
 
 func main() {
@@ -97,6 +129,10 @@ func main() {
 			fn()
 			if s.win != nil {
 				s.win.Invalidate()
+			} else {
+				// An answer that came once the window closed is kept for
+				// no one.
+				s.app.forget()
 			}
 		})
 	}
@@ -184,6 +220,8 @@ func (s *shell) ready(hidden bool) {
 	// Started with the session, it stays in the notification area.
 	if s.tray == nil || !(hidden || mygo.App.WasOpenedAtLogin()) {
 		s.open()
+	} else {
+		s.setLean(true)
 	}
 }
 
@@ -198,6 +236,7 @@ func (s *shell) open() {
 		s.win.Focus()
 		return
 	}
+	s.setLean(false)
 	s.win = mygo.NewWindow(mygo.WindowOptions{
 		Title:     "FlowTrace",
 		Width:     1060,
@@ -240,9 +279,14 @@ func (s *shell) open() {
 			s.win = nil
 		}
 		// What the window's frames allocated goes back to the system, so
-		// that the icon alone weighs what it did before the window opened.
-		s.app.data = data{}
+		// that the icon alone weighs what it did before the window opened:
+		// what it showed, the answers the store kept and the pages its
+		// connections read. The store is asked off the main thread, as it
+		// may wait for the collector's writes.
+		s.app.forget()
+		s.setLean(true)
 		go func() {
+			s.st.ShrinkMemory()
 			time.Sleep(time.Second)
 			releaseMemory()
 		}()
@@ -275,26 +319,58 @@ func (s *shell) menu() {
 	s.tray.PopUpMenu()
 }
 
-// tooltips keeps the icon's tooltip at today's traffic and the rate now.
+// tooltips keeps the icon's tooltip at today's traffic and the rate now,
+// telling the icon only what changed.
 func (s *shell) tooltips() {
+	p := &tipper{gen: s.st.Gen, totals: s.st.Totals, status: s.col.Status}
 	for {
-		var lines []string
-		today := midnight(time.Now())
-		if t, err := s.st.Totals(store.Filter{From: today, To: today.AddDate(0, 0, 1)}); err == nil {
-			lines = append(lines, "今日 "+formatBytes(t.All().Bytes()))
+		if tip, changed := p.next(time.Now()); changed {
+			mygo.RunOnMain(func() { s.tray.SetToolTip(tip) })
 		}
-		connected := false
-		for _, st := range s.col.Status() {
-			if st.Connected {
-				connected = true
-				lines = append(lines, fmt.Sprintf("%s  ↓ %s  ↑ %s", st.Name, formatRate(st.DownRate), formatRate(st.UpRate)))
-			}
-		}
-		if !connected {
-			lines = append(lines, "等待内核运行…")
-		}
-		tip := appName + "\n" + strings.Join(lines, "\n")
-		mygo.RunOnMain(func() { s.tray.SetToolTip(tip) })
 		time.Sleep(5 * time.Second)
 	}
+}
+
+// tipper makes the icon's tooltip. Today's traffic is read again only once
+// the store was written to (gen) or the day changed: the icon alone asks
+// nothing of the database while nothing moves.
+type tipper struct {
+	gen    func() uint64
+	totals func(store.Filter) (store.Totals, error)
+	status func() []collector.Status
+
+	day   time.Time    // the day read last
+	at    uint64       // the store's writes then
+	read  bool         // whether it was read
+	total store.Totals // what that day carried
+	tip   string       // the tooltip made last
+}
+
+// next is the tooltip at now, and whether it is another than the last.
+func (p *tipper) next(now time.Time) (tip string, changed bool) {
+	var lines []string
+	today := midnight(now)
+	// The writes are counted first: one made while the day is read is read
+	// the next time.
+	if g := p.gen(); !p.read || g != p.at || !today.Equal(p.day) {
+		t, err := p.totals(store.Filter{From: today, To: today.AddDate(0, 0, 1)})
+		p.day, p.at, p.read, p.total = today, g, err == nil, t
+	}
+	if p.read {
+		lines = append(lines, "今日 "+formatBytes(p.total.All().Bytes()))
+	}
+	connected := false
+	for _, st := range p.status() {
+		if st.Connected {
+			connected = true
+			lines = append(lines, fmt.Sprintf("%s  ↓ %s  ↑ %s", st.Name, formatRate(st.DownRate), formatRate(st.UpRate)))
+		}
+	}
+	if !connected {
+		lines = append(lines, "等待内核运行…")
+	}
+	tip = appName + "\n" + strings.Join(lines, "\n")
+	changed = tip != p.tip
+	p.tip = tip
+	return tip, changed
 }

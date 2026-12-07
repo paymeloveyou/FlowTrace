@@ -116,8 +116,8 @@ docker compose -f $RemoteCompose logs --tail 50 $svc
         New-Item -ItemType Directory -Force -Path (Split-Path $outExe) | Out-Null
         Push-Location $RepoRoot
         try {
-            Write-Host "Building flowtally.exe..."
-            go build -o $outExe .
+            Write-Host "Building flowtally.exe (stripped)..."
+            go build -ldflags="-s -w" -o $outExe .
             if ($LASTEXITCODE -ne 0) { throw "go build failed" }
         } finally {
             Pop-Location

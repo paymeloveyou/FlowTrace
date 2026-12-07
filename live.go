@@ -175,6 +175,15 @@ type liveState struct {
 	phase   map[liveBandKey]float32
 	painted time.Time
 	stops   []ui.GradientStop // of a light, kept from one to the next
+	// links are the bands of each stage by their ends, filled again at
+	// each build: the view is built at every frame while cards glide.
+	links [2]map[[2]*liveNode]*liveLink
+	// curves are the curves of the bands lit in the last paint, by where
+	// they run, and curvesNext those of the paint under way: a band that
+	// stays where it is is measured once, not at every paint. spare are
+	// curves of bands no longer painted, to be measured anew.
+	curves, curvesNext map[[4]float32]*liveCurve
+	spare              []*liveCurve
 	// paints is how many times the lights were painted, and fps the frames
 	// a second they asked for the last time: for tests, whose window paints
 	// at each refresh.
@@ -498,10 +507,13 @@ func (a *app) flowLive(c *ui.Context) {
 
 			// The bands between them, and which of them the pointer's name
 			// is on the way of.
-			var links [2]map[[2]*liveNode]*liveLink
-			for i := range links {
-				links[i] = map[[2]*liveNode]*liveLink{}
+			for i := range s.links {
+				if s.links[i] == nil {
+					s.links[i] = map[[2]*liveNode]*liveLink{}
+				}
+				clear(s.links[i])
 			}
+			links := s.links
 			over := at
 			for _, f := range s.flows {
 				// No way to its node is known of what is counted by outbound.
@@ -575,6 +587,7 @@ func (a *app) flowLive(c *ui.Context) {
 						p.AnimationFrameRate(fps)
 						s.fps = fps
 					}
+					s.paintedCurves()
 				})
 				overCol, overName := -1, ""
 				for i := range cols {
@@ -812,7 +825,7 @@ func (a *app) liveBand(p *ui.Painter, l *look, stage int, k *liveLink, x0, x1, t
 	path.MoveTo(x0, y0)
 	path.CubeTo(mid, y0, mid, y1, x1, y1)
 	path.Cap(ui.ButtCap)
-	curve := newLiveCurve(x0, y0, x1, y1)
+	curve := a.live.curve(x0, y0, x1, y1)
 	for j := range n {
 		at := phase + float32(j)/float32(n)
 		at -= float32(math.Floor(float64(at)))
@@ -885,6 +898,47 @@ func newLiveCurve(x0, y0, x1, y1 float32) liveCurve {
 		c.at[i] /= max(length, 1e-6)
 	}
 	return c
+}
+
+// liveCurvesMax is how many curves of bands a paint keeps for the next.
+const liveCurvesMax = 256
+
+// curve is the curve of a band from (x0, y0) to (x1, y1), for the paint
+// under way: the one of the last paint while the band stays there, else
+// measured anew. It is the paint's to read until the paint ends.
+func (s *liveState) curve(x0, y0, x1, y1 float32) *liveCurve {
+	key := [4]float32{x0, y0, x1, y1}
+	if c := s.curvesNext[key]; c != nil {
+		return c
+	}
+	c := s.curves[key]
+	if c == nil {
+		if n := len(s.spare); n > 0 {
+			c, s.spare = s.spare[n-1], s.spare[:n-1]
+		} else {
+			c = new(liveCurve)
+		}
+		*c = newLiveCurve(x0, y0, x1, y1)
+	}
+	if s.curvesNext == nil {
+		s.curvesNext = make(map[[4]float32]*liveCurve, 32)
+	}
+	if len(s.curvesNext) < liveCurvesMax {
+		s.curvesNext[key] = c
+	}
+	return c
+}
+
+// paintedCurves ends a paint: the curves of its bands are kept for the
+// next, and those of the bands it did not paint are spare.
+func (s *liveState) paintedCurves() {
+	for key, c := range s.curves {
+		if s.curvesNext[key] != c {
+			s.spare = append(s.spare, c)
+		}
+	}
+	clear(s.curves)
+	s.curves, s.curvesNext = s.curvesNext, s.curves
 }
 
 // xAt is the x of the curve at a fraction of its length.
