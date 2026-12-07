@@ -1,0 +1,7 @@
+/build/
+/.mygo/
+mygo_windows_*.syso
+*.exe
+*.db
+*.db-shm
+*.db-wal
