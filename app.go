@@ -80,6 +80,7 @@ type backend interface {
 	Flush() error
 	Status() []collector.Status
 	Live(now time.Time) []collector.Rate
+	Flows(now time.Time) []collector.Flow
 	Manual() []collector.Manual
 	SetManual([]collector.Manual)
 	ProcessTracking() bool
@@ -142,6 +143,8 @@ type app struct {
 	// The forms things show in, and what of them the store keeps.
 	form      forms
 	formSaved string
+	// The flow of this moment, from frame to frame.
+	live liveState
 
 	// What the settings page edits.
 	newAddr, newSecret string
@@ -156,6 +159,9 @@ type app struct {
 	calm     bool
 	drawn    float32
 	drawnKey string
+	// minimized is whether the window is: nothing of it shows, so nothing
+	// runs on in it. Restored, it is drawn again.
+	minimized bool
 
 	// What the pointer was over in the charts in the last frame, which
 	// headings above a chart say: the chart is built after them.
@@ -222,9 +228,14 @@ type overviewData struct {
 	average    [24]int64
 	hasAverage bool
 
-	domains      []store.Row // the domains with the most traffic
-	otherDomains int64       // the bytes of the rest
-	domainCount  int
+	// The domains with the most traffic, up to mapDomains of them; the
+	// traffic of the rest, proxied and not, and how many have such; how
+	// many domains there are; and the lines of the first few.
+	domains     []store.Row
+	domainRest  [2]int64
+	domainRestN [2]int
+	domainCount int
+	domainSpark map[string][]int64
 
 	nodes, groups         []store.Row
 	nodeSpark, groupSpark map[string][]int64
@@ -671,10 +682,15 @@ func (r request) overview(note func(error)) overviewData {
 	note(err)
 	ov.domainCount = len(domains)
 	for i, row := range domains {
-		if i < treemapCells {
+		if i < mapDomains {
 			ov.domains = append(ov.domains, row)
-		} else {
-			ov.otherDomains += row.Bytes()
+			continue
+		}
+		for k, n := range [2]int64{row.Proxied, row.Bytes() - row.Proxied} {
+			if n > 0 {
+				ov.domainRest[k] += n
+				ov.domainRestN[k]++
+			}
 		}
 	}
 
@@ -687,6 +703,7 @@ func (r request) overview(note func(error)) overviewData {
 		note(err)
 		return m
 	}
+	ov.domainSpark = spark(store.DimDomain, ov.domains[:min(len(ov.domains), sparkDomains)])
 	ov.nodes, err = r.st.Top(f, store.DimNode, 5)
 	note(err)
 	ov.nodeSpark = spark(store.DimNode, ov.nodes)
@@ -696,8 +713,16 @@ func (r request) overview(note func(error)) overviewData {
 	return ov
 }
 
-// treemapCells is how many domains the treemap shows apart.
-const treemapCells = 9
+const (
+	// mapDomains is how many domains the overview's treemap is given: it
+	// shows apart those large enough to read.
+	mapDomains = 40
+	// listDomains is how many its list shows apart.
+	listDomains = 9
+	// sparkDomains is how many have the line of their traffic read: the
+	// treemap's largest tiles show it.
+	sparkDomains = 6
+)
 
 // The history shows up to 53 weeks, and the 12 months.
 const historyWeeks = 53
@@ -742,6 +767,8 @@ type listing struct {
 	// What the rows found add up to.
 	total   store.Amount
 	proxied int64
+	// The rows as the tiles of a treemap, once it is shown.
+	tiles *mapData
 }
 
 // listed is the listing of what the ranking shows now.

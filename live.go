@@ -1,0 +1,734 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"flowtally/internal/collector"
+	"flowtally/internal/store"
+	"flowtally/internal/tally"
+)
+
+// The flow, live, answers "where is it going now": what the connections
+// open at this moment ask for on the left, the policy groups their rules
+// chose in the middle, the nodes those leave by on the right, and between
+// them bands as thick as the traffic of the last seconds, along which
+// lights run while traffic does. Nothing of it is read from the store: it
+// is the kernels' connections, as the collector last saw them.
+
+const (
+	flowLive  = iota // what moves now
+	flowTotal        // what moved over a period
+)
+
+var flowViewNames = []string{"实时", "累计"}
+
+// liveCols are the stages a connection passes, left to right.
+var liveCols = [3]store.Dim{store.DimDomain, store.DimGroup, store.DimNode}
+
+const (
+	// liveEvery is how often the collector is asked what moves.
+	liveEvery = 500 * time.Millisecond
+	// liveLinger is how long a name stays after its last connection
+	// closed, so that a short one is seen.
+	liveLinger = 3 * time.Second
+	// liveRest is the name of the names of a stage that have no place of
+	// their own, as one.
+	liveRest = "\x00rest"
+
+	liveCardH = 44
+	livePitch = liveCardH + 8
+	liveHead  = 22 // the stages' names, above their cards
+	liveRows  = 4  // how many of the busiest connections are listed
+
+	// liveFull is the rate, in bytes a second, at which a band is as thick
+	// as a card has room for, until a name carries more: a trickle is thin
+	// also when nothing else moves.
+	liveFull = 128 << 10
+	// liveFrames is how many frames a second the lights run at.
+	liveFrames = 30
+)
+
+// liveNode is a name of a stage, with what it carries now.
+type liveNode struct {
+	name     string
+	up, down float64 // bytes a second
+	proxied  float64 // of them, through a proxy
+	open     int     // connections open
+	openProx int     // of them, through a proxy
+	names    int     // how many names it stands for, when it is the rest
+	// score is its rate evened out over seconds: its place goes by it, so
+	// that the cards do not change places with every burst.
+	score float64
+	seen  time.Time // when it last carried something or had a connection
+	// y is where its card is, gliding to its place; placed, that it has
+	// been somewhere yet.
+	y      float32
+	placed bool
+	place  int // its place in its column, or -1 among the rest
+	// order is where it stood among all the names of its stage: it keeps
+	// that until another carries clearly more.
+	order int
+}
+
+func (n *liveNode) rate() float64 { return n.up + n.down }
+
+// proxy is whether most of it goes through a proxy: its color.
+func (n *liveNode) proxy() bool {
+	if r := n.rate(); r > 0 {
+		return 2*n.proxied >= r
+	}
+	return 2*n.openProx >= n.open && n.openProx > 0
+}
+
+// liveLink is the traffic between a name of a stage and one of the next.
+type liveLink struct {
+	from, to      *liveNode
+	rate, proxied float64
+	open          int
+	y0, y1, h     float32 // where its band leaves and arrives, and how thick
+	lit           bool    // of what the pointer is over
+}
+
+// liveState is the live flow from frame to frame.
+type liveState struct {
+	asked time.Time // when the collector was last asked
+	frame time.Time // of the last frame, for what moves
+	flows []collector.Flow
+	nodes [3]map[string]*liveNode
+	// phase is how far the lights of each band have run, by the stage and
+	// the names of its ends: kept, so that they run on as the bands change.
+	phase map[string]float32
+	// What the pointer is over: a stage and a name of it, or -1.
+	overCol  int
+	overName string
+
+	up, down     float64
+	open, active int
+}
+
+// readLive asks the collector what moves, when it was last asked a while
+// ago, and brings the names of the stages up to it.
+func (a *app) readLive(now time.Time) {
+	s := &a.live
+	if s.phase == nil {
+		s.phase = map[string]float32{}
+		s.overCol = -1
+	}
+	since := now.Sub(s.asked)
+	if !s.asked.IsZero() && since >= 0 && since < liveEvery {
+		return
+	}
+	s.asked = now
+	s.flows = s.flows[:0]
+	for _, f := range a.col.Flows(a.now()) {
+		// What is booked to no one went no way that is known.
+		if f.Kind != tally.Unattributed {
+			s.flows = append(s.flows, f)
+		}
+	}
+	for i := range s.nodes {
+		if s.nodes[i] == nil {
+			s.nodes[i] = map[string]*liveNode{}
+		}
+		for _, n := range s.nodes[i] {
+			n.up, n.down, n.proxied, n.open, n.openProx = 0, 0, 0, 0, 0
+		}
+	}
+	s.up, s.down, s.open, s.active = 0, 0, 0, 0
+	for _, f := range s.flows {
+		proxied := f.Kind == tally.Proxy
+		for i, name := range [3]string{f.Domain, f.Group, f.Node} {
+			n := s.nodes[i][name]
+			if n == nil {
+				n = &liveNode{name: name, place: -1, order: math.MaxInt}
+				s.nodes[i][name] = n
+			}
+			n.up += f.Up
+			n.down += f.Down
+			n.open += f.Open
+			if proxied {
+				n.proxied += f.Up + f.Down
+				n.openProx += f.Open
+			}
+		}
+		s.up += f.Up
+		s.down += f.Down
+		s.open += f.Open
+		if f.Up+f.Down > 0 {
+			s.active += max(f.Open, 1)
+		}
+	}
+	// A rate counts for half as much every two seconds.
+	keep := 0.0
+	if since > 0 && since < time.Minute {
+		keep = math.Pow(0.5, since.Seconds()/2)
+	}
+	for i := range s.nodes {
+		for name, n := range s.nodes[i] {
+			n.score = n.score*keep + n.rate()*(1-keep)
+			if n.rate() > 0 || n.open > 0 {
+				n.seen = now
+			} else if now.Sub(n.seen) > liveLinger {
+				delete(s.nodes[i], name)
+			}
+		}
+	}
+}
+
+// liveColumn gives the names of a stage their places: the busiest first,
+// in as many places as there are, the last of them for the rest as one
+// when there are more names than places. It returns those with a place,
+// in their order.
+func (s *liveState) liveColumn(col, places int) []*liveNode {
+	all := make([]*liveNode, 0, len(s.nodes[col]))
+	for _, n := range s.nodes[col] {
+		all = append(all, n)
+	}
+	// As they stood, the new ones after them by what they carry.
+	sort.Slice(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		switch {
+		case a.order != b.order:
+			return a.order < b.order
+		case a.score != b.score:
+			return a.score > b.score
+		case a.open != b.open:
+			return a.open > b.open
+		}
+		return a.name < b.name
+	})
+	// A name takes the place of the one before it once it carries clearly
+	// more, not at once: names of like rates would else change places with
+	// every read.
+	for i := 1; i < len(all); i++ {
+		for j := i; j > 0 && livePasses(all[j], all[j-1]); j-- {
+			all[j], all[j-1] = all[j-1], all[j]
+		}
+	}
+	for i, n := range all {
+		n.order = i
+	}
+	shown := all
+	if len(all) > places {
+		shown = all[:places-1]
+	}
+	for i, n := range all {
+		n.place = -1
+		if i < len(shown) {
+			n.place = i
+		}
+	}
+	if len(all) == len(shown) {
+		return shown
+	}
+	rest := &liveNode{name: liveRest, place: len(shown), placed: true, names: len(all) - len(shown)}
+	for _, n := range all[len(shown):] {
+		rest.up += n.up
+		rest.down += n.down
+		rest.proxied += n.proxied
+		rest.open += n.open
+		rest.openProx += n.openProx
+	}
+	return append(shown[:len(shown):len(shown)], rest)
+}
+
+// livePasses reports whether a name is to stand before the one that stood
+// before it: when it carries half as much again and a little, or, of two
+// that carry nothing, when it has more connections open.
+func livePasses(n, before *liveNode) bool {
+	if n.score < 1 && before.score < 1 {
+		return n.open > before.open
+	}
+	return n.score > before.score*1.5+32
+}
+
+// liveName is how a name of a stage shows.
+func liveName(col int, n *liveNode) string {
+	if n.name == liveRest {
+		return fmt.Sprintf("其他 %d 个", n.names)
+	}
+	return displayName(liveCols[col], n.name)
+}
+
+// liveRate says what a name carries now, or that its connections idle.
+func liveRate(up, down float64, open int) string {
+	switch {
+	case up+down >= 1:
+		return "↓ " + formatRate(down) + "  ↑ " + formatRate(up)
+	case open > 0:
+		return fmt.Sprintf("%d 条连接，空闲", open)
+	}
+	return "刚结束"
+}
+
+// flowBar is the controls of the flow's page: what it shows, and of a
+// period, between which two dimensions.
+func (a *app) flowBar(c *ui.Context) {
+	pageTitle(c, "流向")
+	ui.Spacer(c)
+	if a.form.FlowView == flowTotal {
+		names := make([]string, len(flowPairs))
+		for i, p := range flowPairs {
+			names[i] = p.name()
+		}
+		name := names[a.form.Flow]
+		glassSelect(c, "pair", &name, names, rowHeight).Width(164).Label("流向的两端")
+		for i := range names {
+			if names[i] == name && i != a.form.Flow {
+				a.form.Flow = i
+				c.Invalidate()
+			}
+		}
+		glassSegmented(c, "flowPeriod", &a.flowPeriod, rowHeight, periodNames...).Label("统计范围")
+	}
+	glassSegmented(c, "flowView", &a.form.FlowView, rowHeight, flowViewNames...).Label("流向：此刻还是累计")
+}
+
+// flowLive is the flow of this moment.
+func (a *app) flowLive(c *ui.Context) {
+	l := lookOf(c.Theme())
+	s := &a.live
+	now := c.Now()
+	a.readLive(now)
+	dt := float32(now.Sub(s.frame).Seconds())
+	if s.frame.IsZero() || dt < 0 || dt > 0.25 {
+		dt = 0
+	}
+	s.frame = now
+	still := a.still(c)
+	connected := false
+	for _, st := range a.data.status {
+		connected = connected || st.Connected
+	}
+
+	a.frame(c, false, func() { a.flowBar(c) }, func() {
+		card(c).Grow(1).Basis(0).Label("此刻的流向").Children(func() {
+			ui.Column(c).Gap(4).Children(func() {
+				ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+					mark := l.good
+					if !connected {
+						mark = l.mute
+					}
+					dot(c, mark)
+					kicker(c, "实时 · 域名 → 策略组 → 节点")
+					ui.Spacer(c)
+					if connected {
+						num(c, fmt.Sprintf("%d 条连接，%d 条在传输", s.open, s.active)).FontSize(11).TextColor(l.mute)
+					}
+				})
+				headline(c, a.liveHeadline(connected))
+			})
+			area := ui.Box(c).Grow(1).Basis(0).MinHeight(liveHead + 2*livePitch)
+			b := area.Bounds()
+			w, h := b.W, b.H
+			if w <= 0 || h <= 0 {
+				// Laid out at its size, once it has one.
+				w, h = 760, 360
+				c.Invalidate()
+			}
+			places := min(max(int((h-liveHead+8)/livePitch), 2), 10)
+			cardW := min(max((w-120)/3, 120), 200)
+			colX := [3]float32{0, (w - cardW) / 2, w - cardW}
+
+			// The names with a place, gliding to it.
+			var cols [3][]*liveNode
+			var most float64
+			glide := float32(1)
+			if !still && dt > 0 {
+				glide = 1 - float32(math.Exp(float64(-dt/0.14)))
+			}
+			moving := false
+			for i := range cols {
+				cols[i] = s.liveColumn(i, places)
+				top := liveHead + max((h-liveHead-float32(len(cols[i]))*livePitch+8)/2, 0)
+				for _, n := range cols[i] {
+					to := top + float32(n.place)*livePitch
+					if !n.placed || n.name == liveRest {
+						n.y, n.placed = to, true
+					} else if d := to - n.y; d > 0.5 || d < -0.5 {
+						n.y += d * glide
+						moving = true
+					} else {
+						n.y = to
+					}
+					most = max(most, n.rate())
+				}
+			}
+			at := func(col int, name string) *liveNode {
+				if n := s.nodes[col][name]; n != nil && n.place >= 0 {
+					return n
+				}
+				if last := len(cols[col]) - 1; last >= 0 && cols[col][last].name == liveRest {
+					return cols[col][last]
+				}
+				return nil
+			}
+
+			// The bands between them, and which of them the pointer's name
+			// is on the way of.
+			var links [2]map[[2]*liveNode]*liveLink
+			for i := range links {
+				links[i] = map[[2]*liveNode]*liveLink{}
+			}
+			over := at
+			for _, f := range s.flows {
+				ends := [3]*liveNode{at(0, f.Domain), at(1, f.Group), at(2, f.Node)}
+				lit := s.overCol >= 0 && ends[s.overCol] != nil && ends[s.overCol] == over(s.overCol, s.overName)
+				for i := range links {
+					if ends[i] == nil || ends[i+1] == nil {
+						continue
+					}
+					key := [2]*liveNode{ends[i], ends[i+1]}
+					k := links[i][key]
+					if k == nil {
+						k = &liveLink{from: ends[i], to: ends[i+1]}
+						links[i][key] = k
+					}
+					k.rate += f.Up + f.Down
+					k.open += f.Open
+					if f.Kind == tally.Proxy {
+						k.proxied += f.Up + f.Down
+					}
+					k.lit = k.lit || lit
+				}
+			}
+			var bands [2][]*liveLink
+			busy := false
+			for i := range links {
+				bands[i] = a.liveBands(links[i], max(most, liveFull))
+				for _, k := range bands[i] {
+					busy = busy || k.rate >= 1
+				}
+			}
+			// The lights run on by the time since the last frame.
+			if !still {
+				for i := range bands {
+					for _, k := range bands[i] {
+						if k.rate >= 1 {
+							s.phase[liveKey(i, k)] += dt / livePeriod(k.rate)
+						}
+					}
+				}
+			}
+
+			focus := s.overCol >= 0
+			area.Children(func() {
+				// Under the cards, the bands.
+				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(func(p *ui.Painter, r ui.Rect) {
+					for i := range bands {
+						x0, x1 := r.X+colX[i]+cardW, r.X+colX[i+1]
+						for _, k := range bands[i] {
+							a.liveBand(p, l, k, x0, x1, r.Y, focus, still, s.phase[liveKey(i, k)])
+						}
+					}
+				})
+				overCol, overName := -1, ""
+				for i := range cols {
+					title := dimNames[liveCols[i]]
+					if n := len(s.nodes[i]); n > 0 {
+						title = fmt.Sprintf("%s · %d", title, n)
+					}
+					ui.Text(c.Key(fmt.Sprint("head", i)), title).Absolute().Left(colX[i] + 2).Top(0).FontSize(11).TextColor(l.mute).NoWrap()
+					for _, n := range cols[i] {
+						lit := !focus || s.overCol == i && n == over(i, s.overName)
+						if focus && !lit {
+							for _, k := range bands[min(i, 1)] {
+								lit = lit || k.lit && (k.from == n || k.to == n)
+							}
+							if i == 1 {
+								for _, k := range bands[0] {
+									lit = lit || k.lit && k.to == n
+								}
+							}
+						}
+						hovered, clicked := a.liveNodeCard(c, i, n, colX[i], cardW, lit)
+						if hovered {
+							overCol, overName = i, n.name
+						}
+						if clicked {
+							a.liveOpen(i, n)
+						}
+					}
+				}
+				if !connected || len(s.flows) == 0 {
+					text := "此刻没有连接"
+					if !connected {
+						text = "等待内核运行…"
+					}
+					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
+						ui.Text(c, text).FontSize(13).TextColor(l.mute)
+					})
+				}
+				if overCol != s.overCol || overName != s.overName {
+					s.overCol, s.overName = overCol, overName
+					c.Invalidate()
+				}
+			})
+			note(c, "带子越宽，此刻的流量越多；光点沿着带子走，越快越多。点一个名称，到排行里看它今天的明细。").FontSize(11)
+
+			// Another frame: soon while something moves, else when the
+			// collector is next asked; none while the window is minimized,
+			// which would build frames no one sees.
+			switch {
+			case a.minimized:
+			case !still && (busy || moving):
+				c.After(time.Second / liveFrames)
+			default:
+				c.After(liveEvery)
+			}
+		})
+		a.liveList(c, connected)
+		a.errorLine(c)
+	})
+}
+
+// liveHeadline says what moves now, or what the pointer is over carries.
+func (a *app) liveHeadline(connected bool) string {
+	s := &a.live
+	if !connected {
+		return "没有内核在运行"
+	}
+	if s.overCol >= 0 {
+		if n := s.nodes[s.overCol][s.overName]; n != nil {
+			return liveName(s.overCol, n) + "：" + liveRate(n.up, n.down, n.open)
+		}
+	}
+	switch {
+	case s.up+s.down >= 1:
+		return "此刻 ↓ " + formatRate(s.down) + "  ↑ " + formatRate(s.up)
+	case s.open > 0:
+		return "此刻没有流量在走，连接都空闲着"
+	}
+	return "此刻没有连接"
+}
+
+// liveBands lays the bands of a stage out at their ends: as thick as their
+// traffic, at a scale at which a rate of most fills a card's room; one that
+// carries nothing now is a hair. At each card they are stacked
+// about its middle in the order of the cards at their other ends, so that
+// they cross as little as they can.
+func (a *app) liveBands(links map[[2]*liveNode]*liveLink, most float64) []*liveLink {
+	const room = liveCardH - 14
+	out := make([]*liveLink, 0, len(links))
+	for _, k := range links {
+		k.h = 1
+		if k.rate >= 1 && most > 0 {
+			k.h = max(2, float32(k.rate/most)*room)
+		}
+		out = append(out, k)
+	}
+	stack := func(end func(*liveLink) *liveNode, other func(*liveLink) *liveNode, set func(*liveLink, float32)) {
+		sort.SliceStable(out, func(i, j int) bool {
+			a, b := out[i], out[j]
+			if end(a) != end(b) {
+				return end(a).y < end(b).y
+			}
+			if other(a).y != other(b).y {
+				return other(a).y < other(b).y
+			}
+			return other(a).name < other(b).name
+		})
+		for i := 0; i < len(out); {
+			j := i
+			var sum float32
+			for ; j < len(out) && end(out[j]) == end(out[i]); j++ {
+				sum += out[j].h
+			}
+			// More than the card has room for is drawn closer, not wider.
+			k := min(1, room/sum)
+			y := end(out[i]).y + liveCardH/2 - sum*k/2
+			for ; i < j; i++ {
+				set(out[i], y)
+				y += out[i].h * k
+			}
+		}
+	}
+	from := func(k *liveLink) *liveNode { return k.from }
+	to := func(k *liveLink) *liveNode { return k.to }
+	stack(from, to, func(k *liveLink, y float32) { k.y0 = y })
+	stack(to, from, func(k *liveLink, y float32) { k.y1 = y })
+	// Drawn the thin ones last, over the wide.
+	sort.SliceStable(out, func(i, j int) bool { return out[i].h > out[j].h })
+	return out
+}
+
+// liveKey names a band, for its lights' place.
+func liveKey(stage int, k *liveLink) string {
+	return fmt.Sprintf("%d\x00%s\x00%s", stage, k.from.name, k.to.name)
+}
+
+// livePeriod is how many seconds a light takes along a band of a rate:
+// the more traffic, the faster, from a stroll at a kilobyte a second to a
+// run at a megabyte.
+func livePeriod(rate float64) float32 {
+	t := clamp01(float32(math.Log10(max(rate, 1)/1024) / 3))
+	return 2.8 - 1.6*t
+}
+
+// liveBand draws a band from x0 to x1, top being the area's, and the
+// lights that run along it while it carries traffic.
+func (a *app) liveBand(p *ui.Painter, l *look, k *liveLink, x0, x1, top float32, focus, still bool, phase float32) {
+	from, to := l.kindColor(k.from.proxy()), l.kindColor(k.to.proxy())
+	alpha := float32(0.3)
+	switch {
+	case k.rate < 1:
+		alpha = 0.16
+	case still:
+		alpha = 0.42
+	}
+	if focus {
+		if k.lit {
+			alpha = min(alpha*1.8, 0.7)
+		} else {
+			alpha *= 0.3
+		}
+	}
+	shape := flowLink{Y0: top + k.y0, Y1: top + k.y1, H: k.h}
+	p.FillPathGradient(band(x0, x1, shape), ui.LinearGradient{Angle: 90, From: from.Alpha(alpha), To: to.Alpha(alpha), Oklab: true})
+	if k.rate < 1 || still || focus && !k.lit {
+		return
+	}
+	// The lights: the more traffic, the more of them on the way at once.
+	n := 1 + int(clamp01(float32(math.Log10(max(k.rate, 1)/8192)/2.5))*3)
+	const length = 0.2
+	mid := (x0 + x1) / 2
+	y0, y1 := shape.Y0+k.h/2, shape.Y1+k.h/2
+	hi := l.proxyHi
+	if !k.to.proxy() {
+		hi = l.directHi
+	}
+	// A light runs within its band: where the band slopes it is thinner
+	// across than it is high.
+	width := max(k.h*0.6, min(k.h, 2), 1.5)
+	var path ui.Path
+	path.MoveTo(x0, y0)
+	path.CubeTo(mid, y0, mid, y1, x1, y1)
+	path.Cap(ui.ButtCap)
+	for j := range n {
+		at := phase + float32(j)/float32(n)
+		at -= float32(math.Floor(float64(at)))
+		// From before the band's start to past its end, so that a light
+		// comes in and goes out rather than appearing.
+		head := at * (1 + length)
+		if head <= 0 || head-length >= 1 {
+			continue
+		}
+		// Brightest in the middle of its way.
+		glow := 0.45 + 0.55*float32(math.Sin(math.Pi*float64(clamp01(head-length/2))))
+		// A head with a tail that fades: shorter strokes over longer ones,
+		// each as faint as the others.
+		for _, part := range liveTail {
+			from, to := head-length*part[0], head+length*part[1]
+			if to <= 0 || from >= 1 {
+				continue
+			}
+			p.StrokePath(path.Trim(max(from, 0), min(to, 1)), width, hi.Alpha(0.2*glow))
+		}
+	}
+}
+
+// liveTail is the strokes of a light, each from how far behind its head to
+// how far before it, in the light's length.
+var liveTail = [...][2]float32{{1, 0.1}, {0.68, 0.07}, {0.42, 0.04}, {0.22, 0.02}, {0.09, 0}}
+
+// liveNodeCard is a name of a stage: its card, at its place. It reports
+// whether the pointer is over it, and whether it was clicked.
+func (a *app) liveNodeCard(c *ui.Context, col int, n *liveNode, x, w float32, lit bool) (hovered, clicked bool) {
+	l := lookOf(c.Theme())
+	name := liveName(col, n)
+	rate := liveRate(n.up, n.down, n.open)
+	color := l.kindColor(n.proxy())
+	busy := n.rate() >= 1
+	card := ui.ButtonBase(c.Key(fmt.Sprint("node", col, ":", n.name))).Absolute().Left(x).Top(n.y).Width(w).Height(liveCardH).
+		Padding(0, 11).Gap(9).Radius(13).AlignItems(ui.Center).
+		Label(dimNames[liveCols[col]] + " " + name)
+	hovered = card.Hovered()
+	switch {
+	case hovered:
+		card.Background(color.Alpha(0.16)).Border(1, color)
+	case busy:
+		card.Background(color.Alpha(0.1)).Border(1, color.Alpha(0.45))
+	default:
+		card.Background(l.faint).Border(1, l.line)
+	}
+	if !lit {
+		card.Opacity(0.45)
+	}
+	card.Children(func() {
+		mark := color
+		if !busy {
+			mark = l.mute.Alpha(0.5)
+		}
+		dot(c, mark)
+		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(1).Children(func() {
+			title := ui.Text(c, name).FontSize(12).FontWeight(600).SingleLine().TruncateMiddle()
+			sub := num(c, rate).FontSize(10.5).TextColor(l.mute).SingleLine()
+			if n.name == liveRest {
+				title.TextColor(l.mute)
+			}
+			if busy {
+				sub.TextColor(l.ink.Alpha(0.72))
+			}
+		})
+	})
+	return hovered, card.Clicked()
+}
+
+// liveOpen ranks, over today, what is in the name of a stage; or the
+// names of the stage, for the rest of them.
+func (a *app) liveOpen(col int, n *liveNode) {
+	dim := liveCols[col]
+	if n.name == liveRest {
+		a.rank(dim, rangeToday)
+		return
+	}
+	a.rank(drillAfter(dim), rangeToday, step{dim, n.name})
+}
+
+// liveList is the connections that carry the most now: what each asks
+// for, whose it is, and the way the kernel sends it.
+func (a *app) liveList(c *ui.Context, connected bool) {
+	l := lookOf(c.Theme())
+	s := &a.live
+	var rows []collector.Flow
+	for _, f := range s.flows {
+		if f.Up+f.Down < 1 || len(rows) == liveRows {
+			break
+		}
+		rows = append(rows, f)
+	}
+	card(c).Gap(gapItem).Label("此刻最忙的连接").Children(func() {
+		kicker(c, "此刻最忙的连接")
+		ui.Column(c).Height(liveRows * 30).Children(func() {
+			if len(rows) == 0 {
+				text := "没有正在传输的连接"
+				if !connected {
+					text = "等待内核运行…"
+				}
+				ui.Box(c).Fill().Center().Children(func() { note(c, text) })
+				return
+			}
+			for i, f := range rows {
+				color := l.kindColor(f.Kind == tally.Proxy)
+				host := displayName(store.DimHost, f.Host)
+				ui.Row(c.Key(i)).Height(30).Padding(0, 4).Gap(gapRow).AlignItems(ui.Center).
+					Label(host + " " + formatRate(f.Up+f.Down)).Children(func() {
+					dot(c, color)
+					ui.Text(c, host).FontSize(12).FontWeight(600).SingleLine().TruncateMiddle().Grow(5).Basis(0).MinWidth(0)
+					way := displayName(store.DimGroup, f.Group) + " → " + displayName(store.DimNode, f.Node)
+					if f.Process != "" {
+						way = f.Process + " · " + way
+					}
+					ui.Text(c, way).FontSize(11).TextColor(l.mute).SingleLine().Grow(6).Basis(0).MinWidth(0)
+					num(c, "↓ "+formatRate(f.Down)).FontSize(12).FontWeight(600).Width(96).TextAlign(ui.End)
+					num(c, "↑ "+formatRate(f.Up)).FontSize(11).TextColor(l.mute).Width(88).TextAlign(ui.End)
+				})
+			}
+		})
+	})
+}

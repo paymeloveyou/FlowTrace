@@ -2,11 +2,13 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"flowtally/internal/collector"
 	"flowtally/internal/store"
 	"flowtally/internal/tally"
 )
@@ -30,6 +32,26 @@ func addHosts(t *testing.T, a *app, n int, oneDomain bool, unit int64) {
 	if err := a.st.Write(`pipe:Sparkle\mihomo`, l); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// restTile finds, in the treemap shown, the tile of the names of a kind too
+// small to stand apart, by its label.
+func restTile(tt *ui.Tester, m *mapData) (label string, ok bool) {
+	for k := range m.kinds {
+		items := m.kinds[k]
+		sum, n := m.rest[k].Bytes, m.rest[k].Rest
+		for i := len(items); i >= 0; i-- {
+			if i < len(items) {
+				sum += items[i].Bytes
+				n++
+			}
+			label = fmt.Sprintf("其他 %d 个 %s", n, formatBytes(sum))
+			if _, ok := tt.Find(label); n > 0 && ok {
+				return label, true
+			}
+		}
+	}
+	return "", false
 }
 
 func TestRankingSearch(t *testing.T) {
@@ -253,13 +275,19 @@ func TestRankingManyRows(t *testing.T) {
 	}
 	tt.Frame()
 	tt.Frame()
-	items, _ := mapItems(a.data.by, a.listed().found, mapTiles)
-	rest := items[len(items)-1]
-	if len(items) != mapTiles+1 || !rest.Other || rest.Name != "其他 127 个" {
-		t.Fatalf("%d tiles, the last %+v", len(items), rest)
+	m := a.list.tiles
+	if m == nil || m.sums[0]+m.sums[1] != a.list.total.Bytes() || len(m.kinds[0])+len(m.kinds[1]) < 157 {
+		t.Fatalf("the tiles: %+v", m)
 	}
+	rest, ok := restTile(tt, m)
+	if !ok {
+		t.Fatalf("no tile of the rest: %q", tt.Texts())
+	}
+	// What was proxied and what was not are a block each: the two do not
+	// mix, so the tiles of one are all left of, or all above, the other's
+	// block.
 	snapshot(t, tt, "rank-map-many")
-	if err := tt.Click(rest.Name + " " + formatBytes(rest.Bytes)); err != nil {
+	if err := tt.Click(rest); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -303,7 +331,7 @@ func TestOverviewForms(t *testing.T) {
 	}
 	tt.Frame()
 	ov := &a.data.ov
-	if a.form.Domains != domainsList || ov.domainCount != 19 || len(ov.domains) != treemapCells || !tt.HasText("其他 10 个") ||
+	if a.form.Domains != domainsList || ov.domainCount != 19 || len(ov.domains) != 19 || !tt.HasText("其他 10 个") ||
 		!tt.HasText(formatShare(ov.domains[0].Bytes(), a.data.ov.period.All().Bytes()-a.data.ov.period.Unattributed.Bytes())) {
 		t.Errorf("form %d, %d domains: %q", a.form.Domains, ov.domainCount, tt.Texts())
 	}
@@ -315,7 +343,10 @@ func TestOverviewForms(t *testing.T) {
 
 	// The rest, in the list or in the treemap, ranks all the domains; as
 	// the card's button does.
-	rest := "其他 10 个 " + formatBytes(ov.otherDomains)
+	var listed int64
+	for _, d := range ov.domains[listDomains:] {
+		listed += d.Bytes()
+	}
 	for _, form := range []string{"列表", "树图"} {
 		a.page = pageOverview
 		tt.Frame()
@@ -328,6 +359,14 @@ func TestOverviewForms(t *testing.T) {
 		}
 		tt.Frame()
 		tt.Frame()
+		rest := "其他 10 个 " + formatBytes(listed)
+		if form == "树图" {
+			ov := &a.data.ov
+			var ok bool
+			if rest, ok = restTile(tt, mapOf(store.DimDomain, ov.domains, ov.domainRest, ov.domainRestN)); !ok {
+				t.Fatalf("no tile of the rest: %q", tt.Texts())
+			}
+		}
 		if err := tt.Click(rest); err != nil {
 			t.Fatalf("%s: %v", form, err)
 		}
@@ -355,6 +394,9 @@ func TestFlowPairs(t *testing.T) {
 	a, _ := newTestApp(t)
 	tt := ui.NewTester(a.view, 1060, 740)
 	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("累计"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -514,4 +556,212 @@ func TestFlowPeers(t *testing.T) {
 	if got := flowHeadline(m, flowPair{store.DimDomain, store.DimNode}, -1, -1, 0); got != "A：955 B，来自 10 个域名" {
 		t.Errorf("headline %q", got)
 	}
+}
+
+// The flow of this moment: what the open connections ask for, the groups
+// their rules chose and the nodes those leave by, with what each carries.
+func TestFlowLive(t *testing.T) {
+	a, back := newTestApp(t)
+	tt := ui.NewTester(a.view, 1060, 740)
+	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if a.form.FlowView != flowLive || !tt.HasText("实时 · 域名 → 策略组 → 节点") {
+		t.Fatalf("view %d: %q", a.form.FlowView, tt.Texts())
+	}
+	s := &a.live
+	// Six domains, four groups and three nodes; what is booked to no one
+	// is on no way.
+	if len(s.nodes[0]) != 6 || len(s.nodes[1]) != 4 || len(s.nodes[2]) != 3 || len(s.flows) != 6 {
+		t.Fatalf("%d domains, %d groups, %d nodes of %d flows", len(s.nodes[0]), len(s.nodes[1]), len(s.nodes[2]), len(s.flows))
+	}
+	if s.open != 14 || s.active != 10 || !tt.HasText("14 条连接，10 条在传输") {
+		t.Errorf("%d open, %d active: %q", s.open, s.active, tt.Texts())
+	}
+	down, up := 1.1*(1<<20)+(240+180+60)*1024, float64((24+8+6+12)<<10)
+	if !tt.HasText("此刻 ↓ " + formatRate(down) + "  ↑ " + formatRate(up)) {
+		t.Errorf("the rate of the moment: %q", tt.Texts())
+	}
+	// The node both proxied groups leave by carries both.
+	hk := s.nodes[2]["香港 01"]
+	if hk == nil || hk.open != 7 || !hk.proxy() || math.Abs(hk.down-(1.1*(1<<20)+180<<10)) > 1 {
+		t.Errorf("香港 01: %+v", hk)
+	}
+	// The busiest are first; one that idles says so.
+	if s.nodes[0]["googlevideo.com"].place != 0 || s.nodes[0]["baidu.com"].place < 3 || !tt.HasText("2 条连接，空闲") {
+		t.Errorf("places: googlevideo %d, baidu %d: %q", s.nodes[0]["googlevideo.com"].place, s.nodes[0]["baidu.com"].place, tt.Texts())
+	}
+	// And the connections that carry the most are listed, with their way.
+	if !tt.HasText("rr3---sn-abc.googlevideo.com") || !tt.HasText("chrome.exe · 📺 流媒体 → 香港 01") || tt.HasText("d.pcs.baidu.com") {
+		t.Errorf("the busiest connections: %q", tt.Texts())
+	}
+	snapshot(t, tt, "flow-live")
+	// The lights have run on.
+	if len(s.phase) == 0 {
+		t.Error("no light ran along a band")
+	}
+	tt.Advance(700 * time.Millisecond)
+	capture(t, tt, "flow-live-later")
+	tt.SetDark(true)
+	tt.Frame()
+	capture(t, tt, "flow-live-dark")
+	tt.SetDark(false)
+
+	// Under the pointer, a name says what it carries, and the ways through
+	// it stand out.
+	box, ok := tt.Find("节点 香港 01")
+	if !ok {
+		t.Fatal("no card of 香港 01")
+	}
+	tt.Move(box.X+box.W/2, box.Y+box.H/2)
+	tt.Frame()
+	tt.Frame()
+	if s.overCol != 2 || s.overName != "香港 01" || !hasTextContaining(tt, "香港 01：↓ ") {
+		t.Errorf("over %d %q: %q", s.overCol, s.overName, tt.Texts())
+	}
+	capture(t, tt, "flow-live-hover")
+
+	// A click ranks what went through it today.
+	if err := tt.Click("节点 香港 01"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.page != pageRank || len(a.steps) != 1 || a.steps[0] != (step{store.DimNode, "香港 01"}) || a.rangeIndex() != rangeToday {
+		t.Errorf("page %q, steps %+v, range %q", a.page, a.steps, a.rangeName)
+	}
+
+	// More names than there are places: the rest are one.
+	for i := range 20 {
+		host := fmt.Sprintf("www.site%02d.com", i)
+		back.flows = append(back.flows, collector.Flow{Dims: tally.Dims{Kind: tally.Proxy, Host: host, Domain: host[4:],
+			Node: "香港 01", Group: "🚀 节点选择", Rule: "Match"}, Down: float64(i+1) * 1024, Open: 1})
+	}
+	a.page = pageFlow
+	tt.Advance(time.Second)
+	tt.Frame()
+	rest := 0
+	for _, n := range s.nodes[0] {
+		if n.place < 0 {
+			rest++
+		}
+	}
+	if len(s.nodes[0]) != 26 || rest == 0 || !tt.HasText(fmt.Sprintf("其他 %d 个", rest)) {
+		t.Errorf("%d domains, %d without a place: %q", len(s.nodes[0]), rest, tt.Texts())
+	}
+	capture(t, tt, "flow-live-many")
+
+	// When its connections close, a name stays a moment, then goes.
+	back.flows = testFlows()[:1]
+	tt.Advance(time.Second)
+	if _, ok := s.nodes[2]["美国 02"]; !ok || !tt.HasText("刚结束") {
+		t.Errorf("美国 02 is gone at once: %q", tt.Texts())
+	}
+	tt.Advance(liveLinger + time.Second)
+	if _, ok := s.nodes[2]["美国 02"]; ok || len(s.nodes[0]) != 1 {
+		t.Errorf("still %d domains after their connections closed", len(s.nodes[0]))
+	}
+
+	// Asked for less motion, nothing runs: the bands alone tell.
+	a.calm = true
+	s.phase = map[string]float32{}
+	tt.Advance(2 * time.Second)
+	if len(s.phase) != 0 {
+		t.Error("lights ran with less motion asked")
+	}
+	capture(t, tt, "flow-live-calm")
+	a.calm = false
+
+	// Minimized, the window builds no frames for the lights; restored, they
+	// run again.
+	tt.Advance(time.Second)
+	a.minimized = true
+	tt.Frame()
+	tt.Advance(time.Second)
+	at := s.frame
+	tt.Advance(2 * time.Second)
+	if !s.frame.Equal(at) {
+		t.Errorf("frames went on in a minimized window, the last %v later", s.frame.Sub(at))
+	}
+	a.minimized = false
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	if s.frame.Sub(at) < 2*time.Second+200*time.Millisecond {
+		t.Errorf("no frames once restored: the last %v after", s.frame.Sub(at))
+	}
+
+	// With no kernel, it waits.
+	back.status = nil
+	a.ask(true)
+	tt.Advance(liveLinger + 2*time.Second)
+	if !tt.HasText("等待内核运行…") || !tt.HasText("没有内核在运行") {
+		t.Errorf("without a kernel: %q", tt.Texts())
+	}
+
+	// The form chosen is kept.
+	if err := tt.Click("累计"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if b := newApp(a.st, a.col, a.path); b.form.FlowView != flowTotal {
+		t.Errorf("kept %+v", b.form)
+	}
+}
+
+// The names of a stage keep their places while they carry alike: one takes
+// the place before it only once it carries clearly more.
+func TestLiveColumnKeepsPlaces(t *testing.T) {
+	var s liveState
+	s.nodes[0] = map[string]*liveNode{}
+	add := func(name string, score float64) *liveNode {
+		n := &liveNode{name: name, score: score, place: -1, order: math.MaxInt}
+		s.nodes[0][name] = n
+		return n
+	}
+	order := func() string {
+		var names []string
+		for _, n := range s.liveColumn(0, 6) {
+			names = append(names, n.name)
+		}
+		return fmt.Sprint(names)
+	}
+	a, b := add("a", 3000), add("b", 2000)
+	add("c", 10)
+	for _, c := range []struct {
+		do   func()
+		want string
+	}{
+		{func() {}, "[a b c]"},
+		{func() { b.score = 3500 }, "[a b c]"}, // a little more: it stays
+		{func() { b.score = 5000 }, "[b a c]"}, // clearly more: it passes
+		{func() { a.score = 5200 }, "[b a c]"}, // and is not passed back at once
+		{func() { add("d", 1e5) }, "[d b a c]"},
+	} {
+		c.do()
+		if got := order(); got != c.want {
+			t.Errorf("%s, want %s", got, c.want)
+		}
+	}
+}
+
+// In the smallest window the live flow keeps its three stages, with fewer
+// places and narrower cards.
+func TestFlowLiveSmall(t *testing.T) {
+	a, _ := newTestApp(t)
+	tt := ui.NewTester(a.view, 860, 600)
+	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	for _, name := range []string{"域名 googlevideo.com", "策略组 📺 流媒体", "节点 香港 01"} {
+		box, ok := tt.Find(name)
+		if !ok || box.W < 120 || box.X+box.W > 860 {
+			t.Errorf("%s: %+v, %v", name, box, ok)
+		}
+	}
+	tt.Advance(900 * time.Millisecond)
+	capture(t, tt, "flow-live-small")
 }

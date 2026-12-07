@@ -117,6 +117,10 @@ func flowGeom(r ui.Rect) (x0, x1, top, h float32) {
 }
 
 func (a *app) flow(c *ui.Context) {
+	if a.form.FlowView == flowLive {
+		a.flowLive(c)
+		return
+	}
 	l := lookOf(c.Theme())
 	period := periodLabels[a.flowPeriod]
 	// The flow chosen, drawn once the answer is of it.
@@ -132,23 +136,7 @@ func (a *app) flow(c *ui.Context) {
 		}
 		return displayName(d, name)
 	}
-	a.frame(c, false, func() {
-		pageTitle(c, "流向")
-		ui.Spacer(c)
-		names := make([]string, len(flowPairs))
-		for i, p := range flowPairs {
-			names[i] = p.name()
-		}
-		name := names[a.form.Flow]
-		glassSelect(c, "pair", &name, names, rowHeight).Width(164).Label("流向的两端")
-		for i := range names {
-			if names[i] == name && i != a.form.Flow {
-				a.form.Flow = i
-				c.Invalidate()
-			}
-		}
-		glassSegmented(c, "flowPeriod", &a.flowPeriod, rowHeight, periodNames...).Label("统计范围")
-	}, func() {
+	a.frame(c, false, func() { a.flowBar(c) }, func() {
 		if (pair.From == store.DimProcess || pair.To == store.DimProcess) && !a.col.ProcessTracking() {
 			a.processHint(c)
 		}
