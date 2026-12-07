@@ -10,14 +10,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"flowtrace/internal/kernel"
 )
 
-// Client is a kernel.Source, a kernel.NamedKernel and a
-// kernel.ProcessFinder.
+// Client is a kernel.Source, a kernel.NamedKernel, a kernel.ProcessFinder
+// and a kernel.SubscriptionReader.
 type Client struct {
 	key, name string
 	base      string // URL prefix of the controller
@@ -26,9 +27,10 @@ type Client struct {
 }
 
 var (
-	_ kernel.Source        = (*Client)(nil)
-	_ kernel.NamedKernel   = (*Client)(nil)
-	_ kernel.ProcessFinder = (*Client)(nil)
+	_ kernel.Source             = (*Client)(nil)
+	_ kernel.NamedKernel        = (*Client)(nil)
+	_ kernel.ProcessFinder      = (*Client)(nil)
+	_ kernel.SubscriptionReader = (*Client)(nil)
 )
 
 // NewTCP reads a controller at host:port, as external-controller sets it.
@@ -203,6 +205,46 @@ func (c *Client) Outbounds(ctx context.Context) (direct, reject []string, err er
 		}
 	}
 	return direct, reject, nil
+}
+
+// Subscriptions reads /providers/proxies for what the subscriptions of the
+// proxy providers say of their quota: those that name a total, in the order
+// of their names. A provider without one, as a file of nodes or the
+// kernel's own "default", is left out. Nothing of the nodes is kept.
+func (c *Client) Subscriptions(ctx context.Context) ([]kernel.SubscriptionInfo, error) {
+	var p struct {
+		Providers map[string]struct {
+			Name             string `json:"name"`
+			SubscriptionInfo *struct {
+				Upload   int64 `json:"Upload"`
+				Download int64 `json:"Download"`
+				Total    int64 `json:"Total"`
+				Expire   int64 `json:"Expire"`
+			} `json:"subscriptionInfo"`
+		} `json:"providers"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/providers/proxies", nil, &p); err != nil {
+		return nil, err
+	}
+	var out []kernel.SubscriptionInfo
+	for name, prov := range p.Providers {
+		info := prov.SubscriptionInfo
+		if info == nil || info.Total <= 0 {
+			continue
+		}
+		if prov.Name != "" {
+			name = prov.Name
+		}
+		out = append(out, kernel.SubscriptionInfo{
+			Provider: name,
+			Upload:   max(info.Upload, 0),
+			Download: max(info.Download, 0),
+			Total:    info.Total,
+			Expire:   max(info.Expire, 0),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Provider < out[j].Provider })
+	return out, nil
 }
 
 func (c *Client) ProcessMode(ctx context.Context) (string, error) {
