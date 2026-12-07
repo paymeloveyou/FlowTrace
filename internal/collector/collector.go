@@ -18,7 +18,9 @@ import (
 	"flowtrace/internal/mihomo"
 	"flowtrace/internal/singbox"
 	"flowtrace/internal/store"
+	"flowtrace/internal/sysproxy"
 	"flowtrace/internal/tally"
+	"flowtrace/internal/v2ray"
 )
 
 // The kernels FlowTrace reads, as their sources name themselves
@@ -26,13 +28,19 @@ import (
 const (
 	KernelMihomo  = "mihomo"
 	KernelSingBox = "sing-box"
+	// A v2ray and an Xray speak one protocol, and are added as either: the
+	// source says which of the two it is once the kernel has answered.
+	KernelV2Ray = "v2ray"
+	KernelXray  = "xray"
 )
 
 // Manual is a controller the user added by its address, for a kernel that
 // listens on a port: another client, a router, another computer.
 type Manual struct {
-	// Kernel is KernelSingBox for a sing-box. It is mihomo otherwise: a
-	// controller added before FlowTrace read any other names none.
+	// Kernel is KernelSingBox for a sing-box, and KernelV2Ray or KernelXray
+	// for the gRPC API of either, which takes no secret. It is mihomo
+	// otherwise: a controller added before FlowTrace read any other names
+	// none.
 	Kernel string `json:"kernel,omitempty"`
 	Addr   string `json:"addr"`
 	Secret string `json:"secret,omitempty"`
@@ -41,12 +49,15 @@ type Manual struct {
 // Status is how a source is doing.
 type Status struct {
 	Key, Name string
-	Kernel    string // KernelMihomo or KernelSingBox; none when the source names none
+	Kernel    string // KernelMihomo, KernelSingBox, KernelV2Ray or KernelXray; none when the source names none
 	Local     bool   // found on this computer, not added by hand
 	Version   string // of the kernel, once it answered
 	Connected bool
 	Err       string // why not, when it is not
 	Open      int    // connections open
+	// Aggregate is whether the kernel counts by outbound instead of listing
+	// its connections, as v2ray and Xray: it has no connections to count.
+	Aggregate bool
 	// UpRate and DownRate are bytes a second, over the last interval.
 	UpRate, DownRate float64
 	ProcessMode      string // the kernel's find-process-mode, when it has one
@@ -65,17 +76,65 @@ type Options struct {
 	Open  func(name string) kernel.Source
 	// Dial opens a controller added by hand: DialManual when not set.
 	Dial func(m Manual) kernel.Source
+	// Proxy reads how this computer sends its traffic to a proxy:
+	// sysproxy.Detect when not set.
+	Proxy func() sysproxy.State
 }
 
 // DiscoverLocal lists the controllers of every kernel found on this
 // computer, each as OpenLocal takes it: the kernel, a colon, and what the
 // kernel's package calls the controller.
 func DiscoverLocal() []string {
-	return listLocal(mihomo.Discover(), singbox.Discover())
+	return discoverLocal(sysproxy.Detect())
 }
 
-// listLocal names what the two kernels' packages found for OpenLocal.
-func listLocal(pipes, singboxes []string) []string {
+// discoverLocal is DiscoverLocal with what is known of the system proxy.
+// The kernels are found by their names; the program the system proxy
+// points to is asked as well when it is named after none of them, as a
+// kernel someone renamed.
+func discoverLocal(proxy sysproxy.State) []string {
+	singboxes, v2rays := singbox.Discover(), v2ray.Discover()
+	if proxy.ProxyEnabled && proxy.OwnerPID != 0 {
+		owner := map[uint32]bool{proxy.OwnerPID: true}
+		// A program named after a kernel is asked as that kernel alone: the
+		// ports of a mihomo are not asked, minute after minute, whether they
+		// are a sing-box's or an Xray's.
+		is := processKernel(proxy.OwnerProcess)
+		if is == "" || is == KernelSingBox {
+			singboxes = append(singboxes, singbox.DiscoverPIDs(owner)...)
+		}
+		if is == "" || is == KernelV2Ray {
+			v2rays = append(v2rays, v2ray.DiscoverPIDs(owner)...)
+		}
+	}
+	return listLocal(mihomo.Discover(), singboxes, v2rays)
+}
+
+// processKernel is the kernel a program is by its name, and none when it
+// is named after no kernel FlowTrace reads.
+func processKernel(exe string) string {
+	n := strings.ToLower(exe)
+	has := func(parts ...string) bool {
+		for _, part := range parts {
+			if strings.Contains(n, part) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("sing-box", "singbox"):
+		return KernelSingBox
+	case has("mihomo", "clash"):
+		return KernelMihomo
+	case has("v2ray", "xray"):
+		return KernelV2Ray
+	}
+	return ""
+}
+
+// listLocal names what the kernels' packages found for OpenLocal.
+func listLocal(pipes, singboxes, v2rays []string) []string {
 	var found []string
 	theirs := map[string]bool{}
 	for _, desc := range singboxes {
@@ -90,6 +149,9 @@ func listLocal(pipes, singboxes []string) []string {
 	for _, desc := range singboxes {
 		found = append(found, KernelSingBox+":"+desc)
 	}
+	for _, desc := range v2rays {
+		found = append(found, KernelV2Ray+":"+desc)
+	}
 	return found
 }
 
@@ -102,6 +164,12 @@ func OpenLocal(id string) kernel.Source {
 		}
 		return nil
 	}
+	if desc, ok := strings.CutPrefix(id, KernelV2Ray+":"); ok {
+		if c := v2ray.NewLocal(desc); c != nil {
+			return c
+		}
+		return nil
+	}
 	if c := mihomo.NewLocal(strings.TrimPrefix(id, KernelMihomo+":")); c != nil {
 		return c
 	}
@@ -110,8 +178,11 @@ func OpenLocal(id string) kernel.Source {
 
 // DialManual opens a controller added by hand, as the kernel it is.
 func DialManual(m Manual) kernel.Source {
-	if m.Kernel == KernelSingBox {
+	switch m.Kernel {
+	case KernelSingBox:
 		return singbox.NewTCP(m.Addr, m.Secret)
+	case KernelV2Ray, KernelXray:
+		return v2ray.NewTCP(m.Addr)
 	}
 	return mihomo.NewTCP(m.Addr, m.Secret)
 }
@@ -145,9 +216,13 @@ const settingsKey = "collector"
 // Collector is the running collection.
 type Collector struct {
 	opt Options
+	// local lists the local controllers, given the system proxy as it was
+	// just read.
+	local func(sysproxy.State) []string
 
 	mu      sync.Mutex
 	set     settings
+	proxy   sysproxy.State // as the last look at the sources found it
 	workers map[string]*worker
 	ledgers map[string]tally.Ledger
 	scanned bool // the local controllers have been listed once
@@ -183,9 +258,12 @@ func New(opt Options) (*Collector, error) {
 	if opt.Logf == nil {
 		opt.Logf = func(string, ...any) {}
 	}
+	local := func(sysproxy.State) []string { return opt.Local() }
 	switch {
 	case opt.Local == nil && opt.Open == nil:
-		opt.Local, opt.Open = DiscoverLocal, OpenLocal
+		// The collector's own search takes the system proxy it has just
+		// read, rather than read it again.
+		opt.Local, opt.Open, local = DiscoverLocal, OpenLocal, discoverLocal
 	case opt.Local == nil:
 		// Whoever opens them takes the names of mihomo's pipes.
 		opt.Local = mihomo.Discover
@@ -195,8 +273,12 @@ func New(opt Options) (*Collector, error) {
 	if opt.Dial == nil {
 		opt.Dial = DialManual
 	}
+	if opt.Proxy == nil {
+		opt.Proxy = sysproxy.Detect
+	}
 	c := &Collector{
 		opt:     opt,
+		local:   local,
 		workers: map[string]*worker{},
 		ledgers: map[string]tally.Ledger{},
 		rescan:  make(chan struct{}, 1),
@@ -253,9 +335,11 @@ func (c *Collector) Run(ctx context.Context) {
 // sync starts a reader for each source that is there and stops those of
 // the sources that are gone.
 func (c *Collector) sync(ctx context.Context) {
-	local := c.opt.Local()
+	proxy := c.opt.Proxy()
+	local := c.local(proxy)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.proxy = proxy
 
 	want := map[string]bool{}
 	for _, name := range local {
@@ -411,6 +495,9 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 			}
 			w.fresh, sawDown = false, false
 			w.status.Version, w.status.Connected, w.status.Err = version, true, ""
+			// A source may know which kernel it reads only once that
+			// answered: a v2ray and an Xray are told apart by their answers.
+			w.status.Kernel = kernelOf(src)
 			c.mu.Unlock()
 			c.opt.Logf("%s: connected, %s", src.Key(), version)
 		}
@@ -456,7 +543,11 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 		w.tracker.ApplyAt(snap, now, l)
 		w.tracker.Each = nil
 		w.beat(beat)
-		w.status.Open = len(snap.Conns)
+		// The counters of outbounds are no connections open.
+		w.status.Aggregate, w.status.Open = snap.Aggregate, 0
+		if !snap.Aggregate {
+			w.status.Open = len(snap.Conns)
+		}
 		if dt := now.Sub(lastAt).Seconds(); !lastAt.IsZero() && dt > 0 && snap.UploadTotal >= lastUp && snap.DownloadTotal >= lastDown {
 			up, down := float64(snap.UploadTotal-lastUp), float64(snap.DownloadTotal-lastDown)
 			w.status.UpRate, w.status.DownRate = up/dt, down/dt
@@ -658,6 +749,16 @@ func (c *Collector) Status() []Status {
 		return out[i].Key < out[j].Key
 	})
 	return out
+}
+
+// Proxy is how this computer sends its traffic to a proxy, as the last
+// look at the sources found it, every few seconds.
+func (c *Collector) Proxy() sysproxy.State {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.proxy
+	p.TUNs = append([]string(nil), p.TUNs...)
+	return p
 }
 
 // Manual lists the controllers added by hand.

@@ -18,6 +18,7 @@ import (
 
 	"flowtrace/internal/kernel"
 	"flowtrace/internal/store"
+	"flowtrace/internal/sysproxy"
 )
 
 // fake is a kernel a test drives.
@@ -415,6 +416,12 @@ func TestDialManualAndManualKey(t *testing.T) {
 		{Manual{Kernel: "clash", Addr: "router.lan:9090"}, "tcp:router.lan:9090", KernelMihomo, true},
 		{Manual{Kernel: KernelSingBox, Addr: "192.168.1.1:9090", Secret: "s"}, "singbox:192.168.1.1:9090", KernelSingBox, false},
 		{Manual{Kernel: KernelSingBox, Addr: "https://router.lan:9090/"}, "singbox:router.lan:9090", KernelSingBox, false},
+		// A v2ray or an Xray, added as either, is one source: which of the
+		// two it is shows once it answers, and it is a v2ray until then. Its
+		// API takes no secret.
+		{Manual{Kernel: KernelV2Ray, Addr: "127.0.0.1:10085"}, "v2ray:127.0.0.1:10085", KernelV2Ray, false},
+		{Manual{Kernel: KernelXray, Addr: " grpc://127.0.0.1:10085/ ", Secret: "unused"}, "v2ray:127.0.0.1:10085", KernelV2Ray, false},
+		{Manual{Kernel: KernelV2Ray, Addr: "http://router.lan:10085"}, "v2ray:router.lan:10085", KernelV2Ray, false},
 	} {
 		src := DialManual(tc.m)
 		_, finder := src.(kernel.ProcessFinder)
@@ -431,6 +438,13 @@ func TestDialManualAndManualKey(t *testing.T) {
 	if ManualKey(at) == ManualKey(Manual{Kernel: KernelSingBox, Addr: at.Addr}) {
 		t.Error("a mihomo and a sing-box at one address have one key")
 	}
+	v2 := ManualKey(Manual{Kernel: KernelV2Ray, Addr: at.Addr})
+	if v2 == ManualKey(at) || v2 == ManualKey(Manual{Kernel: KernelSingBox, Addr: at.Addr}) {
+		t.Error("a v2ray and another kernel at one address have one key")
+	}
+	if v2 != ManualKey(Manual{Kernel: KernelXray, Addr: at.Addr}) {
+		t.Error("a v2ray and an Xray at one address are two sources")
+	}
 }
 
 func TestOpenLocal(t *testing.T) {
@@ -446,6 +460,7 @@ func TestOpenLocal(t *testing.T) {
 		`verge-mihomo`:                   {`pipe:verge-mihomo`, "verge-mihomo", KernelMihomo},
 		`sing-box:pipe:Hiddify\sing-box`: {`pipe:Hiddify\sing-box`, "Hiddify", KernelSingBox},
 		`sing-box:tcp:127.0.0.1:9090`:    {"singbox:127.0.0.1:9090", "127.0.0.1:9090", KernelSingBox},
+		`v2ray:tcp:127.0.0.1:10085`:      {"v2ray:127.0.0.1:10085", "127.0.0.1:10085", KernelV2Ray},
 	} {
 		src := OpenLocal(id)
 		if got := [3]string{src.Key(), src.Name(), kernelOf(src)}; got != want {
@@ -460,14 +475,210 @@ func TestOpenLocal(t *testing.T) {
 func TestListLocal(t *testing.T) {
 	got := listLocal(
 		[]string{`Sparkle\mihomo`, "clash-sing-box", "verge-mihomo"},
-		[]string{`pipe:Hiddify\sing-box`, "pipe:clash-sing-box", "tcp:127.0.0.1:9090"})
+		[]string{`pipe:Hiddify\sing-box`, "pipe:clash-sing-box", "tcp:127.0.0.1:9090"},
+		[]string{"tcp:127.0.0.1:10085", "tcp:127.0.0.1:9090"})
 	want := []string{`mihomo:Sparkle\mihomo`, "mihomo:verge-mihomo",
-		`sing-box:pipe:Hiddify\sing-box`, "sing-box:pipe:clash-sing-box", "sing-box:tcp:127.0.0.1:9090"}
+		`sing-box:pipe:Hiddify\sing-box`, "sing-box:pipe:clash-sing-box", "sing-box:tcp:127.0.0.1:9090",
+		"v2ray:tcp:127.0.0.1:10085", "v2ray:tcp:127.0.0.1:9090"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("listed %q, want %q", got, want)
 	}
-	if got := listLocal(nil, nil); len(got) != 0 {
+	if got := listLocal(nil, nil, nil); len(got) != 0 {
 		t.Errorf("listed %q of nothing", got)
+	}
+}
+
+// The program the system proxy points to is asked what it is when it is
+// named after no kernel, and as the kernel it is named after otherwise.
+func TestProcessKernel(t *testing.T) {
+	for exe, want := range map[string]string{
+		"mihomo.exe": KernelMihomo, "verge-mihomo.exe": KernelMihomo, "clash-meta.exe": KernelMihomo, "Clash.exe": KernelMihomo,
+		"sing-box.exe": KernelSingBox, "SingBox-windows-amd64.exe": KernelSingBox, "clash-sing-box.exe": KernelSingBox,
+		"v2ray.exe": KernelV2Ray, "xray.exe": KernelV2Ray, "wxray.exe": KernelV2Ray, "Xray-windows-64.exe": KernelV2Ray,
+		"my-proxy.exe": "", "naive.exe": "", "": "",
+	} {
+		if got := processKernel(exe); got != want {
+			t.Errorf("processKernel(%q) = %q, want %q", exe, got, want)
+		}
+	}
+}
+
+// counting is a kernel that counts by outbound, as a v2ray or an Xray: of
+// the fake's methods it has a source's alone, its snapshots are of
+// counters, and it knows which of the two kernels it is once it answered.
+type counting struct {
+	f *fake
+
+	mu     sync.Mutex
+	kernel string
+}
+
+func (p *counting) Key() string                                           { return p.f.key }
+func (p *counting) Name() string                                          { return p.f.key }
+func (p *counting) Close()                                                {}
+func (p *counting) Outbounds(context.Context) ([]string, []string, error) { return nil, nil, nil }
+
+func (p *counting) Kernel() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.kernel
+}
+
+func (p *counting) Version(ctx context.Context) (string, error) {
+	if _, err := p.f.Version(ctx); err != nil {
+		return "", err
+	}
+	p.mu.Lock()
+	p.kernel = KernelXray
+	p.mu.Unlock()
+	return "gRPC", nil
+}
+
+func (p *counting) Snapshot(ctx context.Context) (*kernel.Snapshot, error) {
+	s, err := p.f.Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.Aggregate = true
+	return s, nil
+}
+
+// A kernel that counts by outbound is booked by what its counters grow
+// by, to its outbounds; it has no connections, open or idle; and it is the
+// kernel it turns out to be.
+func TestKernelThatCountsByOutbound(t *testing.T) {
+	counter := func(tag string, up, down int64) kernel.Conn {
+		return kernel.Conn{ID: "outbound:" + tag, Node: tag, Upload: up, Download: down}
+	}
+	f := &fake{key: "v2ray:127.0.0.1:10085", down: true, up: 1013, dn: 5024,
+		conns: []kernel.Conn{counter("proxy", 1000, 5000), counter("freedom", 10, 20), counter("idle", 3, 4)}}
+	src := &counting{f: f, kernel: KernelV2Ray}
+	h := openStore(t)
+	h.run(t, Options{
+		Local: func() []string { return nil },
+		Dial:  func(Manual) kernel.Source { return src },
+	})
+	h.c.SetManual([]Manual{{Kernel: KernelV2Ray, Addr: "127.0.0.1:10085"}})
+
+	// Before it has answered, it is the kernel it was added as.
+	waitStatus(t, h.c, func(s Status) bool { return s.Kernel == KernelV2Ray && !s.Connected && s.Err != "" })
+	f.mu.Lock()
+	f.down = false
+	f.mu.Unlock()
+	f.await(t, func() bool { return f.reads > 0 })
+	waitStatus(t, h.c, func(s Status) bool {
+		return s.Connected && s.Kernel == KernelXray && s.Version == "gRPC" && s.Aggregate && s.Open == 0
+	})
+
+	f.set(t, func() {
+		f.up, f.dn = 1113, 5364
+		f.conns = []kernel.Conn{counter("proxy", 1100, 5300), counter("freedom", 10, 60), counter("idle", 3, 4)}
+	})
+	f.set(t, func() {}) // and once more: the read before this one is booked
+	// The kernel started while FlowTrace waited for it: all it has counted
+	// is booked.
+	if got := h.total(t); got.Upload != 1113 || got.Download != 5364 || got.Conns != 0 {
+		t.Errorf("booked %+v, want 1113 up 5364 down and no connections", got)
+	}
+	for node, want := range map[string]store.Totals{
+		"proxy":   {Proxy: store.Amount{Upload: 1100, Download: 5300}},
+		"freedom": {Direct: store.Amount{Upload: 10, Download: 60}},
+		"idle":    {Proxy: store.Amount{Upload: 3, Download: 4}},
+	} {
+		got, err := h.st.Totals(store.Filter{Where: map[store.Dim]string{store.DimNode: node}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("the outbound %s booked %+v, want %+v", node, got, want)
+		}
+	}
+
+	st := h.c.Status()
+	if len(st) != 1 || !st[0].Aggregate || st[0].Open != 0 || st[0].Kernel != KernelXray || st[0].ProcessMode != "" {
+		t.Errorf("status %+v", st)
+	}
+	// What moves now is its outbounds that carry something: none of them
+	// is a connection open, and the counter that stands still is no
+	// connection that idles.
+	flows := h.c.Flows(time.Now())
+	nodes := map[string]bool{}
+	for _, fl := range flows {
+		nodes[fl.Node] = true
+		if fl.Open != 0 || fl.Up+fl.Down <= 0 || fl.Host != "" {
+			t.Errorf("flow %+v", fl)
+		}
+	}
+	if !nodes["proxy"] || !nodes["freedom"] || len(flows) != 3 {
+		// The three that were booked when the kernel started; "idle" among
+		// them, for what it had counted then.
+		t.Errorf("flows %+v", flows)
+	}
+
+	// The same counters of a kernel that lists connections would idle.
+	h.c.mu.Lock()
+	for _, w := range h.c.workers {
+		w.status.Aggregate = false
+	}
+	h.c.mu.Unlock()
+	open := 0
+	for _, fl := range h.c.Flows(time.Now()) {
+		open += fl.Open
+	}
+	if open != 3 {
+		t.Errorf("%d connections open among the flows of a kernel that lists them, want 3", open)
+	}
+}
+
+// What the collector knows of the system proxy is what it was told when it
+// last looked for sources.
+func TestProxy(t *testing.T) {
+	var mu sync.Mutex
+	state := sysproxy.State{Mode: sysproxy.ModeSystemProxy, ProxyEnabled: true, ProxyServer: "127.0.0.1:7890",
+		Loopback: true, Port: 7890, OwnerPID: 4242, OwnerProcess: "mihomo.exe"}
+	h := openStore(t)
+	h.run(t, Options{
+		Local: func() []string { return nil },
+		Proxy: func() sysproxy.State {
+			mu.Lock()
+			defer mu.Unlock()
+			return state
+		},
+	})
+	await := func(want sysproxy.State) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !reflect.DeepEqual(h.c.Proxy(), want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("proxy %+v, want %+v", h.c.Proxy(), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	await(state)
+
+	tun := sysproxy.State{Mode: sysproxy.ModeTUN, TUNs: []string{"mihomo"}}
+	mu.Lock()
+	state = tun
+	mu.Unlock()
+	h.c.rescan <- struct{}{}
+	await(tun)
+	// What it hands out is the caller's to change.
+	h.c.Proxy().TUNs[0] = "changed"
+	if got := h.c.Proxy(); !reflect.DeepEqual(got, tun) {
+		t.Errorf("proxy %+v after a caller changed what it got", got)
+	}
+
+	// A collector that is told nothing reads the system itself.
+	c, err := New(Options{Store: h.st, Local: func() []string { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.opt.Proxy == nil {
+		t.Fatal("no way to read the system proxy")
+	}
+	if got := c.Proxy(); !reflect.DeepEqual(got, sysproxy.State{}) {
+		t.Errorf("proxy %+v before the collector looked", got)
 	}
 }
 
@@ -502,6 +713,23 @@ func TestManualKernelIsKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := again.Manual(); !reflect.DeepEqual(got, []Manual{old[0], added}) || ManualKey(got[1]) != "singbox:192.168.1.2:9090" {
+		t.Errorf("read back as %+v", got)
+	}
+
+	// A v2ray's API is kept as one, without a secret.
+	grpc := Manual{Kernel: KernelV2Ray, Addr: "127.0.0.1:10085"}
+	again.SetManual([]Manual{grpc})
+	if raw, err = h.st.Setting(settingsKey); err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"manual":[{"kernel":"v2ray","addr":"127.0.0.1:10085"}],"process":true}`; raw != want {
+		t.Errorf("kept as\n %s\nwant\n %s", raw, want)
+	}
+	third, err := New(none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := third.Manual(); !reflect.DeepEqual(got, []Manual{grpc}) || ManualKey(got[0]) != "v2ray:127.0.0.1:10085" {
 		t.Errorf("read back as %+v", got)
 	}
 }
