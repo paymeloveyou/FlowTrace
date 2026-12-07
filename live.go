@@ -49,9 +49,23 @@ const (
 	// as a card has room for, until a name carries more: a trickle is thin
 	// also when nothing else moves.
 	liveFull = 128 << 10
-	// liveFrames is how many frames a second the lights run at.
-	liveFrames = 30
+	// liveFrames is how many frames a second the cards glide at, and the
+	// lights run at when one of them is fast; slow lights look as smooth
+	// at liveFramesSlow, and in a window behind another the lights run at
+	// liveFramesAside.
+	liveFrames      = 30
+	liveFramesSlow  = 20
+	liveFramesAside = 15
+	// liveLight is how long a light is, in the length of its band.
+	liveLight = 0.2
 )
+
+// liveBandKey names a band, for its lights' place: its stage and the names
+// of its ends.
+type liveBandKey struct {
+	stage    int
+	from, to string
+}
 
 // liveNode is a name of a stage, with what it carries now.
 type liveNode struct {
@@ -100,9 +114,17 @@ type liveState struct {
 	frame time.Time // of the last frame, for what moves
 	flows []collector.Flow
 	nodes [3]map[string]*liveNode
-	// phase is how far the lights of each band have run, by the stage and
-	// the names of its ends: kept, so that they run on as the bands change.
-	phase map[string]float32
+	// phase is how far the lights of each band have run: kept, so that they
+	// run on as the bands change. They run as they are painted, painted the
+	// last time at painted, without the view being built for each step.
+	phase   map[liveBandKey]float32
+	painted time.Time
+	stops   []ui.GradientStop // of a light, kept from one to the next
+	// paints is how many times the lights were painted, and fps the frames
+	// a second they asked for the last time: for tests, whose window paints
+	// at each refresh.
+	paints int
+	fps    float32
 	// What the pointer is over: a stage and a name of it, or -1.
 	overCol  int
 	overName string
@@ -116,7 +138,7 @@ type liveState struct {
 func (a *app) readLive(now time.Time) {
 	s := &a.live
 	if s.phase == nil {
-		s.phase = map[string]float32{}
+		s.phase = map[liveBandKey]float32{}
 		s.overCol = -1
 	}
 	since := now.Sub(s.asked)
@@ -397,34 +419,52 @@ func (a *app) flowLive(c *ui.Context) {
 					k.lit = k.lit || lit
 				}
 			}
+			focus := s.overCol >= 0
 			var bands [2][]*liveLink
-			busy := false
+			// The lights run at a rate smooth enough for the fastest of them,
+			// in pixels a second, and slower in a window behind another.
+			fps := float32(liveFramesSlow)
 			for i := range links {
 				bands[i] = a.liveBands(links[i], max(most, liveFull))
+				span := colX[i+1] - colX[i] - cardW
 				for _, k := range bands[i] {
-					busy = busy || k.rate >= 1
-				}
-			}
-			// The lights run on by the time since the last frame.
-			if !still {
-				for i := range bands {
-					for _, k := range bands[i] {
-						if k.rate >= 1 {
-							s.phase[liveKey(i, k)] += dt / livePeriod(k.rate)
-						}
+					if liveLit(k, focus) && span*(1+liveLight)/livePeriod(k.rate) > 6*liveFramesSlow {
+						fps = liveFrames
 					}
 				}
 			}
+			if !c.WindowActive() {
+				fps = liveFramesAside
+			}
 
-			focus := s.overCol >= 0
 			area.Children(func() {
-				// Under the cards, the bands.
+				// Under the cards, the bands. The lights run on as they are
+				// painted, by the time since they last were, and ask for the
+				// next paint: the view is not built for it.
 				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(func(p *ui.Painter, r ui.Rect) {
+					now := p.Now()
+					dt := float32(now.Sub(s.painted).Seconds())
+					if s.painted.IsZero() || dt < 0 || dt > 0.25 {
+						dt = 0
+					}
+					s.painted = now
+					s.paints++
+					running := false
 					for i := range bands {
 						x0, x1 := r.X+colX[i]+cardW, r.X+colX[i+1]
 						for _, k := range bands[i] {
-							a.liveBand(p, l, k, x0, x1, r.Y, focus, still, s.phase[liveKey(i, k)])
+							key := liveBandKey{i, k.from.name, k.to.name}
+							lights := !still && liveLit(k, focus)
+							if lights {
+								s.phase[key] += dt / livePeriod(k.rate)
+								running = true
+							}
+							a.liveBand(p, l, k, x0, x1, r.Y, focus, still, lights, s.phase[key])
 						}
+					}
+					if running {
+						p.AnimationFrameRate(fps)
+						s.fps = fps
 					}
 				})
 				overCol, overName := -1, ""
@@ -471,12 +511,12 @@ func (a *app) flowLive(c *ui.Context) {
 			})
 			note(c, "带子越宽，此刻的流量越多；光点沿着带子走，越快越多。点一个名称，到排行里看它今天的明细。").FontSize(11)
 
-			// Another frame: soon while something moves, else when the
-			// collector is next asked; none while the window is minimized,
-			// which would build frames no one sees.
+			// The view again: soon while cards glide, else when the collector
+			// is next asked; not while nothing of the window shows, as it is
+			// built again when it does.
 			switch {
-			case a.minimized:
-			case !still && (busy || moving):
+			case c.WindowHidden():
+			case !still && moving:
 				c.After(time.Second / liveFrames)
 			default:
 				c.After(liveEvery)
@@ -557,9 +597,10 @@ func (a *app) liveBands(links map[[2]*liveNode]*liveLink, most float64) []*liveL
 	return out
 }
 
-// liveKey names a band, for its lights' place.
-func liveKey(stage int, k *liveLink) string {
-	return fmt.Sprintf("%d\x00%s\x00%s", stage, k.from.name, k.to.name)
+// liveLit reports whether lights run along a band: while it carries
+// traffic, and the pointer is over none of the names, or one on its way.
+func liveLit(k *liveLink, focus bool) bool {
+	return k.rate >= 1 && (!focus || k.lit)
 }
 
 // livePeriod is how many seconds a light takes along a band of a rate:
@@ -570,9 +611,9 @@ func livePeriod(rate float64) float32 {
 	return 2.8 - 1.6*t
 }
 
-// liveBand draws a band from x0 to x1, top being the area's, and the
-// lights that run along it while it carries traffic.
-func (a *app) liveBand(p *ui.Painter, l *look, k *liveLink, x0, x1, top float32, focus, still bool, phase float32) {
+// liveBand draws a band from x0 to x1, top being the area's, and, with
+// lights, those that run along it.
+func (a *app) liveBand(p *ui.Painter, l *look, k *liveLink, x0, x1, top float32, focus, still, lights bool, phase float32) {
 	from, to := l.kindColor(k.from.proxy()), l.kindColor(k.to.proxy())
 	alpha := float32(0.3)
 	switch {
@@ -590,12 +631,12 @@ func (a *app) liveBand(p *ui.Painter, l *look, k *liveLink, x0, x1, top float32,
 	}
 	shape := flowLink{Y0: top + k.y0, Y1: top + k.y1, H: k.h}
 	p.FillPathGradient(band(x0, x1, shape), ui.LinearGradient{Angle: 90, From: from.Alpha(alpha), To: to.Alpha(alpha), Oklab: true})
-	if k.rate < 1 || still || focus && !k.lit {
+	if !lights {
 		return
 	}
 	// The lights: the more traffic, the more of them on the way at once.
 	n := 1 + int(clamp01(float32(math.Log10(max(k.rate, 1)/8192)/2.5))*3)
-	const length = 0.2
+	const length = liveLight
 	mid := (x0 + x1) / 2
 	y0, y1 := shape.Y0+k.h/2, shape.Y1+k.h/2
 	hi := l.proxyHi
@@ -609,6 +650,7 @@ func (a *app) liveBand(p *ui.Painter, l *look, k *liveLink, x0, x1, top float32,
 	path.MoveTo(x0, y0)
 	path.CubeTo(mid, y0, mid, y1, x1, y1)
 	path.Cap(ui.ButtCap)
+	curve := newLiveCurve(x0, y0, x1, y1)
 	for j := range n {
 		at := phase + float32(j)/float32(n)
 		at -= float32(math.Floor(float64(at)))
@@ -620,21 +662,89 @@ func (a *app) liveBand(p *ui.Painter, l *look, k *liveLink, x0, x1, top float32,
 		}
 		// Brightest in the middle of its way.
 		glow := 0.45 + 0.55*float32(math.Sin(math.Pi*float64(clamp01(head-length/2))))
-		// A head with a tail that fades: shorter strokes over longer ones,
-		// each as faint as the others.
-		for _, part := range liveTail {
-			from, to := head-length*part[0], head+length*part[1]
-			if to <= 0 || from >= 1 {
-				continue
-			}
-			p.StrokePath(path.Trim(max(from, 0), min(to, 1)), width, hi.Alpha(0.2*glow))
+		// One stroke, from its tail to a little past its head, of what
+		// shows of it on the band: a head with a tail that fades, along it
+		// from left to right, as the band runs. The stroke is trimmed by
+		// length and its gradient runs in x, across the stroke's box and
+		// half its width beyond on either side: each stop goes where its
+		// place along the curve is in x.
+		from, to := head-length, head+length*liveLead
+		shown0, shown1 := max(from, 0), min(to, 1)
+		if shown1-shown0 < 1e-3 {
+			continue
 		}
+		left := curve.xAt(shown0) - width/2
+		span := curve.xAt(shown1) + width/2 - left
+		stop := func(at, alpha float32) ui.GradientStop {
+			return ui.GradientStop{Color: hi.Alpha(alpha * glow), At: (curve.xAt(at) - left) / span}
+		}
+		stops := append(a.live.stops[:0], stop(shown0, liveGlowAt((shown0-from)/(to-from))))
+		for _, s := range liveTrail {
+			if at := from + s.at*(to-from); at > shown0 && at < shown1 {
+				stops = append(stops, stop(at, s.alpha))
+			}
+		}
+		stops = append(stops, stop(shown1, liveGlowAt((shown1-from)/(to-from))))
+		a.live.stops = stops
+		p.StrokePathGradient(path.Trim(shown0, shown1), width, ui.LinearGradient{Angle: 90, Stops: stops})
 	}
 }
 
-// liveTail is the strokes of a light, each from how far behind its head to
-// how far before it, in the light's length.
-var liveTail = [...][2]float32{{1, 0.1}, {0.68, 0.07}, {0.42, 0.04}, {0.22, 0.02}, {0.09, 0}}
+// liveLead is how far past its head a light reaches, in its length.
+const liveLead = 0.1
+
+// liveTrail is how bright a light is along it, from its tail (0) to as far
+// past its head as it reaches (1): as five strokes of a tail that fades
+// laid over each other, each a fifth as bright.
+var liveTrail = [...]struct{ at, alpha float32 }{
+	{0, 0.12}, {0.29, 0.28}, {0.53, 0.42}, {0.71, 0.54}, {0.83, 0.63}, {0.91, 0.67}, {0.95, 0.4}, {1, 0},
+}
+
+// liveCurve is where in x a band's curve is at each fraction of its
+// length, as a Path trims it.
+type liveCurve struct{ x, at [liveCurveN + 1]float32 }
+
+const liveCurveN = 24
+
+func newLiveCurve(x0, y0, x1, y1 float32) liveCurve {
+	var c liveCurve
+	mid := (x0 + x1) / 2
+	px, py, length := x0, y0, float32(0)
+	for i := range c.x {
+		t := float32(i) / liveCurveN
+		u := 1 - t
+		x := u*u*u*x0 + 3*u*t*mid + t*t*t*x1
+		y := u*u*(u+3*t)*y0 + t*t*(3*u+t)*y1
+		length += float32(math.Hypot(float64(x-px), float64(y-py)))
+		c.x[i], c.at[i] = x, length
+		px, py = x, y
+	}
+	for i := range c.at {
+		c.at[i] /= max(length, 1e-6)
+	}
+	return c
+}
+
+// xAt is the x of the curve at a fraction of its length.
+func (c *liveCurve) xAt(at float32) float32 {
+	for i := 1; i < len(c.at); i++ {
+		if at <= c.at[i] {
+			return c.x[i-1] + (c.x[i]-c.x[i-1])*clamp01((at-c.at[i-1])/max(c.at[i]-c.at[i-1], 1e-6))
+		}
+	}
+	return c.x[liveCurveN]
+}
+
+// liveGlowAt is how bright a light is at a place along it, from 0 to 1.
+func liveGlowAt(at float32) float32 {
+	for i := 1; i < len(liveTrail); i++ {
+		a, b := liveTrail[i-1], liveTrail[i]
+		if at <= b.at {
+			return a.alpha + (b.alpha-a.alpha)*clamp01((at-a.at)/(b.at-a.at))
+		}
+	}
+	return liveTrail[len(liveTrail)-1].alpha
+}
 
 // liveNodeCard is a name of a stage: its card, at its place. It reports
 // whether the pointer is over it, and whether it was clicked.

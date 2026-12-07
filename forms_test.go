@@ -663,33 +663,17 @@ func TestFlowLive(t *testing.T) {
 		t.Errorf("still %d domains after their connections closed", len(s.nodes[0]))
 	}
 
-	// Asked for less motion, nothing runs: the bands alone tell.
+	// Asked for less motion, nothing runs once the view is built again:
+	// the bands alone tell.
 	a.calm = true
-	s.phase = map[string]float32{}
+	tt.Advance(time.Second)
+	s.phase = map[liveBandKey]float32{}
 	tt.Advance(2 * time.Second)
 	if len(s.phase) != 0 {
 		t.Error("lights ran with less motion asked")
 	}
 	capture(t, tt, "flow-live-calm")
 	a.calm = false
-
-	// Minimized, the window builds no frames for the lights; restored, they
-	// run again.
-	tt.Advance(time.Second)
-	a.minimized = true
-	tt.Frame()
-	tt.Advance(time.Second)
-	at := s.frame
-	tt.Advance(2 * time.Second)
-	if !s.frame.Equal(at) {
-		t.Errorf("frames went on in a minimized window, the last %v later", s.frame.Sub(at))
-	}
-	a.minimized = false
-	tt.Frame()
-	tt.Advance(200 * time.Millisecond)
-	if s.frame.Sub(at) < 2*time.Second+200*time.Millisecond {
-		t.Errorf("no frames once restored: the last %v after", s.frame.Sub(at))
-	}
 
 	// With no kernel, it waits.
 	back.status = nil
@@ -743,6 +727,75 @@ func TestLiveColumnKeepsPlaces(t *testing.T) {
 		if got := order(); got != c.want {
 			t.Errorf("%s, want %s", got, c.want)
 		}
+	}
+}
+
+// The lights run as they are painted, the view built for the collector's
+// reads alone, twice a second: at 30 frames a second for fast lights, 20 for
+// slow ones, 15 in a window behind another, none in one hidden or with less
+// motion. The window of a test paints at each refresh, whatever the frames
+// asked: what the lights asked for is told by s.fps.
+func TestFlowLiveFrames(t *testing.T) {
+	a, back := newTestApp(t)
+	views := 0
+	tt := ui.NewTester(func(c *ui.Context) { views++; a.view(c) }, 1060, 740)
+	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(2 * time.Second)
+	s := &a.live
+	second := func() (built, painted int) {
+		v, p := views, s.paints
+		tt.Advance(time.Second)
+		return views - v, s.paints - p
+	}
+	check := func(what string, fps float32) {
+		t.Helper()
+		s.fps = 0
+		built, painted := second()
+		if built > 3 || painted < 20 || s.fps != fps {
+			t.Errorf("%s: %d views built, %d paints in a second, at %v frames a second, want %v",
+				what, built, painted, s.fps, fps)
+		}
+	}
+	// The frames follow how fast the lights run in pixels: in a wide window
+	// fast ones cross far, ...
+	tt.SetSize(1600, 900)
+	tt.Advance(time.Second)
+	check("fast lights, wide", liveFrames)
+	tt.SetWindowActive(false)
+	tt.Advance(100 * time.Millisecond)
+	check("behind another window", liveFramesAside)
+	tt.SetWindowActive(true)
+	tt.Advance(100 * time.Millisecond)
+	check("in front again", liveFrames)
+
+	// ... in a narrow one not as far, and a trickle runs slower.
+	tt.SetSize(1060, 740)
+	tt.Advance(time.Second)
+	check("fast lights, narrow", liveFramesSlow)
+	back.flows = testFlows()[5:6]
+	back.flows[0].Up, back.flows[0].Down = 100, 300
+	tt.Advance(2 * time.Second)
+	check("slow lights", liveFramesSlow)
+
+	tt.SetWindowHidden(true)
+	tt.Advance(100 * time.Millisecond)
+	if built, painted := second(); built != 0 || painted != 0 {
+		t.Errorf("hidden: %d views built, %d paints in a second", built, painted)
+	}
+	tt.SetWindowHidden(false)
+	if built, painted := second(); built == 0 || painted < 20 {
+		t.Errorf("shown again: %d views built, %d paints in a second", built, painted)
+	}
+
+	// With less motion the lights stop once the view is built again.
+	a.calm = true
+	tt.Advance(time.Second)
+	phase := fmt.Sprint(s.phase)
+	if built, painted := second(); built > 3 || painted > built+1 || fmt.Sprint(s.phase) != phase {
+		t.Errorf("with less motion: %d views built, %d paints in a second, lights at %s from %s",
+			built, painted, fmt.Sprint(s.phase), phase)
 	}
 }
 
