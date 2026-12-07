@@ -48,16 +48,17 @@ type authAnswer struct {
 // controller the user has added, whether it answers or not, and for a v2ray
 // or an Xray, whose API takes no secret.
 //
-// Each port is asked once a minute at the most. Nothing is asked before the
+// The ports of the program are those of the snapshot the sources are
+// looked for in. Each port is asked once a minute at the most. Nothing is asked before the
 // sources have been looked at once: a kernel that is read through its pipe
 // has not been connected to yet.
-func (c *Collector) authHint(ctx context.Context, proxy sysproxy.State) (addr, kern string) {
+func (c *Collector) authHint(ctx context.Context, snap *sysproxy.Snapshot, proxy sysproxy.State) (addr, kern string) {
 	owner := processKernel(proxy.OwnerProcess)
 	if !proxy.ProxyEnabled || proxy.OwnerPID == 0 || owner == KernelV2Ray {
 		c.auth = nil
 		return "", ""
 	}
-	listening := c.opt.Listeners(proxy.OwnerPID)
+	listening := c.listeners(snap, proxy.OwnerPID)
 	on := map[string]bool{}
 	for _, at := range listening {
 		on[at] = true

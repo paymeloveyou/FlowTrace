@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"flowtrace/internal/sysproxy"
 )
 
 func TestNewLocal(t *testing.T) {
@@ -41,7 +43,7 @@ func TestControllersAmongThePortsOfAProcess(t *testing.T) {
 
 	self := map[uint32]bool{uint32(os.Getpid()): true}
 	var heard []string
-	for _, l := range listening(self) {
+	for _, l := range listening(sysproxy.TakeSnapshot(), self) {
 		heard = append(heard, l.addr)
 	}
 	for _, addr := range []string{xray.addr, v2ray.addr, other.addr, h1.Listener.Addr().String(), silent.Addr().String()} {
@@ -49,27 +51,27 @@ func TestControllersAmongThePortsOfAProcess(t *testing.T) {
 			t.Errorf("%s is not among the ports listened on: %q", addr, heard)
 		}
 	}
-	if got := listening(map[uint32]bool{}); len(got) != 0 {
+	if got := listening(sysproxy.TakeSnapshot(), map[uint32]bool{}); len(got) != 0 {
 		t.Errorf("ports of no process: %v", got)
 	}
 
 	want := []string{xray.addr, v2ray.addr}
 	slices.Sort(want)
 	var cache probes
-	if got := cache.controllers(self); !reflect.DeepEqual(got, want) {
+	if got := cache.controllers(sysproxy.TakeSnapshot(), self); !reflect.DeepEqual(got, want) {
 		t.Fatalf("controllers %q, want %q", got, want)
 	}
 	// Asked again at once, no port is.
 	asked := func() int32 { return xray.calls.Load() + v2ray.calls.Load() + other.calls.Load() }
 	before := asked()
-	if got := cache.controllers(self); !reflect.DeepEqual(got, want) || asked() != before {
+	if got := cache.controllers(sysproxy.TakeSnapshot(), self); !reflect.DeepEqual(got, want) || asked() != before {
 		t.Errorf("the second time: controllers %q, %d calls more", got, asked()-before)
 	}
 	// Without a process, nothing is opened, and nothing remembered.
-	if got := cache.controllers(nil); got != nil || asked() != before {
+	if got := cache.controllers(sysproxy.TakeSnapshot(), nil); got != nil || asked() != before {
 		t.Errorf("without a process: %q", got)
 	}
-	if got := cache.controllers(self); !reflect.DeepEqual(got, want) || asked() == before {
+	if got := cache.controllers(sysproxy.TakeSnapshot(), self); !reflect.DeepEqual(got, want) || asked() == before {
 		t.Errorf("after the process came back: controllers %q, %d calls more", got, asked()-before)
 	}
 

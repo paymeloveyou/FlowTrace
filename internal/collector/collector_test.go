@@ -81,7 +81,9 @@ func (f *fake) set(t *testing.T, change func()) {
 	change()
 	at := f.reads
 	f.mu.Unlock()
-	f.await(t, func() bool { return f.reads > at })
+	// Wait for the snapshot after the one that read the change, so that the
+	// collector has finished booking it before the test inspects the result.
+	f.await(t, func() bool { return f.reads > at+1 })
 }
 
 func (f *fake) await(t *testing.T, ok func() bool) {

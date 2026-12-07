@@ -11,6 +11,8 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+
+	"flowtrace/internal/sysproxy"
 )
 
 func TestNewLocal(t *testing.T) {
@@ -69,7 +71,7 @@ func TestControllersAmongThePortsOfAProcess(t *testing.T) {
 
 	self := map[uint32]bool{uint32(os.Getpid()): true}
 	var heard []string
-	for _, l := range listening(self) {
+	for _, l := range listening(sysproxy.TakeSnapshot(), self) {
 		heard = append(heard, l.addr)
 	}
 	_, port, _ := net.SplitHostPort(every.Addr().String())
@@ -78,24 +80,24 @@ func TestControllersAmongThePortsOfAProcess(t *testing.T) {
 			t.Errorf("%s is not among the ports listened on: %q", addr, heard)
 		}
 	}
-	if got := listening(map[uint32]bool{}); len(got) != 0 {
+	if got := listening(sysproxy.TakeSnapshot(), map[uint32]bool{}); len(got) != 0 {
 		t.Errorf("ports of no process: %v", got)
 	}
 
 	want := []string{api.Listener.Addr().String()}
-	if got := controllers(self); !reflect.DeepEqual(got, want) {
+	if got := controllers(sysproxy.TakeSnapshot(), self); !reflect.DeepEqual(got, want) {
 		t.Fatalf("controllers %q, want %q", got, want)
 	}
 	// Asked again at once, no port is.
 	before := asked.Load()
-	if got := controllers(self); !reflect.DeepEqual(got, want) || asked.Load() != before {
+	if got := controllers(sysproxy.TakeSnapshot(), self); !reflect.DeepEqual(got, want) || asked.Load() != before {
 		t.Errorf("the second time: controllers %q, %d requests more", got, asked.Load()-before)
 	}
 	// Without a process, nothing is opened, and nothing remembered.
-	if got := controllers(nil); got != nil || asked.Load() != before {
+	if got := controllers(sysproxy.TakeSnapshot(), nil); got != nil || asked.Load() != before {
 		t.Errorf("without a process: %q", got)
 	}
-	if got := controllers(self); !reflect.DeepEqual(got, want) || asked.Load() == before {
+	if got := controllers(sysproxy.TakeSnapshot(), self); !reflect.DeepEqual(got, want) || asked.Load() == before {
 		t.Errorf("after the process came back: controllers %q, %d requests more", got, asked.Load()-before)
 	}
 }

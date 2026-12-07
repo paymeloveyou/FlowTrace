@@ -4,18 +4,16 @@ package singbox
 
 import (
 	"context"
-	"encoding/binary"
 	"net"
-	"net/netip"
 	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/Microsoft/go-winio"
-	"golang.org/x/sys/windows"
+
+	"flowtrace/internal/sysproxy"
 )
 
 const pipeRoot = `\\.\pipe\`
@@ -26,7 +24,11 @@ const pipeRoot = `\\.\pipe\`
 // the loopback address of a port a sing-box process listens on, once that
 // port answered as the kernel's API without a secret. A controller that
 // asks for one is the user's to add, with it.
-func Discover() []string {
+func Discover() []string { return DiscoverFrom(sysproxy.TakeSnapshot()) }
+
+// DiscoverFrom is Discover, with the processes and their ports read from a
+// snapshot of the system.
+func DiscoverFrom(snap *sysproxy.Snapshot) []string {
 	var found []string
 	if entries, err := os.ReadDir(pipeRoot); err == nil {
 		for _, e := range entries {
@@ -35,7 +37,7 @@ func Discover() []string {
 			}
 		}
 	}
-	for _, addr := range controllers(processes()) {
+	for _, addr := range controllers(snap, processes(snap)) {
 		found = append(found, "tcp:"+addr)
 	}
 	return found
@@ -46,10 +48,16 @@ func Discover() []string {
 // its address: the program the system proxy points to may be a sing-box
 // under another name. Those Discover finds by their names are left to it.
 func DiscoverPIDs(pids map[uint32]bool) []string {
+	return DiscoverPIDsFrom(sysproxy.TakeSnapshot(), pids)
+}
+
+// DiscoverPIDsFrom is DiscoverPIDs, with the processes and their ports read
+// from a snapshot of the system.
+func DiscoverPIDsFrom(snap *sysproxy.Snapshot, pids map[uint32]bool) []string {
 	if len(pids) == 0 {
 		return nil
 	}
-	known := processes()
+	known := processes(snap)
 	rest := map[uint32]bool{}
 	for pid := range pids {
 		if !known[pid] {
@@ -57,7 +65,7 @@ func DiscoverPIDs(pids map[uint32]bool) []string {
 		}
 	}
 	var found []string
-	for _, addr := range given.controllers(rest) {
+	for _, addr := range given.controllers(snap, rest) {
 		found = append(found, "tcp:"+addr)
 	}
 	return found
@@ -84,21 +92,8 @@ func NewLocal(desc string) *Client {
 
 // processes is the IDs of the running processes named after sing-box
 // (sing-box.exe, sing-box-windows-amd64.exe).
-func processes() map[uint32]bool {
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return nil
-	}
-	defer windows.CloseHandle(snap)
-	var e windows.ProcessEntry32
-	e.Size = uint32(unsafe.Sizeof(e))
-	pids := map[uint32]bool{}
-	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		if looksLikeSingBox(windows.UTF16ToString(e.ExeFile[:])) {
-			pids[e.ProcessID] = true
-		}
-	}
-	return pids
+func processes(snap *sysproxy.Snapshot) map[uint32]bool {
+	return snap.PIDs(looksLikeSingBox)
 }
 
 // listener is a port a process listens on, by the loopback address that
@@ -108,58 +103,15 @@ type listener struct {
 	addr string
 }
 
-var getExtendedTCPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
-
 // listening is the TCP ports the processes listen on that this computer
 // reaches at a loopback address: those bound to one, and those bound to
 // every address.
-func listening(pids map[uint32]bool) []listener {
-	const (
-		afInet                   = 2
-		tcpTableOwnerPIDListener = 3
-		rowSize                  = 24 // MIB_TCPROW_OWNER_PID: six DWORDs
-	)
-	if getExtendedTCPTable.Find() != nil {
-		return nil
-	}
-	// The table is asked for its size, then read; it may grow in between.
-	var buf []byte
-	var size uint32
-	for range 4 {
-		var p *byte
-		if len(buf) > 0 {
-			p = &buf[0]
-		}
-		ret, _, _ := getExtendedTCPTable.Call(uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&size)),
-			0, afInet, tcpTableOwnerPIDListener, 0)
-		if ret == 0 {
-			break
-		}
-		if windows.Errno(ret) != windows.ERROR_INSUFFICIENT_BUFFER {
-			return nil
-		}
-		buf = make([]byte, size)
-	}
-	if len(buf) < 4 {
-		return nil
-	}
+func listening(snap *sysproxy.Snapshot, pids map[uint32]bool) []listener {
 	var out []listener
-	rows := buf[4:]
-	for n := binary.LittleEndian.Uint32(buf); n > 0 && len(rows) >= rowSize; n, rows = n-1, rows[rowSize:] {
-		// state, local address, local port, remote address, remote port,
-		// owner: the address and the port as they go on the wire.
-		pid := binary.LittleEndian.Uint32(rows[20:])
-		if !pids[pid] {
-			continue
+	for pid := range pids {
+		for _, addr := range snap.ProcessListeners(pid) {
+			out = append(out, listener{pid, addr})
 		}
-		ip := netip.AddrFrom4([4]byte(rows[4:8]))
-		switch {
-		case ip.IsUnspecified():
-			ip = netip.AddrFrom4([4]byte{127, 0, 0, 1})
-		case !ip.IsLoopback():
-			continue
-		}
-		out = append(out, listener{pid, netip.AddrPortFrom(ip, binary.BigEndian.Uint16(rows[8:])).String()})
 	}
 	return out
 }
@@ -191,11 +143,13 @@ var named, given probes
 
 // controllers is the loopback addresses at which the processes named after
 // sing-box serve its API without a secret.
-func controllers(pids map[uint32]bool) []string { return named.controllers(pids) }
+func controllers(snap *sysproxy.Snapshot, pids map[uint32]bool) []string {
+	return named.controllers(snap, pids)
+}
 
 // controllers is the loopback addresses at which the processes serve
 // sing-box's API without a secret. Without such a process it opens nothing.
-func (p *probes) controllers(pids map[uint32]bool) []string {
+func (p *probes) controllers(snap *sysproxy.Snapshot, pids map[uint32]bool) []string {
 	p.Lock()
 	defer p.Unlock()
 	api, at := map[listener]bool{}, map[listener]time.Time{}
@@ -205,7 +159,7 @@ func (p *probes) controllers(pids map[uint32]bool) []string {
 	}
 	now := time.Now()
 	var ask []listener
-	for _, l := range listening(pids) {
+	for _, l := range listening(snap, pids) {
 		if when, ok := p.at[l]; ok && (p.api[l] || now.Sub(when) < probeAgain) {
 			api[l], at[l] = p.api[l], when
 			continue

@@ -18,11 +18,15 @@ const internetSettings = `Software\Microsoft\Windows\CurrentVersion\Internet Set
 // Detect reads how this computer sends its traffic to a proxy now: the
 // system proxy from the registry, the program that listens where it points
 // when that is on this computer, and the virtual adapters that are up.
-func Detect() State {
+func Detect() State { return DetectFrom(TakeSnapshot()) }
+
+// DetectFrom is Detect, with the program the system proxy points to found
+// in a snapshot of the system.
+func DetectFrom(snap *Snapshot) State {
 	s := readSettings()
 	if s.ProxyEnabled && s.Loopback && s.Port != 0 {
-		if s.OwnerPID = portOwner(s.Port); s.OwnerPID != 0 {
-			s.OwnerProcess = processName(s.OwnerPID)
+		if s.OwnerPID = snap.portOwner(s.Port); s.OwnerPID != 0 {
+			s.OwnerProcess = snap.ProcessName(s.OwnerPID)
 		}
 	}
 	s.TUNs = detectTUNs()
@@ -55,12 +59,6 @@ func readSettings() State {
 	return stateOf(enabled, text("ProxyServer"), text("ProxyOverride"), text("AutoConfigURL"))
 }
 
-// listener is a TCP port a process listens on.
-type listener struct {
-	pid  uint32
-	addr netip.AddrPort
-}
-
 var getExtendedTCPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
 
 // The two tables of listeners, and what a row of each is.
@@ -71,11 +69,15 @@ const (
 	tcpTableOwnerPIDListener = 3
 )
 
-// listeners is the TCP ports listened on at the addresses of a family,
-// each with its process.
-func listeners(family uintptr) []listener {
+// readListeners is the TCP ports listened on at the addresses of IPv4, or
+// of IPv6, each with its process.
+func readListeners(v6 bool) []listener {
 	if getExtendedTCPTable.Find() != nil {
 		return nil
+	}
+	family := uintptr(afInet)
+	if v6 {
+		family = afInet6
 	}
 	// The table is asked for its size, then read; it may grow in between.
 	var buf []byte
@@ -124,64 +126,19 @@ func listeners(family uintptr) []listener {
 	return out
 }
 
-// portOwner is the process that listens on a port at a loopback address,
-// or at every address: 0 when none does. One that listens at the loopback
-// address alone is the one a connection to it reaches.
-func portOwner(port uint16) uint32 {
-	var every uint32
-	for _, family := range []uintptr{afInet, afInet6} {
-		for _, l := range listeners(family) {
-			switch ip := l.addr.Addr().Unmap(); {
-			case l.addr.Port() != port || l.pid == 0:
-			case ip.IsLoopback():
-				return l.pid
-			case ip.IsUnspecified() && every == 0:
-				every = l.pid
-			}
-		}
-	}
-	return every
-}
-
-// ProcessListeners is the TCP ports a process listens on that this
-// computer reaches at a loopback address, each as 127.0.0.1:port, in
-// order: those bound to a loopback address, and those bound to every
-// address.
-func ProcessListeners(pid uint32) []string {
-	if pid == 0 {
-		return nil
-	}
-	var out []string
-	for _, l := range listeners(afInet) {
-		if l.pid != pid {
-			continue
-		}
-		ip := l.addr.Addr()
-		switch {
-		case ip.IsUnspecified():
-			ip = netip.AddrFrom4([4]byte{127, 0, 0, 1})
-		case !ip.IsLoopback():
-			continue
-		}
-		out = append(out, netip.AddrPortFrom(ip, l.addr.Port()).String())
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-// processName is the name of the program a process runs, as mihomo.exe.
-func processName(pid uint32) string {
+// readProcesses is the name of the program each process that runs runs,
+// as mihomo.exe, by the process's ID.
+func readProcesses() map[uint32]string {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer windows.CloseHandle(snap)
 	var e windows.ProcessEntry32
 	e.Size = uint32(unsafe.Sizeof(e))
+	procs := make(map[uint32]string, 256)
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		if e.ProcessID == pid {
-			return windows.UTF16ToString(e.ExeFile[:])
-		}
+		procs[e.ProcessID] = windows.UTF16ToString(e.ExeFile[:])
 	}
-	return ""
+	return procs
 }

@@ -8,9 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
 
 	"flowtrace/internal/sysproxy"
 )
@@ -19,25 +16,35 @@ import (
 // each as NewLocal takes it: "tcp:" and the loopback address of a port
 // such a process listens on, once that port answered as the StatsService.
 // The kernels have no pipe to find them by.
-func Discover() []string {
-	return descs(named.controllers(processes()))
+func Discover() []string { return DiscoverFrom(sysproxy.TakeSnapshot()) }
+
+// DiscoverFrom is Discover, with the processes and their ports read from a
+// snapshot of the system.
+func DiscoverFrom(snap *sysproxy.Snapshot) []string {
+	return descs(named.controllers(snap, processes(snap)))
 }
 
 // DiscoverPIDs is Discover for the processes given, whatever their names:
 // the program the system proxy points to may be a kernel under another
 // name. Those Discover finds by their names are left to it.
 func DiscoverPIDs(pids map[uint32]bool) []string {
+	return DiscoverPIDsFrom(sysproxy.TakeSnapshot(), pids)
+}
+
+// DiscoverPIDsFrom is DiscoverPIDs, with the processes and their ports read
+// from a snapshot of the system.
+func DiscoverPIDsFrom(snap *sysproxy.Snapshot, pids map[uint32]bool) []string {
 	if len(pids) == 0 {
 		return nil
 	}
-	known := processes()
+	known := processes(snap)
 	rest := map[uint32]bool{}
 	for pid := range pids {
 		if !known[pid] {
 			rest[pid] = true
 		}
 	}
-	return descs(given.controllers(rest))
+	return descs(given.controllers(snap, rest))
 }
 
 func descs(addrs []string) []string {
@@ -54,21 +61,8 @@ func NewLocal(desc string) *Client {
 }
 
 // processes is the IDs of the running processes named as the kernels are.
-func processes() map[uint32]bool {
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return nil
-	}
-	defer windows.CloseHandle(snap)
-	var e windows.ProcessEntry32
-	e.Size = uint32(unsafe.Sizeof(e))
-	pids := map[uint32]bool{}
-	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		if looksLikeV2RayCore(windows.UTF16ToString(e.ExeFile[:])) {
-			pids[e.ProcessID] = true
-		}
-	}
-	return pids
+func processes(snap *sysproxy.Snapshot) map[uint32]bool {
+	return snap.PIDs(looksLikeV2RayCore)
 }
 
 // listener is a port a process listens on, by the loopback address that
@@ -80,10 +74,10 @@ type listener struct {
 
 // listening is the TCP ports the processes listen on that this computer
 // reaches at a loopback address.
-func listening(pids map[uint32]bool) []listener {
+func listening(snap *sysproxy.Snapshot, pids map[uint32]bool) []listener {
 	var out []listener
 	for pid := range pids {
-		for _, addr := range sysproxy.ProcessListeners(pid) {
+		for _, addr := range snap.ProcessListeners(pid) {
 			out = append(out, listener{pid, addr})
 		}
 	}
@@ -116,7 +110,7 @@ var named, given probes
 
 // controllers is the loopback addresses at which the processes serve the
 // StatsService. Without such a process it opens nothing.
-func (p *probes) controllers(pids map[uint32]bool) []string {
+func (p *probes) controllers(snap *sysproxy.Snapshot, pids map[uint32]bool) []string {
 	p.Lock()
 	defer p.Unlock()
 	api, at := map[listener]bool{}, map[listener]time.Time{}
@@ -126,7 +120,7 @@ func (p *probes) controllers(pids map[uint32]bool) []string {
 	}
 	now := time.Now()
 	var ask []listener
-	for _, l := range listening(pids) {
+	for _, l := range listening(snap, pids) {
 		if when, ok := p.at[l]; ok && (p.api[l] || now.Sub(when) < probeAgain) {
 			api[l], at[l] = p.api[l], when
 			continue

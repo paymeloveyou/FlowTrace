@@ -89,15 +89,16 @@ type Options struct {
 // computer, each as OpenLocal takes it: the kernel, a colon, and what the
 // kernel's package calls the controller.
 func DiscoverLocal() []string {
-	return discoverLocal(sysproxy.Detect())
+	snap := sysproxy.TakeSnapshot()
+	return discoverLocal(snap, sysproxy.DetectFrom(snap))
 }
 
-// discoverLocal is DiscoverLocal with what is known of the system proxy.
-// The kernels are found by their names; the program the system proxy
-// points to is asked as well when it is named after none of them, as a
-// kernel someone renamed.
-func discoverLocal(proxy sysproxy.State) []string {
-	singboxes, v2rays := singbox.Discover(), v2ray.Discover()
+// discoverLocal is DiscoverLocal with what is known of the system proxy,
+// in a snapshot of the system's processes and their ports. The kernels are
+// found by their names; the program the system proxy points to is asked as
+// well when it is named after none of them, as a kernel someone renamed.
+func discoverLocal(snap *sysproxy.Snapshot, proxy sysproxy.State) []string {
+	singboxes, v2rays := singbox.DiscoverFrom(snap), v2ray.DiscoverFrom(snap)
 	if proxy.ProxyEnabled && proxy.OwnerPID != 0 {
 		owner := map[uint32]bool{proxy.OwnerPID: true}
 		// A program named after a kernel is asked as that kernel alone: the
@@ -105,10 +106,10 @@ func discoverLocal(proxy sysproxy.State) []string {
 		// are a sing-box's or an Xray's.
 		is := processKernel(proxy.OwnerProcess)
 		if is == "" || is == KernelSingBox {
-			singboxes = append(singboxes, singbox.DiscoverPIDs(owner)...)
+			singboxes = append(singboxes, singbox.DiscoverPIDsFrom(snap, owner)...)
 		}
 		if is == "" || is == KernelV2Ray {
-			v2rays = append(v2rays, v2ray.DiscoverPIDs(owner)...)
+			v2rays = append(v2rays, v2ray.DiscoverPIDsFrom(snap, owner)...)
 		}
 	}
 	return listLocal(mihomo.Discover(), singboxes, v2rays)
@@ -220,13 +221,18 @@ const settingsKey = "collector"
 // Collector is the running collection.
 type Collector struct {
 	opt Options
-	// local lists the local controllers, given the system proxy as it was
-	// just read.
-	local func(sysproxy.State) []string
+	// The sources are looked for in one snapshot of the system each time,
+	// which proxy reads the system proxy from, local lists the local
+	// controllers from, given the system proxy as it was just read, and
+	// listeners the ports of a process from: what Options sets, or the
+	// same in the snapshot.
+	proxy     func(*sysproxy.Snapshot) sysproxy.State
+	local     func(*sysproxy.Snapshot, sysproxy.State) []string
+	listeners func(*sysproxy.Snapshot, uint32) []string
 
 	mu      sync.Mutex
 	set     settings
-	proxy   sysproxy.State // as the last look at the sources found it
+	sys     sysproxy.State // the system proxy, as the last look at the sources found it
 	workers map[string]*worker
 	ledgers map[string]tally.Ledger
 	scanned bool // the local controllers have been listed once
@@ -271,7 +277,7 @@ func New(opt Options) (*Collector, error) {
 	if opt.Logf == nil {
 		opt.Logf = func(string, ...any) {}
 	}
-	local := func(sysproxy.State) []string { return opt.Local() }
+	local := func(*sysproxy.Snapshot, sysproxy.State) []string { return opt.Local() }
 	switch {
 	case opt.Local == nil && opt.Open == nil:
 		// The collector's own search takes the system proxy it has just
@@ -286,18 +292,22 @@ func New(opt Options) (*Collector, error) {
 	if opt.Dial == nil {
 		opt.Dial = DialManual
 	}
+	proxy := func(*sysproxy.Snapshot) sysproxy.State { return opt.Proxy() }
 	if opt.Proxy == nil {
-		opt.Proxy = sysproxy.Detect
+		opt.Proxy, proxy = sysproxy.Detect, sysproxy.DetectFrom
 	}
+	listeners := func(_ *sysproxy.Snapshot, pid uint32) []string { return opt.Listeners(pid) }
 	if opt.Listeners == nil {
-		opt.Listeners = sysproxy.ProcessListeners
+		opt.Listeners, listeners = sysproxy.ProcessListeners, (*sysproxy.Snapshot).ProcessListeners
 	}
 	c := &Collector{
-		opt:     opt,
-		local:   local,
-		workers: map[string]*worker{},
-		ledgers: map[string]tally.Ledger{},
-		rescan:  make(chan struct{}, 1),
+		opt:       opt,
+		proxy:     proxy,
+		local:     local,
+		listeners: listeners,
+		workers:   map[string]*worker{},
+		ledgers:   map[string]tally.Ledger{},
+		rescan:    make(chan struct{}, 1),
 	}
 	raw, err := opt.Store.Setting(settingsKey)
 	if err != nil {
@@ -351,12 +361,14 @@ func (c *Collector) Run(ctx context.Context) {
 // sync starts a reader for each source that is there and stops those of
 // the sources that are gone.
 func (c *Collector) sync(ctx context.Context) {
-	proxy := c.opt.Proxy()
-	local := c.local(proxy)
-	proxy.AuthAddr, proxy.AuthKernel = c.authHint(ctx, proxy)
+	// What runs and listens is asked of the system once for all of it.
+	snap := sysproxy.TakeSnapshot()
+	proxy := c.proxy(snap)
+	local := c.local(snap, proxy)
+	proxy.AuthAddr, proxy.AuthKernel = c.authHint(ctx, snap, proxy)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.proxy = proxy
+	c.sys = proxy
 
 	want := map[string]bool{}
 	for _, name := range local {
@@ -457,7 +469,18 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 		lastAt    time.Time
 		lastUp    int64
 		lastDown  int64
+		// beat is what the read being booked moved, path by path. Its
+		// paths are made only once something moved: a kernel read twice a
+		// second mostly idles.
+		beat pulse
 	)
+	each := func(d tally.Dims, up, down int64) {
+		if beat.moved == nil {
+			beat.moved = make(map[tally.Dims][2]int64, 4)
+		}
+		v := beat.moved[d]
+		beat.moved[d] = [2]int64{v[0] + up, v[1] + down}
+	}
 	wait := func(d time.Duration) bool {
 		t := time.NewTimer(d)
 		defer t.Stop()
@@ -554,14 +577,11 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 			c.ledgers[key] = l
 		}
 		// What this read books is also the traffic of this moment.
-		beat := pulse{from: lastAt, to: now, moved: map[tally.Dims][2]int64{}}
+		beat = pulse{from: lastAt, to: now}
 		if lastAt.IsZero() {
 			beat.from = now.Add(-c.opt.Interval)
 		}
-		w.tracker.Each = func(d tally.Dims, up, down int64) {
-			v := beat.moved[d]
-			beat.moved[d] = [2]int64{v[0] + up, v[1] + down}
-		}
+		w.tracker.Each = each
 		w.tracker.ApplyAt(snap, now, l)
 		w.tracker.Each = nil
 		w.beat(beat)
@@ -797,7 +817,7 @@ func (c *Collector) Status() []Status {
 func (c *Collector) Proxy() sysproxy.State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := c.proxy
+	p := c.sys
 	p.TUNs = append([]string(nil), p.TUNs...)
 	return p
 }
