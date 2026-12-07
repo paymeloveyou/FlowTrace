@@ -8,9 +8,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/collector"
-	"flowtally/internal/store"
-	"flowtally/internal/tally"
+	"flowtrace/internal/collector"
+	"flowtrace/internal/store"
+	"flowtrace/internal/tally"
 )
 
 // The flow, live, answers "where is it going now": what the connections
@@ -45,10 +45,12 @@ const (
 	liveHead  = 22 // the stages' names, above their cards
 	liveRows  = 4  // how many of the busiest connections are listed
 
-	// liveFull is the rate, in bytes a second, at which a band is as thick
-	// as a card has room for, until a name carries more: a trickle is thin
-	// also when nothing else moves.
-	liveFull = 128 << 10
+	// liveKnee and liveFull shape the logarithmic thickness of a live band
+	// (liveBandHeight): below liveKnee a trickle stays near the minimum width,
+	// above it each tenfold rise in rate adds an even step, reaching a card's
+	// full room at liveFull (or at the busiest card's rate when higher).
+	liveKnee = 8 << 10
+	liveFull = 16 << 20
 	// liveFrames is how many frames a second the cards glide at, and the
 	// lights run at when one of them is fast; slow lights look as smooth
 	// at liveFramesSlow, and in a window behind another the lights run at
@@ -87,9 +89,62 @@ type liveNode struct {
 	// order is where it stood among all the names of its stage: it keeps
 	// that until another carries clearly more.
 	order int
+	// exits is what it sends by each node now; via is the node most of it
+	// leaves by, proxied or not, which it keeps once its connections closed:
+	// the node it shows in the color of. color and hi are that color and
+	// its glow, in the look of the frame.
+	exits      []liveExit
+	via        string
+	viaProxied bool
+	color, hi  ui.Color
+}
+
+// liveExit is what a name sends by a node now, through a proxy or not.
+type liveExit struct {
+	node    string
+	rate    float64
+	open    int
+	proxied bool
 }
 
 func (n *liveNode) rate() float64 { return n.up + n.down }
+
+// exit counts traffic of it that leaves by a node.
+func (n *liveNode) exit(e liveExit) {
+	for i := range n.exits {
+		if at := &n.exits[i]; at.node == e.node && at.proxied == e.proxied {
+			at.rate += e.rate
+			at.open += e.open
+			return
+		}
+	}
+	n.exits = append(n.exits, e)
+}
+
+// settle names the node most of it leaves by now: of the nodes of the kind
+// most of it is, the one that carries the most, or with nothing moving, the
+// one with the most connections open. With no connection left it keeps the
+// node it had.
+func (n *liveNode) settle() {
+	proxied := n.proxy()
+	best := -1
+	for i, e := range n.exits {
+		if e.proxied != proxied {
+			continue
+		}
+		if best < 0 {
+			best = i
+			continue
+		}
+		b := n.exits[best]
+		if e.rate > b.rate || e.rate == b.rate && (e.open > b.open || e.open == b.open && e.node < b.node) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		n.via, n.viaProxied = n.exits[best].node, proxied
+	}
+}
 
 // proxy is whether most of it goes through a proxy: its color.
 func (n *liveNode) proxy() bool {
@@ -159,6 +214,7 @@ func (a *app) readLive(now time.Time) {
 		}
 		for _, n := range s.nodes[i] {
 			n.up, n.down, n.proxied, n.open, n.openProx = 0, 0, 0, 0, 0
+			n.exits = n.exits[:0]
 		}
 	}
 	s.up, s.down, s.open, s.active = 0, 0, 0, 0
@@ -177,6 +233,7 @@ func (a *app) readLive(now time.Time) {
 				n.proxied += f.Up + f.Down
 				n.openProx += f.Open
 			}
+			n.exit(liveExit{node: f.Node, rate: f.Up + f.Down, open: f.Open, proxied: proxied})
 		}
 		s.up += f.Up
 		s.down += f.Down
@@ -193,6 +250,7 @@ func (a *app) readLive(now time.Time) {
 	for i := range s.nodes {
 		for name, n := range s.nodes[i] {
 			n.score = n.score*keep + n.rate()*(1-keep)
+			n.settle()
 			if n.rate() > 0 || n.open > 0 {
 				n.seen = now
 			} else if now.Sub(n.seen) > liveLinger {
@@ -255,7 +313,11 @@ func (s *liveState) liveColumn(col, places int) []*liveNode {
 		rest.proxied += n.proxied
 		rest.open += n.open
 		rest.openProx += n.openProx
+		for _, e := range n.exits {
+			rest.exit(e)
+		}
 	}
+	rest.settle()
 	return append(shown[:len(shown):len(shown)], rest)
 }
 
@@ -275,6 +337,15 @@ func liveName(col int, n *liveNode) string {
 		return fmt.Sprintf("其他 %d 个", n.names)
 	}
 	return displayName(liveCols[col], n.name)
+}
+
+// liveKey is the name of a stage as the kernel has it, or "" for the
+// rest of them.
+func liveKey(n *liveNode) string {
+	if n.name == liveRest {
+		return ""
+	}
+	return n.name
 }
 
 // liveRate says what a name carries now, or that its connections idle.
@@ -317,10 +388,14 @@ func (a *app) flowLive(c *ui.Context) {
 	s := &a.live
 	now := c.Now()
 	a.readLive(now)
+	// What glides goes a frame's step at most at once: the view is built
+	// for each frame only while something glides, else at each read of the
+	// collector, after which a glide starts from where it was.
 	dt := float32(now.Sub(s.frame).Seconds())
-	if s.frame.IsZero() || dt < 0 || dt > 0.25 {
+	if s.frame.IsZero() || dt < 0 {
 		dt = 0
 	}
+	dt = min(dt, 1.0/liveFrames)
 	s.frame = now
 	still := a.still(c)
 	connected := false
@@ -369,6 +444,7 @@ func (a *app) flowLive(c *ui.Context) {
 				cols[i] = s.liveColumn(i, places)
 				top := liveHead + max((h-liveHead-float32(len(cols[i]))*livePitch+8)/2, 0)
 				for _, n := range cols[i] {
+					n.color, n.hi = a.liveHues(l, i, n)
 					to := top + float32(n.place)*livePitch
 					if !n.placed || n.name == liveRest {
 						n.y, n.placed = to, true
@@ -459,7 +535,7 @@ func (a *app) flowLive(c *ui.Context) {
 								s.phase[key] += dt / livePeriod(k.rate)
 								running = true
 							}
-							a.liveBand(p, l, k, x0, x1, r.Y, focus, still, lights, s.phase[key])
+							a.liveBand(p, l, i, k, x0, x1, r.Y, focus, still, lights, s.phase[key])
 						}
 					}
 					if running {
@@ -547,19 +623,32 @@ func (a *app) liveHeadline(connected bool) string {
 	return "此刻没有连接"
 }
 
-// liveBands lays the bands of a stage out at their ends: as thick as their
-// traffic, at a scale at which a rate of most fills a card's room; one that
-// carries nothing now is a hair. At each card they are stacked
+// liveBandHeight is the thickness of a live band for rate, on a logarithmic
+// scale that reaches a card's room at most (at least liveFull). An idle link
+// is a hairline; any active one starts at 2 DIPs.
+func liveBandHeight(rate, most float64) float32 {
+	const (
+		room = liveCardH - 14
+		thin = 2
+	)
+	if rate < 1 {
+		return 1
+	}
+	top := max(most, liveFull)
+	t := clamp01(float32(math.Log1p(rate/liveKnee) / math.Log1p(top/liveKnee)))
+	return thin + t*(room-thin)
+}
+
+// liveBands lays the bands of a stage out at their ends: logarithmically as
+// thick as their traffic, reaching a card's room at most (at least liveFull);
+// one that carries nothing now is a hair. At each card they are stacked
 // about its middle in the order of the cards at their other ends, so that
 // they cross as little as they can.
 func (a *app) liveBands(links map[[2]*liveNode]*liveLink, most float64) []*liveLink {
 	const room = liveCardH - 14
 	out := make([]*liveLink, 0, len(links))
 	for _, k := range links {
-		k.h = 1
-		if k.rate >= 1 && most > 0 {
-			k.h = max(2, float32(k.rate/most)*room)
-		}
+		k.h = liveBandHeight(k.rate, most)
 		out = append(out, k)
 	}
 	stack := func(end func(*liveLink) *liveNode, other func(*liveLink) *liveNode, set func(*liveLink, float32)) {
@@ -611,10 +700,29 @@ func livePeriod(rate float64) float32 {
 	return 2.8 - 1.6*t
 }
 
-// liveBand draws a band from x0 to x1, top being the area's, and, with
-// lights, those that run along it.
-func (a *app) liveBand(p *ui.Painter, l *look, k *liveLink, x0, x1, top float32, focus, still, lights bool, phase float32) {
-	from, to := l.kindColor(k.from.proxy()), l.kindColor(k.to.proxy())
+// liveHues is the color a name of a stage shows in, and its glow: that of
+// the node most of it leaves by. The nodes that have no place of their own
+// are more than one: the gray of the other proxies, or sand.
+func (a *app) liveHues(l *look, col int, n *liveNode) (color, hi ui.Color) {
+	if n.name == liveRest && liveCols[col] == store.DimNode {
+		if n.proxy() {
+			return otherHues(l)
+		}
+		return l.direct, l.directHi
+	}
+	return a.nodeHues(l, n.via, n.viaProxied)
+}
+
+// liveBand draws a band of a stage from x0 to x1, top being the area's,
+// and, with lights, those that run along it. A band to a node is of the
+// node's color, its lights too: which way the traffic leaves. One between a
+// domain and a group runs from the color of the node the one leaves by to
+// that of the other's.
+func (a *app) liveBand(p *ui.Painter, l *look, stage int, k *liveLink, x0, x1, top float32, focus, still, lights bool, phase float32) {
+	from, to := k.from.color, k.to.color
+	if liveCols[stage+1] == store.DimNode {
+		from = to
+	}
 	alpha := float32(0.3)
 	switch {
 	case k.rate < 1:
@@ -639,10 +747,7 @@ func (a *app) liveBand(p *ui.Painter, l *look, k *liveLink, x0, x1, top float32,
 	const length = liveLight
 	mid := (x0 + x1) / 2
 	y0, y1 := shape.Y0+k.h/2, shape.Y1+k.h/2
-	hi := l.proxyHi
-	if !k.to.proxy() {
-		hi = l.directHi
-	}
+	hi := k.to.hi
 	// A light runs within its band: where the band slopes it is thinner
 	// across than it is high.
 	width := max(k.h*0.6, min(k.h, 2), 1.5)
@@ -752,19 +857,23 @@ func (a *app) liveNodeCard(c *ui.Context, col int, n *liveNode, x, w float32, li
 	l := lookOf(c.Theme())
 	name := liveName(col, n)
 	rate := liveRate(n.up, n.down, n.open)
-	color := l.kindColor(n.proxy())
+	color := n.color
 	busy := n.rate() >= 1
 	card := ui.ButtonBase(c.Key(fmt.Sprint("node", col, ":", n.name))).Absolute().Left(x).Top(n.y).Width(w).Height(liveCardH).
-		Padding(0, 11).Gap(9).Radius(13).AlignItems(ui.Center).
+		Padding(0, 11).Gap(9).AlignItems(ui.Center).
 		Label(dimNames[liveCols[col]] + " " + name)
 	hovered = card.Hovered()
+	// A capsule of glass drawn with gradients, tinted in the color of the
+	// node its traffic leaves by while it carries any: it reads nothing of what is
+	// behind it, as the lights run under dozens of them many times a second.
 	switch {
 	case hovered:
-		card.Background(color.Alpha(0.16)).Border(1, color)
+		// Under the pointer, a ring of its color round it.
+		applyGlassTile(card, l, innerRadius, color, true).Shadow(0, 0, 0, 1.5, color.Alpha(0.55))
 	case busy:
-		card.Background(color.Alpha(0.1)).Border(1, color.Alpha(0.45))
+		applyGlassTile(card, l, innerRadius, color, true)
 	default:
-		card.Background(l.faint).Border(1, l.line)
+		applyGlassTile(card, l, innerRadius, ui.Color{}, false)
 	}
 	if !lit {
 		card.Opacity(0.45)
@@ -774,7 +883,16 @@ func (a *app) liveNodeCard(c *ui.Context, col int, n *liveNode, x, w float32, li
 		if !busy {
 			mark = l.mute.Alpha(0.5)
 		}
-		dot(c, mark)
+		// A group's own icon marks it in the dot's color: what it is for,
+		// and whether it carries anything now.
+		if icon := groupIcon(liveCols[col], liveKey(n)); icon != nil {
+			if !busy {
+				mark = l.mute.Alpha(0.85)
+			}
+			ui.Icon(c, icon).Size(14, 14).Shrink(0).Margin(0, -2, 0, -3).TextColor(mark)
+		} else {
+			dot(c, mark)
+		}
 		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(1).Children(func() {
 			title := ui.Text(c, name).FontSize(12).FontWeight(600).SingleLine().TruncateMiddle()
 			sub := num(c, rate).FontSize(10.5).TextColor(l.mute).SingleLine()
@@ -824,17 +942,24 @@ func (a *app) liveList(c *ui.Context, connected bool) {
 				return
 			}
 			for i, f := range rows {
-				color := l.kindColor(f.Kind == tally.Proxy)
+				// In the color of the node it leaves by, its group's icon too.
+				color := a.nodeColor(l, f.Node, f.Kind == tally.Proxy)
 				host := displayName(store.DimHost, f.Host)
 				ui.Row(c.Key(i)).Height(30).Padding(0, 4).Gap(gapRow).AlignItems(ui.Center).
 					Label(host + " " + formatRate(f.Up+f.Down)).Children(func() {
 					dot(c, color)
 					ui.Text(c, host).FontSize(12).FontWeight(600).SingleLine().TruncateMiddle().Grow(5).Basis(0).MinWidth(0)
 					way := displayName(store.DimGroup, f.Group) + " → " + displayName(store.DimNode, f.Node)
-					if f.Process != "" {
-						way = f.Process + " · " + way
-					}
-					ui.Text(c, way).FontSize(11).TextColor(l.mute).SingleLine().Grow(6).Basis(0).MinWidth(0)
+					// The way: the process, its group's icon, then the names.
+					ui.Row(c).Gap(5).AlignItems(ui.Center).Grow(6).Basis(0).MinWidth(0).Children(func() {
+						if f.Process != "" {
+							ui.Text(c, f.Process+" ·").FontSize(11).TextColor(l.mute).SingleLine().Shrink(2).MinWidth(0)
+						}
+						if icon := groupIcon(store.DimGroup, f.Group); icon != nil {
+							ui.Icon(c, icon).Size(12, 12).Shrink(0).TextColor(color)
+						}
+						ui.Text(c, way).FontSize(11).TextColor(l.mute).SingleLine().Shrink(1).MinWidth(0)
+					})
 					num(c, "↓ "+formatRate(f.Down)).FontSize(12).FontWeight(600).Width(96).TextAlign(ui.End)
 					num(c, "↑ "+formatRate(f.Up)).FontSize(11).TextColor(l.mute).Width(88).TextAlign(ui.End)
 				})

@@ -7,7 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/collector"
+	"flowtrace/internal/collector"
 )
 
 // ---- Sources and settings ----
@@ -31,8 +31,8 @@ func (a *app) settings(c *ui.Context) {
 		card(c).Children(func() {
 			group(c, "手动添加", "只开了端口的客户端、路由器或另一台电脑上的 mihomo：填它的外部控制地址和密钥。")
 			ui.Row(c).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).Children(func() {
-				field(ui.TextInput(c.Key("addr"), &a.newAddr).Placeholder("192.168.1.1:9090").Label("控制器地址"))
-				field(ui.TextInput(c.Key("secret"), &a.newSecret).Placeholder("密钥（没有就留空）").Label("密钥").Password())
+				field(c, ui.TextInput(c.Key("addr"), &a.newAddr).Placeholder("192.168.1.1:9090").Label("控制器地址"))
+				field(c, ui.TextInput(c.Key("secret"), &a.newSecret).Placeholder("密钥（没有就留空）").Label("密钥").Password())
 				if primaryButton(c, "添加", rowHeight).Disabled(strings.TrimSpace(a.newAddr) == "").Clicked() {
 					a.addManual()
 				}
@@ -44,9 +44,11 @@ func (a *app) settings(c *ui.Context) {
 
 		card(c).Gap(padding).Children(func() {
 			heading(c, "选项")
+			choice(c, "外观", "窗口用浅色还是深色的玻璃；跟随系统时，随 Windows 的“选择模式”变化。",
+				"appearance", &a.appearance, appearanceNames)
 			a.process = a.col.ProcessTracking()
 			option(c, "按进程统计",
-				"开启后，FlowTally 会在内核运行时把 find-process-mode 设为 always，只对之后新建的连接生效；"+
+				"开启后，FlowTrace 会在内核运行时把 find-process-mode 设为 always，只对之后新建的连接生效；"+
 					"内核重载配置后会自动再设一次，关闭时恢复原值。不会改动任何配置文件。",
 				&a.process, func() { a.col.SetProcessTracking(a.process) })
 			if a.openAtLogin != nil {
@@ -106,9 +108,15 @@ func group(c *ui.Context, title, about string) {
 }
 
 // field gives a text input the height and the corners of the row of
-// controls it stands in.
-func field(input ui.Element) ui.Element {
-	return input.Height(rowHeight).Radius(rowHeight/2).Padding(0, padding).Grow(1).Basis(0)
+// controls it stands in, and makes it a well sunk into its card, which a
+// ring of the glass's cyan lights while it is typed in.
+func field(c *ui.Context, input ui.Element) ui.Element {
+	l := lookOf(c.Theme())
+	applyRecessedWell(input.Height(rowHeight).Padding(0, padding).Grow(1).Basis(0), l, rowHeight/2)
+	if input.FocusWithin() {
+		input.Border(1, l.proxy).Shadow(0, 0, 0, 3, l.proxy.Alpha(0.22))
+	}
+	return input
 }
 
 // fact is a thing to know: its name at one edge, its value at the other.
@@ -117,6 +125,18 @@ func fact(c *ui.Context, name, value string) {
 		note(c, name).NoWrap()
 		ui.Spacer(c)
 		num(c, value).FontSize(12)
+	})
+}
+
+// choice is a setting that is one of a few: what it is at one edge, the
+// choices at the other.
+func choice(c *ui.Context, title, help string, key any, value *int, names []string) {
+	ui.Row(c).Gap(24).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Grow(1).Basis(0).Gap(4).Children(func() {
+			ui.Text(c, title).FontSize(13)
+			note(c, help)
+		})
+		segmented(c, key, value, compact, names...).Label(title)
 	})
 }
 

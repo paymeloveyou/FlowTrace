@@ -19,7 +19,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
-	"flowtally/internal/kernel"
+	"flowtrace/internal/kernel"
 )
 
 // Kind is how traffic left the machine.
@@ -154,7 +154,7 @@ func (t *Tracker) Conns(fn func(Dims)) {
 // Apply books the traffic since the last snapshot to the hour into l.
 //
 // The first snapshot books nothing: what the kernel carried before
-// FlowTally looked is not FlowTally's to count. A later one books, for
+// FlowTrace looked is not FlowTrace's to count. A later one books, for
 // each connection, what it grew by, and the whole of a connection not
 // seen before, which opened since.
 func (t *Tracker) Apply(s *kernel.Snapshot, hour int64, l Ledger) {
@@ -334,7 +334,7 @@ func DomainOf(host string) string {
 func (t *Tracker) Primed() bool { return t.primed }
 
 // StartFresh tells a tracker that has seen nothing that its kernel started
-// while FlowTally was already watching for it: all the kernel has carried
+// while FlowTrace was already watching for it: all the kernel has carried
 // is new, so the first snapshot is booked in full instead of taken as the
 // starting point.
 func (t *Tracker) StartFresh() {

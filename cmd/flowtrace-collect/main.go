@@ -1,7 +1,7 @@
-// Flowtally-collect runs the collector without the interface, for checking
+// Flowtrace-collect runs the collector without the interface, for checking
 // it against a running kernel:
 //
-//	go run ./cmd/flowtally-collect -db test.db -for 3m
+//	go run ./cmd/flowtrace-collect -db test.db -for 3m
 //
 // It prints each source's state as it goes and, at the end, what the store
 // holds beside what the kernel's own totals grew by between the first and
@@ -19,11 +19,11 @@ import (
 	"sync"
 	"time"
 
-	"flowtally/internal/collector"
-	"flowtally/internal/kernel"
-	"flowtally/internal/mihomo"
-	"flowtally/internal/store"
-	"flowtally/internal/tally"
+	"flowtrace/internal/collector"
+	"flowtrace/internal/kernel"
+	"flowtrace/internal/mihomo"
+	"flowtrace/internal/store"
+	"flowtrace/internal/tally"
 )
 
 // audited is a source that remembers the totals of the first and the last
@@ -73,7 +73,7 @@ func (a *audited) SetProcessMode(ctx context.Context, mode string) error {
 }
 
 func main() {
-	db := flag.String("db", "flowtally-test.db", "database file")
+	db := flag.String("db", "flowtrace-test.db", "database file")
 	dur := flag.Duration("for", 0, "how long to run; until interrupted when zero")
 	interval := flag.Duration("interval", 0, "time between snapshots; the collector's own when zero")
 	quiet := flag.Bool("quiet", false, "print the result alone")

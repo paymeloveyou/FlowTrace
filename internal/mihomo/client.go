@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"flowtally/internal/kernel"
+	"flowtrace/internal/kernel"
 )
 
 // Client is a kernel.Source and a kernel.ProcessFinder.

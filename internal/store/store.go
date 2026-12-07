@@ -14,7 +14,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"flowtally/internal/tally"
+	"flowtrace/internal/tally"
 )
 
 const (

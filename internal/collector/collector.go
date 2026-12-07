@@ -13,10 +13,10 @@ import (
 	"syscall"
 	"time"
 
-	"flowtally/internal/kernel"
-	"flowtally/internal/mihomo"
-	"flowtally/internal/store"
-	"flowtally/internal/tally"
+	"flowtrace/internal/kernel"
+	"flowtrace/internal/mihomo"
+	"flowtrace/internal/store"
+	"flowtrace/internal/tally"
 )
 
 // Manual is a controller the user added by its address, for a kernel that
@@ -57,7 +57,7 @@ type Options struct {
 type settings struct {
 	Manual  []Manual `json:"manual,omitempty"`
 	Process bool     `json:"process,omitempty"`
-	// Restore is the find-process-mode each kernel had before FlowTally
+	// Restore is the find-process-mode each kernel had before FlowTrace
 	// set it, to put it back.
 	Restore map[string]string `json:"restore,omitempty"`
 }
@@ -90,7 +90,7 @@ type worker struct {
 	cancel  context.CancelFunc // nil while no goroutine reads it
 	done    chan struct{}
 	kick    chan struct{}
-	fresh   bool    // its kernel appeared while FlowTally was watching
+	fresh   bool    // its kernel appeared while FlowTrace was watching
 	pulses  []pulse // what it carried lately, read by read, for Flows
 }
 
@@ -369,7 +369,7 @@ func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kic
 
 		// A kernel with thousands of connections takes a while to list
 		// them: it is asked less often then, so that asking stays a small
-		// part of its work, and of FlowTally's.
+		// part of its work, and of FlowTrace's.
 		t := time.NewTimer(min(max(c.opt.Interval, 40*now.Sub(asked)), 5*time.Second))
 		select {
 		case <-ctx.Done():

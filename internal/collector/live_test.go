@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"flowtally/internal/kernel"
-	"flowtally/internal/tally"
+	"flowtrace/internal/kernel"
+	"flowtrace/internal/tally"
 )
 
 func TestLiveSpreadsOverSeconds(t *testing.T) {

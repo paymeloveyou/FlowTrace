@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"time"
 
-	"flowtally/internal/kernel"
-	"flowtally/internal/mihomo"
-	"flowtally/internal/tally"
+	"flowtrace/internal/kernel"
+	"flowtrace/internal/mihomo"
+	"flowtrace/internal/tally"
 )
 
 const fast = 20 * time.Millisecond
