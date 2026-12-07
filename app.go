@@ -159,9 +159,6 @@ type app struct {
 	calm     bool
 	drawn    float32
 	drawnKey string
-	// minimized is whether the window is: nothing of it shows, so nothing
-	// runs on in it. Restored, it is drawn again.
-	minimized bool
 
 	// What the pointer was over in the charts in the last frame, which
 	// headings above a chart say: the chart is built after them.

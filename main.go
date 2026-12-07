@@ -229,12 +229,6 @@ func (s *shell) open() {
 			}
 		}
 	}()
-	s.app.minimized = false
-	s.win.OnMinimize(func() { s.app.minimized = true })
-	s.win.OnRestore(func() {
-		s.app.minimized = false
-		win.Invalidate()
-	})
 	s.win.OnClosed(func() {
 		cancel()
 		if s.win == win {
