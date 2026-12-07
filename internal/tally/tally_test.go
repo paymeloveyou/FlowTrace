@@ -183,7 +183,9 @@ func TestKinds(t *testing.T) {
 // not name them.
 func TestKindsOfSingBoxOutbounds(t *testing.T) {
 	want := map[string]Kind{"direct": Direct, "DIRECT": Direct, "block": Reject, "reject": Reject,
-		"REJECT": Reject, "REJECT-DROP": Reject, "Direct": Proxy, "hk-01": Proxy}
+		"REJECT": Reject, "REJECT-DROP": Reject, "Direct": Proxy, "hk-01": Proxy,
+		// As v2ray's and Xray's protocols name them.
+		"freedom": Direct, "blackhole": Reject}
 	check := func(tr *Tracker) {
 		t.Helper()
 		l := Ledger{}
@@ -206,6 +208,45 @@ func TestKindsOfSingBoxOutbounds(t *testing.T) {
 	listed := NewTracker()
 	listed.SetOutbounds([]string{"wan"}, nil)
 	check(listed)
+}
+
+// The counters of a kernel's outbounds (v2ray, Xray) are booked by what
+// they grew by, as connections are, but are no connections: one that shows
+// for the first time opened nothing, and a kernel that starts over is
+// booked from zero.
+func TestAggregateCountersAreNoConnections(t *testing.T) {
+	counters := func(proxy, direct [2]int64) *kernel.Snapshot {
+		s := snap(proxy[0]+direct[0], proxy[1]+direct[1],
+			kernel.Conn{ID: "outbound:proxy", Node: "proxy", Upload: proxy[0], Download: proxy[1]},
+			kernel.Conn{ID: "outbound:direct", Node: "direct", Upload: direct[0], Download: direct[1]})
+		s.Aggregate = true
+		return s
+	}
+	tr, l := NewTracker(), Ledger{}
+	tr.Apply(counters([2]int64{1000, 9000}, [2]int64{10, 20}), hour0, l)
+	if len(l) != 0 {
+		t.Fatalf("the first snapshot booked %v", l)
+	}
+	tr.Apply(counters([2]int64{1300, 9500}, [2]int64{10, 60}), hour0, l)
+	// The kernel restarts, and has carried a little since.
+	tr.Apply(counters([2]int64{7, 8}, [2]int64{0, 0}), hour0, l)
+	// An outbound whose counter shows later is booked in full.
+	late := counters([2]int64{7, 8}, [2]int64{0, 0})
+	late.Conns = append(late.Conns, kernel.Conn{ID: "outbound:hk", Node: "hk", Upload: 5, Download: 50})
+	late.UploadTotal, late.DownloadTotal = 12, 58
+	tr.Apply(late, hour0, l)
+
+	want := map[string]Count{"proxy": {307, 508, 0}, "direct": {0, 40, 0}, "hk": {5, 50, 0}}
+	kinds := map[string]Kind{"proxy": Proxy, "direct": Direct, "hk": Proxy}
+	if len(l) != len(want) {
+		t.Errorf("%d counts, want %d: %v", len(l), len(want), l)
+	}
+	for k, c := range l {
+		if c != want[k.Node] || k.Kind != kinds[k.Node] || k.Host != "" {
+			t.Errorf("%+v booked %+v, want %+v of kind %d", k, c, want[k.Node], kinds[k.Node])
+		}
+	}
+	wantTotal(t, l, 312, 598)
 }
 
 // The process is looked up as a connection opens, but a kernel may report
