@@ -220,7 +220,13 @@ func (a *app) readLive(now time.Time) {
 	s.up, s.down, s.open, s.active = 0, 0, 0, 0
 	for _, f := range s.flows {
 		proxied := f.Kind == tally.Proxy
+		// What a kernel counts by outbound is of its node alone: it is no
+		// domain's and no group's, and is not made one without a name.
+		outbound := outboundFlow(f)
 		for i, name := range [3]string{f.Domain, f.Group, f.Node} {
+			if outbound && i < 2 {
+				continue
+			}
 			n := s.nodes[i][name]
 			if n == nil {
 				n = &liveNode{name: name, place: -1, order: math.MaxInt}
@@ -258,6 +264,13 @@ func (a *app) readLive(now time.Time) {
 			}
 		}
 	}
+}
+
+// outboundFlow reports whether a flow is what a kernel that counts by
+// outbound says of one, as a v2ray or an Xray does: the traffic of a node,
+// of no host and no group.
+func outboundFlow(f collector.Flow) bool {
+	return f.Host == "" && f.Group == "" && f.Node != ""
 }
 
 // liveColumn gives the names of a stage their places: the busiest first,
@@ -398,10 +411,17 @@ func (a *app) flowLive(c *ui.Context) {
 	dt = min(dt, 1.0/liveFrames)
 	s.frame = now
 	still := a.still(c)
-	connected := false
+	// listed is whether a kernel connected lists its connections, as the
+	// overview has it: one that counts by outbound has none to count, and
+	// with such kernels alone the page is of outbounds (byOutbound).
+	connected, listed := false, false
 	for _, st := range a.data.status {
-		connected = connected || st.Connected
+		if st.Connected {
+			connected = true
+			listed = listed || !st.Aggregate
+		}
 	}
+	byOutbound := connected && !listed
 
 	a.frame(c, false, func() { a.flowBar(c) }, func() {
 		card(c).Grow(1).Basis(0).Label("此刻的流向").Children(func() {
@@ -412,13 +432,22 @@ func (a *app) flowLive(c *ui.Context) {
 						mark = l.mute
 					}
 					dot(c, mark)
-					kicker(c, "实时 · 域名 → 策略组 → 节点")
+					if byOutbound {
+						kicker(c, "实时 · 按出站统计")
+					} else {
+						kicker(c, "实时 · 域名 → 策略组 → 节点")
+					}
 					ui.Spacer(c)
-					if connected {
+					switch {
+					case byOutbound && s.active > 0:
+						num(c, fmt.Sprintf("按出站统计，%d 个出站在传输", s.active)).FontSize(11).TextColor(l.mute)
+					case byOutbound:
+						num(c, "按出站统计").FontSize(11).TextColor(l.mute)
+					case connected:
 						num(c, fmt.Sprintf("%d 条连接，%d 条在传输", s.open, s.active)).FontSize(11).TextColor(l.mute)
 					}
 				})
-				headline(c, a.liveHeadline(connected))
+				headline(c, a.liveHeadline(connected, byOutbound))
 			})
 			area := ui.Box(c).Grow(1).Basis(0).MinHeight(liveHead + 2*livePitch)
 			b := area.Bounds()
@@ -475,6 +504,10 @@ func (a *app) flowLive(c *ui.Context) {
 			}
 			over := at
 			for _, f := range s.flows {
+				// No way to its node is known of what is counted by outbound.
+				if outboundFlow(f) {
+					continue
+				}
 				ends := [3]*liveNode{at(0, f.Domain), at(1, f.Group), at(2, f.Node)}
 				lit := s.overCol >= 0 && ends[s.overCol] != nil && ends[s.overCol] == over(s.overCol, s.overName)
 				for i := range links {
@@ -546,6 +579,13 @@ func (a *app) flowLive(c *ui.Context) {
 				overCol, overName := -1, ""
 				for i := range cols {
 					title := dimNames[liveCols[i]]
+					if byOutbound {
+						// Outbounds alone: the stages before them are not told.
+						if i < 2 {
+							continue
+						}
+						title = "出站"
+					}
 					if n := len(s.nodes[i]); n > 0 {
 						title = fmt.Sprintf("%s · %d", title, n)
 					}
@@ -571,13 +611,23 @@ func (a *app) flowLive(c *ui.Context) {
 						}
 					}
 				}
-				if !connected || len(s.flows) == 0 {
+				switch {
+				case !connected || len(s.flows) == 0:
 					text := "此刻没有连接"
-					if !connected {
+					switch {
+					case !connected:
 						text = "等待内核运行…"
+					case byOutbound:
+						text = "此刻没有出站在传输"
 					}
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
 						ui.Text(c, text).FontSize(13).TextColor(l.mute)
+					})
+				case byOutbound:
+					// Beside the outbounds, where the domains and the groups
+					// of other kernels stand: why there are none.
+					ui.Box(c).Absolute().Top(0).Left(0).Width(max(colX[2]-gapRow, 0)).Bottom(0).Center().PassThrough().Children(func() {
+						ui.Text(c, "v2ray / xray 只报告各出站的流量，没有域名和策略组").FontSize(12).TextColor(l.mute).TextAlign(ui.Center)
 					})
 				}
 				if overCol != s.overCol || overName != s.overName {
@@ -585,7 +635,11 @@ func (a *app) flowLive(c *ui.Context) {
 					c.Invalidate()
 				}
 			})
-			note(c, "带子越宽，此刻的流量越多；光点沿着带子走，越快越多。点一个名称，到排行里看它今天的明细。").FontSize(11)
+			if byOutbound {
+				note(c, "按出站统计的内核不列出连接。点一个出站，到排行里看它今天的明细。").FontSize(11)
+			} else {
+				note(c, "带子越宽，此刻的流量越多；光点沿着带子走，越快越多。点一个名称，到排行里看它今天的明细。").FontSize(11)
+			}
 
 			// The view again: soon while cards glide, else when the collector
 			// is next asked; not while nothing of the window shows, as it is
@@ -598,13 +652,13 @@ func (a *app) flowLive(c *ui.Context) {
 				c.After(liveEvery)
 			}
 		})
-		a.liveList(c, connected)
+		a.liveList(c, connected, byOutbound)
 		a.errorLine(c)
 	})
 }
 
 // liveHeadline says what moves now, or what the pointer is over carries.
-func (a *app) liveHeadline(connected bool) string {
+func (a *app) liveHeadline(connected, byOutbound bool) string {
 	s := &a.live
 	if !connected {
 		return "没有内核在运行"
@@ -619,6 +673,9 @@ func (a *app) liveHeadline(connected bool) string {
 		return "此刻 ↓ " + formatRate(s.down) + "  ↑ " + formatRate(s.up)
 	case s.open > 0:
 		return "此刻没有流量在走，连接都空闲着"
+	case byOutbound:
+		// A kernel that counts by outbound has no connections to have none of.
+		return "此刻没有流量在走"
 	}
 	return "此刻没有连接"
 }
@@ -919,8 +976,10 @@ func (a *app) liveOpen(col int, n *liveNode) {
 }
 
 // liveList is the connections that carry the most now: what each asks
-// for, whose it is, and the way the kernel sends it.
-func (a *app) liveList(c *ui.Context, connected bool) {
+// for, whose it is, and the way the kernel sends it. Of a kernel that
+// counts by outbound it lists the outbounds, which is all such a kernel
+// tells; byOutbound is whether there are such kernels alone.
+func (a *app) liveList(c *ui.Context, connected, byOutbound bool) {
 	l := lookOf(c.Theme())
 	s := &a.live
 	var rows []collector.Flow
@@ -930,11 +989,15 @@ func (a *app) liveList(c *ui.Context, connected bool) {
 		}
 		rows = append(rows, f)
 	}
-	card(c).Gap(gapItem).Label("此刻最忙的连接").Children(func() {
-		kicker(c, "此刻最忙的连接")
+	title, none := "此刻最忙的连接", "没有正在传输的连接"
+	if byOutbound {
+		title, none = "此刻最忙的出站", "没有正在传输的出站"
+	}
+	card(c).Gap(gapItem).Label(title).Children(func() {
+		kicker(c, title)
 		ui.Column(c).Height(liveRows * 30).Children(func() {
 			if len(rows) == 0 {
-				text := "没有正在传输的连接"
+				text := none
 				if !connected {
 					text = "等待内核运行…"
 				}
@@ -944,12 +1007,20 @@ func (a *app) liveList(c *ui.Context, connected bool) {
 			for i, f := range rows {
 				// In the color of the node it leaves by, its group's icon too.
 				color := a.nodeColor(l, f.Node, f.Kind == tally.Proxy)
+				// An outbound is named by its node, and has no way to it.
+				outbound := outboundFlow(f)
 				host := displayName(store.DimHost, f.Host)
+				if outbound {
+					host = displayName(store.DimNode, f.Node)
+				}
 				ui.Row(c.Key(i)).Height(30).Padding(0, 4).Gap(gapRow).AlignItems(ui.Center).
 					Label(host + " " + formatRate(f.Up+f.Down)).Children(func() {
 					dot(c, color)
 					ui.Text(c, host).FontSize(12).FontWeight(600).SingleLine().TruncateMiddle().Grow(5).Basis(0).MinWidth(0)
 					way := displayName(store.DimGroup, f.Group) + " → " + displayName(store.DimNode, f.Node)
+					if outbound {
+						way = "按出站统计"
+					}
 					// The way: the process, its group's icon, then the names.
 					ui.Row(c).Gap(5).AlignItems(ui.Center).Grow(6).Basis(0).MinWidth(0).Children(func() {
 						if f.Process != "" {

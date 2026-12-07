@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"image/png"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +15,8 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"flowtrace/internal/collector"
+	"flowtrace/internal/kernel"
+	"flowtrace/internal/quota"
 	"flowtrace/internal/store"
 	"flowtrace/internal/sysproxy"
 	"flowtrace/internal/tally"
@@ -24,7 +29,12 @@ type fakeBackend struct {
 	process bool
 	flows   []collector.Flow
 	proxy   sysproxy.State
+	subs    []kernel.SubscriptionInfo
 }
+
+// Subscriptions is the quotas the test says the kernels' proxy providers
+// report.
+func (f *fakeBackend) Subscriptions() []kernel.SubscriptionInfo { return f.subs }
 
 // Proxy is how the test says this computer sends its traffic to a proxy.
 func (f *fakeBackend) Proxy() sysproxy.State { return f.proxy }
@@ -1198,5 +1208,852 @@ func TestReduceMotion(t *testing.T) {
 	tt.Frame()
 	if v, _ := a.st.Setting(calmSetting); a.calm || v != "0" {
 		t.Errorf("after turning it off: calm %v, kept %q", a.calm, v)
+	}
+}
+
+// TestProcessHintKind is why the ranking by process may tell no processes,
+// by the kernels that are connected: only a mihomo is mended by the switch
+// in the settings.
+func TestProcessHintKind(t *testing.T) {
+	const (
+		off     = "按进程统计尚未开启，内核不会报告连接属于哪个进程。"
+		counted = "当前连接的 v2ray / xray 仅提供按出站统计，不报告连接所属进程。"
+		singbox = "sing-box 需要在自身配置中开启 route.find_process 才会报告连接所属进程。"
+	)
+	mihomo := collector.Status{Key: `pipe:Sparkle\mihomo`, Kernel: collector.KernelMihomo, Connected: true}
+	unnamed := collector.Status{Key: `pipe:Sparkle\mihomo`, Connected: true}
+	sb := collector.Status{Key: "singbox:127.0.0.1:29091", Kernel: collector.KernelSingBox, Connected: true}
+	xray := collector.Status{Key: "v2ray:127.0.0.1:10085", Kernel: collector.KernelXray, Connected: true, Aggregate: true}
+	v2ray := collector.Status{Key: "v2ray:127.0.0.1:10086", Kernel: collector.KernelV2Ray, Connected: true, Aggregate: true}
+	gone := func(s collector.Status) collector.Status {
+		s.Connected = false
+		return s
+	}
+	for _, c := range []struct {
+		name              string
+		status            []collector.Status
+		tracking, hasRows bool
+		msg               string
+		canEnable         bool
+	}{
+		{"a mihomo that is not told to", []collector.Status{mihomo}, false, true, off, true},
+		{"a source that names no kernel", []collector.Status{unnamed}, false, false, off, true},
+		{"a mihomo that is told to", []collector.Status{mihomo}, true, false, "", false},
+		{"no kernel", nil, false, false, off, true},
+		{"no kernel, the switch on", nil, true, false, "", false},
+		{"a kernel that is gone", []collector.Status{gone(xray)}, false, true, off, true},
+		{"an Xray", []collector.Status{xray}, false, false, counted, false},
+		{"an Xray, the switch on", []collector.Status{xray}, true, true, counted, false},
+		{"a v2ray and an Xray", []collector.Status{v2ray, xray}, false, true, counted, false},
+		{"a sing-box that tells none", []collector.Status{sb}, false, false, singbox, false},
+		{"a sing-box that tells none, the switch on", []collector.Status{sb}, true, false, singbox, false},
+		{"a sing-box that tells them", []collector.Status{sb}, false, true, "", false},
+		{"a sing-box beside an Xray", []collector.Status{sb, xray}, false, false, singbox, false},
+		{"a sing-box that tells them beside an Xray", []collector.Status{sb, xray}, false, true, "", false},
+		{"a mihomo beside a sing-box", []collector.Status{mihomo, sb}, false, false, off, true},
+		{"a mihomo beside a sing-box, told to", []collector.Status{mihomo, sb}, true, false, "", false},
+		{"a mihomo beside an Xray, told to", []collector.Status{mihomo, xray}, true, false, "", false},
+		{"a sing-box and a mihomo that is gone", []collector.Status{gone(mihomo), sb}, false, true, "", false},
+	} {
+		if msg, canEnable := processHintKind(c.status, c.tracking, c.hasRows); msg != c.msg || canEnable != c.canEnable {
+			t.Errorf("%s: %q, %v; want %q, %v", c.name, msg, canEnable, c.msg, c.canEnable)
+		}
+	}
+}
+
+// TestProcessHintByKernel is the ranking by process with each kernel
+// connected: the hint says what that kernel needs, and offers the switch
+// only where the switch does something.
+func TestProcessHintByKernel(t *testing.T) {
+	const (
+		off     = "按进程统计尚未开启"
+		counted = "仅提供按出站统计"
+		singbox = "route.find_process"
+		button  = "去开启"
+	)
+	a, back := newTestApp(t)
+	tt := ui.NewTester(a.view, 1060, 740)
+	a.rank(store.DimProcess, rangeToday)
+	shows := func(when, hint string, enable bool) {
+		t.Helper()
+		a.ask(true)
+		tt.Frame()
+		tt.Frame()
+		for _, s := range []string{off, counted, singbox} {
+			if hasTextContaining(tt, s) != (s == hint) {
+				t.Errorf("%s: %q shows: %v, among %q", when, s, s != hint, tt.Texts())
+			}
+		}
+		if _, ok := tt.Find(button); ok != enable {
+			t.Errorf("%s: the button to the switch shows: %v", when, ok)
+		}
+	}
+	// A mihomo is told to look processes up by the switch.
+	shows("a mihomo", off, true)
+	hint, _ := tt.Find("按进程统计尚未开启，内核不会报告连接属于哪个进程。")
+	back.process = true
+	shows("a mihomo that is told to", "", false)
+	back.process = false
+
+	// A sing-box that tells processes needs nothing; the ledger has some.
+	back.status[0].Kernel = collector.KernelSingBox
+	if !tt.HasText("chrome.exe") {
+		t.Fatalf("no process among %q", tt.Texts())
+	}
+	shows("a sing-box that tells processes", "", false)
+
+	// A v2ray or an Xray knows of none, whatever the switch says.
+	xray := collector.Status{Key: "v2ray:127.0.0.1:10085", Name: "127.0.0.1:10085", Kernel: collector.KernelXray,
+		Local: true, Version: "gRPC", Connected: true, Aggregate: true}
+	back.status = []collector.Status{xray}
+	shows("an Xray", counted, false)
+	// The card is as high without the button as with it.
+	if r, ok := tt.Find("当前连接的 v2ray / xray 仅提供按出站统计，不报告连接所属进程。"); !ok || r.Y != hint.Y || r.X != hint.X {
+		t.Errorf("the hint without a button at %+v, with one at %+v", r, hint)
+	}
+	snapshot(t, tt, "process-xray")
+	back.process = true
+	shows("an Xray, the switch on", counted, false)
+	back.process = false
+
+	// The flow between processes and nodes says the same.
+	a.page, a.form.FlowView = pageFlow, flowTotal
+	for i, p := range flowPairs {
+		if p.From == store.DimProcess || p.To == store.DimProcess {
+			a.form.Flow = i
+		}
+	}
+	shows("the flow of an Xray", counted, false)
+	back.status = []collector.Status{{Key: `pipe:Sparkle\mihomo`, Name: "Sparkle", Local: true, Connected: true}}
+	shows("the flow of a mihomo", off, true)
+
+	// A sing-box that tells no process: nothing is listed by name.
+	path := filepath.Join(t.TempDir(), "flowtrace.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	hour := midnight(testNow).Add(9 * time.Hour).Unix()
+	if err := st.Write("singbox:127.0.0.1:29091", tally.Ledger{
+		{Hour: hour, Dims: tally.Dims{Kind: tally.Proxy, Host: "github.com", Domain: "github.com", Node: "香港 01", Group: "proxy"}}: {Upload: 1 << 20, Download: 9 << 20, Conns: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	back = &fakeBackend{status: []collector.Status{{Key: "singbox:127.0.0.1:29091", Name: "127.0.0.1:29091",
+		Kernel: collector.KernelSingBox, Local: true, Version: "v1.14.8", Connected: true, Open: 3}}}
+	a = newApp(st, back, path)
+	a.now = func() time.Time { return testNow }
+	a.inline = true
+	tt = ui.NewTester(a.view, 1060, 740)
+	a.rank(store.DimProcess, rangeToday)
+	shows("a sing-box that tells no process", singbox, false)
+	if !tt.HasText("（未识别进程）") {
+		t.Errorf("the traffic of no process: %q", tt.Texts())
+	}
+	snapshot(t, tt, "process-singbox")
+	back.process = true
+	shows("a sing-box that tells no process, the switch on", singbox, false)
+}
+
+// TestFlowLiveOfACountingKernel is the flow of this moment with a kernel
+// that counts by outbound alone, as an Xray: it has outbounds, and neither
+// connections to count nor domains and groups to name.
+func TestFlowLiveOfACountingKernel(t *testing.T) {
+	a, back := newTestApp(t)
+	mihomo := back.status[0]
+	xray := collector.Status{Key: "v2ray:127.0.0.1:10085", Name: "127.0.0.1:10085", Kernel: collector.KernelXray,
+		Local: true, Version: "gRPC", Connected: true, Aggregate: true}
+	outbound := func(kind tally.Kind, node string, up, down float64) collector.Flow {
+		return collector.Flow{Dims: tally.Dims{Kind: kind, Node: node}, Up: up, Down: down}
+	}
+	outbounds := []collector.Flow{outbound(tally.Proxy, "proxy", 20<<10, 900<<10), outbound(tally.Direct, "direct", 4<<10, 60<<10)}
+	back.status, back.flows = []collector.Status{xray}, outbounds
+	a.page = pageFlow
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	tt.Frame()
+	count := func(text string) (n int) {
+		for _, s := range tt.Texts() {
+			if s == text {
+				n++
+			}
+		}
+		return n
+	}
+	absent := func(when string, wrong ...string) {
+		t.Helper()
+		for _, s := range wrong {
+			if hasTextContaining(tt, s) {
+				t.Errorf("%s: %q among %q", when, s, tt.Texts())
+			}
+		}
+	}
+	present := func(when string, want ...string) {
+		t.Helper()
+		for _, s := range want {
+			if _, ok := tt.Find(s); !ok {
+				t.Errorf("%s: no %q among %q", when, s, tt.Texts())
+			}
+		}
+	}
+	s := &a.live
+	if a.form.FlowView != flowLive || len(s.nodes[0]) != 0 || len(s.nodes[1]) != 0 || len(s.nodes[2]) != 2 || s.open != 0 || s.active != 2 {
+		t.Fatalf("view %d: %d domains, %d groups, %d nodes, %d open, %d active", a.form.FlowView,
+			len(s.nodes[0]), len(s.nodes[1]), len(s.nodes[2]), s.open, s.active)
+	}
+	present("an Xray", "实时 · 按出站统计", "按出站统计，2 个出站在传输", "此刻最忙的出站", "出站 · 2", "节点 proxy", "节点 direct",
+		"proxy "+formatRate(920<<10), "direct "+formatRate(64<<10),
+		"此刻 ↓ "+formatRate(960<<10)+"  ↑ "+formatRate(24<<10))
+	absent("an Xray", "条连接", "（未知）", "（无域名）", "域名 → 策略组", "此刻最忙的连接", "空闲")
+	// Each outbound listed says how it is counted, where a connection says
+	// its way.
+	if n := count("按出站统计"); n != 2 {
+		t.Errorf("%d outbounds say that they are counted by outbound: %q", n, tt.Texts())
+	}
+	snapshot(t, tt, "flow-live-xray")
+
+	// Under the pointer an outbound says what it carries, and a click ranks
+	// what went through it today.
+	box, _ := tt.Find("节点 proxy")
+	tt.Move(box.X+box.W/2, box.Y+box.H/2)
+	tt.Frame()
+	tt.Frame()
+	if s.overCol != 2 || s.overName != "proxy" || !hasTextContaining(tt, "proxy：↓ ") {
+		t.Errorf("over %d %q: %q", s.overCol, s.overName, tt.Texts())
+	}
+	absent("an outbound under the pointer", "条连接", "（未知）")
+	tt.Move(1, 1)
+	tt.Frame()
+
+	// Nothing moves: no outbounds, rather than no connections.
+	back.flows = nil
+	tt.Advance(liveLinger + 2*time.Second)
+	tt.Frame()
+	present("an Xray that idles", "实时 · 按出站统计", "按出站统计", "此刻没有流量在走", "此刻没有出站在传输", "没有正在传输的出站")
+	absent("an Xray that idles", "条连接", "个出站在传输", "此刻没有连接", "没有正在传输的连接", "（未知）")
+	capture(t, tt, "flow-live-xray-idle")
+
+	// Beside a kernel that lists its connections the page is of connections,
+	// and an outbound among the busiest is still named as one: it is no
+	// domain's and no group's.
+	// The busiest first, as the collector has them.
+	mixed := append(testFlows(), outbounds...)
+	sort.SliceStable(mixed, func(i, j int) bool { return mixed[i].Up+mixed[i].Down > mixed[j].Up+mixed[j].Down })
+	back.status, back.flows = []collector.Status{mihomo, xray}, mixed
+	a.ask(true)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if len(s.nodes[0]) != 6 || len(s.nodes[1]) != 4 || len(s.nodes[2]) != 5 || s.open != 14 || s.active != 12 {
+		t.Errorf("beside a mihomo: %d domains, %d groups, %d nodes, %d open, %d active",
+			len(s.nodes[0]), len(s.nodes[1]), len(s.nodes[2]), s.open, s.active)
+	}
+	present("beside a mihomo", "实时 · 域名 → 策略组 → 节点", "14 条连接，12 条在传输", "此刻最忙的连接", "节点 · 5",
+		"节点 proxy", "proxy "+formatRate(920<<10), "rr3---sn-abc.googlevideo.com")
+	absent("beside a mihomo", "（未知）", "此刻最忙的出站", "出站 ·", "实时 · 按出站统计")
+	if n := count("按出站统计"); n != 1 {
+		t.Errorf("%d rows are counted by outbound beside a mihomo: %q", n, tt.Texts())
+	}
+	capture(t, tt, "flow-live-mixed")
+
+	// The kernel gone, the page waits as it does for any.
+	back.status = []collector.Status{{Key: xray.Key, Name: xray.Name, Kernel: collector.KernelXray, Local: true, Aggregate: true}}
+	back.flows = nil
+	a.ask(true)
+	tt.Advance(liveLinger + 2*time.Second)
+	tt.Frame()
+	present("an Xray that is gone", "实时 · 域名 → 策略组 → 节点", "没有内核在运行")
+	absent("an Xray that is gone", "按出站统计", "条连接")
+}
+
+// TestControllerWithASecret is the settings with a system proxy whose
+// program serves its API with a secret, which the search for sources could
+// not open: the address is said, and a button writes it into the form for
+// adding a controller by hand, with the kernel, and leaves the secret to
+// type.
+func TestControllerWithASecret(t *testing.T) {
+	a, back := newTestApp(t)
+	back.status[0].Kernel = collector.KernelMihomo
+	back.proxy = sysproxy.State{Mode: sysproxy.ModeSystemProxy, ProxyEnabled: true, ProxyServer: "127.0.0.1:28191",
+		Loopback: true, Port: 28191, OwnerPID: 4321, OwnerProcess: "sing-box.exe",
+		AuthAddr: "127.0.0.1:28091", AuthKernel: collector.KernelSingBox}
+	a.page = pageSettings
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	tt.Frame()
+	const (
+		found   = "发现设了密钥的本地控制接口 127.0.0.1:28091，填入地址并输入密钥即可接入。"
+		general = "检测到系统代理但尚未连上内核"
+		button  = "填入地址"
+	)
+	if _, ok := tt.Find(found); !ok {
+		t.Fatalf("no word of the controller with a secret: %q", tt.Texts())
+	}
+	if _, ok := tt.Find("系统代理 · 127.0.0.1:28191 (sing-box.exe)"); !ok {
+		t.Errorf("the system proxy: %q", tt.Texts())
+	}
+	snapshot(t, tt, "settings-secret")
+	// At the window's least size the note is whole, with its button beside
+	// it.
+	tt.SetSize(860, 600)
+	tt.Frame()
+	note, _ := tt.Find(found)
+	fill, ok := tt.Find(button)
+	if !ok || note.X < 0 || note.W < 200 || note.X+note.W > fill.X || fill.X+fill.W > 860 {
+		t.Errorf("in a window 860 wide: the note at %+v, the button at %+v", note, fill)
+	}
+	capture(t, tt, "settings-secret-narrow")
+	tt.SetSize(1060, 740)
+	tt.Frame()
+
+	// The form holds what was typed for another controller, of a kernel
+	// that takes no secret, and an error of before.
+	a.newKernel, a.newAddr, a.newSecret, a.settingsErr = 2, "10.0.0.9:10085", "left-over", "这个地址已经添加过了。"
+	tt.Frame()
+	if err := tt.Click(button); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.newAddr != "127.0.0.1:28091" || a.manualKernel() != collector.KernelSingBox || a.settingsErr != "" {
+		t.Fatalf("filled in: address %q, kernel %s, error %q", a.newAddr, a.manualKernel(), a.settingsErr)
+	}
+	if hasTextContaining(tt, "这个地址已经添加过了") {
+		t.Errorf("the error of before still shows: %q", tt.Texts())
+	}
+	// The focus is in the field for the secret, what it held selected: what
+	// is typed now is the secret, whole.
+	tt.Type("flowtally-test")
+	tt.Frame()
+	if a.newSecret != "flowtally-test" || a.newAddr != "127.0.0.1:28091" {
+		t.Fatalf("typed after filling in: secret %q, address %q", a.newSecret, a.newAddr)
+	}
+	snapshot(t, tt, "settings-secret-filled")
+	if err := tt.Click("添加"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	want := collector.Manual{Kernel: collector.KernelSingBox, Addr: "127.0.0.1:28091", Secret: "flowtally-test"}
+	if len(back.manual) != 1 || back.manual[0] != want {
+		t.Fatalf("manual %+v, want %+v", back.manual, want)
+	}
+	// Added, it is no longer offered, though the collector has not looked
+	// again yet.
+	if _, ok := tt.Find(button); ok || hasTextContaining(tt, "发现设了密钥的本地控制接口") {
+		t.Errorf("the controller added is still offered: %q", tt.Texts())
+	}
+	if _, ok := tt.Find("移除 sing-box 127.0.0.1:28091"); !ok {
+		t.Errorf("the controller added does not show: %q", tt.Texts())
+	}
+
+	// A mihomo's is added as a mihomo. With no kernel read, the address
+	// says more than that none is.
+	back.manual = nil
+	back.status[0].Connected = false
+	back.proxy.OwnerProcess, back.proxy.AuthAddr, back.proxy.AuthKernel = "mihomo.exe", "127.0.0.1:9097", collector.KernelMihomo
+	a.newKernel = 1
+	a.ask(true)
+	tt.Frame()
+	tt.Frame()
+	if !hasTextContaining(tt, "发现设了密钥的本地控制接口 127.0.0.1:9097") || hasTextContaining(tt, general) {
+		t.Errorf("a mihomo with a secret: %q", tt.Texts())
+	}
+	if err := tt.Click(button); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.newAddr != "127.0.0.1:9097" || a.manualKernel() != collector.KernelMihomo {
+		t.Errorf("filled in: address %q, kernel %s", a.newAddr, a.manualKernel())
+	}
+
+	// Without such a controller there is no button, and the general hint
+	// is back.
+	back.proxy.AuthAddr, back.proxy.AuthKernel = "", ""
+	a.ask(true)
+	tt.Frame()
+	tt.Frame()
+	if _, ok := tt.Find(button); ok || !hasTextContaining(tt, general) {
+		t.Errorf("no controller with a secret: %q", tt.Texts())
+	}
+}
+
+// newQuotaApp is a window over a ledger of a billing cycle: three proxy
+// nodes, two of which say their rates in their names, and a download that
+// went direct. Its first record is of before the cycle.
+//
+//	香港 01 [2x]    10 GB, which counts as 20
+//	美国 02 [0.5x]   8 GB, which counts as 4
+//	日本 03          6 GB, which counts as 6
+func newQuotaApp(t *testing.T) (*app, *fakeBackend) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "flowtrace.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	const gb = 1 << 30
+	at := func(day time.Time, kind tally.Kind, host, node string, bytes int64) (tally.Key, tally.Count) {
+		return tally.Key{Hour: day.Add(9 * time.Hour).Unix(), Dims: tally.Dims{Kind: kind, Host: host, Domain: tally.DomainOf(host),
+			Node: node, Group: "🚀 节点选择", Rule: "Match", Process: "chrome.exe"}}, tally.Count{Download: bytes, Conns: 4}
+	}
+	today := midnight(testNow)
+	l := tally.Ledger{}
+	for _, f := range []struct {
+		day   time.Time
+		kind  tally.Kind
+		host  string
+		node  string
+		bytes int64
+	}{
+		{today, tally.Proxy, "www.youtube.com", "香港 01 [2x]", 6 * gb},
+		{today.AddDate(0, 0, -3), tally.Proxy, "www.youtube.com", "香港 01 [2x]", 4 * gb},
+		{today.AddDate(0, 0, -1), tally.Proxy, "api.anthropic.com", "美国 02 [0.5x]", 8 * gb},
+		{today.AddDate(0, 0, -2), tally.Proxy, "github.com", "日本 03", 6 * gb},
+		{today, tally.Direct, "d.pcs.baidu.com", "DIRECT", 50 * gb},
+		// Of the cycle before: none of the plan's now.
+		{today.AddDate(0, 0, -17), tally.Proxy, "github.com", "日本 03", 30 * gb},
+	} {
+		k, n := at(f.day, f.kind, f.host, f.node, f.bytes)
+		l[k] = n
+	}
+	if err := st.Write(`pipe:Sparkle\mihomo`, l); err != nil {
+		t.Fatal(err)
+	}
+	back := &fakeBackend{status: []collector.Status{{
+		Key: `pipe:Sparkle\mihomo`, Name: "Sparkle", Local: true, Version: "v1.19.34", Connected: true, Open: 12, ProcessMode: "strict",
+	}}}
+	a := newApp(st, back, path)
+	a.now = func() time.Time { return testNow }
+	a.inline = true
+	return a, back
+}
+
+// keptQuota is the plan as the store keeps it.
+func keptQuota(t *testing.T, a *app) quota.Config {
+	t.Helper()
+	kept, err := a.st.Setting(quota.SettingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return quotaOf(kept)
+}
+
+// TestQuota is the plan: set up in the settings, with its quota, the day
+// it starts over on and rates for nodes, and shown in the overview, where
+// each proxy node's traffic counts at the node's rate.
+func TestQuota(t *testing.T) {
+	const gb = 1 << 30
+	a, back := newQuotaApp(t)
+	// High enough for the settings to show whole: a click is on what is in
+	// the window.
+	tt := ui.NewTester(a.view, 1060, 1500)
+	tt.Frame()
+	tt.Frame()
+	present := func(when string, want ...string) {
+		t.Helper()
+		for _, s := range want {
+			if _, ok := tt.Find(s); !ok {
+				t.Errorf("%s: no %q among %q", when, s, tt.Texts())
+			}
+		}
+	}
+	absent := func(when string, wrong ...string) {
+		t.Helper()
+		for _, s := range wrong {
+			if hasTextContaining(tt, s) {
+				t.Errorf("%s: %q among %q", when, s, tt.Texts())
+			}
+		}
+	}
+	click := func(s string) {
+		t.Helper()
+		if err := tt.Click(s); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	page := func(p string) {
+		t.Helper()
+		a.page = p
+		tt.Frame()
+		tt.Frame()
+	}
+
+	// No plan is counted, and no kernel reports one: the overview has no
+	// card of it.
+	if a.data.ov.quota.Active || hasTextContaining(tt, "套餐配额") {
+		t.Fatalf("a plan before any was set up: %+v, %q", a.data.ov.quota, tt.Texts())
+	}
+
+	// The settings: turned on, with a quota of 100 GB.
+	page(pageSettings)
+	present("the settings", "套餐与倍率", "启用套餐配额与倍率折算", "套餐总量 (GB)", "每月重置日 (1-31，0 为不重置)", "保存", "同步",
+		"节点名中的 2x、0.5x、x3、2倍 会自动识别，此处仅用于覆盖未标注或特殊节点。", "当前：总量取订阅报告的，每月 1 日重置")
+	if a.quotaResetDay != "1" || a.quotaTotalGB != "" {
+		t.Errorf("the fields at first: quota %q, day %q", a.quotaTotalGB, a.quotaResetDay)
+	}
+	// The cards stand in their order.
+	options, _ := tt.Find("选项")
+	plan, _ := tt.Find("套餐与倍率")
+	records, _ := tt.Find("数据")
+	if !(options.Y < plan.Y && plan.Y < records.Y) {
+		t.Errorf("the plan's card at %v, between the options at %v and the data at %v", plan.Y, options.Y, records.Y)
+	}
+	click("启用套餐配额与倍率折算")
+	if !a.quotaCfg.Enabled || !keptQuota(t, a).Enabled {
+		t.Fatalf("turned on: %+v, kept %+v", a.quotaCfg, keptQuota(t, a))
+	}
+	click("套餐总量")
+	tt.Type("100")
+	click("保存")
+	if cfg := keptQuota(t, a); cfg.TotalBytes != 100*gb || cfg.ResetDay != 1 || cfg.NoReset || !cfg.Enabled || a.quotaSyncErr != "" {
+		t.Fatalf("saved: %+v, error %q", cfg, a.quotaSyncErr)
+	}
+	present("a quota saved", "当前：总量 100 GB，每月 1 日重置")
+	snapshot(t, tt, "settings-quota")
+
+	// What a field cannot hold is said, and nothing is kept of it.
+	for _, bad := range []struct{ total, day, address, says string }{
+		{"abc", "1", "", "套餐总量要填大于 0 的数字"},
+		{"-5", "1", "", "套餐总量要填大于 0 的数字"},
+		{"100", "32", "", "每月重置日要填 1 到 31"},
+		{"100", "first", "", "每月重置日要填 1 到 31"},
+		{"100", "1", "ftp://example.com/sub", "订阅链接要以 http:// 或 https:// 开头"},
+	} {
+		a.quotaTotalGB, a.quotaResetDay, a.quotaSubURL = bad.total, bad.day, bad.address
+		tt.Frame()
+		click("保存")
+		if cfg := keptQuota(t, a); cfg.TotalBytes != 100*gb || cfg.ResetDay != 1 || cfg.SubURL != "" || !hasTextContaining(tt, bad.says) {
+			t.Errorf("saving %+v: kept %+v, %q", bad, cfg, tt.Texts())
+		}
+	}
+	// A plan bought once never starts over; a fraction of a gigabyte is a
+	// quota too.
+	a.quotaTotalGB, a.quotaResetDay, a.quotaSubURL = "0.5", "0", ""
+	tt.Frame()
+	click("保存")
+	if cfg := keptQuota(t, a); cfg.TotalBytes != gb/2 || !cfg.NoReset || a.quotaSyncErr != "" {
+		t.Errorf("a plan bought once: %+v, error %q", cfg, a.quotaSyncErr)
+	}
+	present("a plan bought once", "当前：总量 512 MB，一次性套餐，不重置")
+	absent("a plan bought once", "套餐总量要填", "每月重置日要填", "订阅链接要以")
+	a.quotaTotalGB, a.quotaResetDay = "100", "1"
+	tt.Frame()
+	click("保存")
+
+	// The overview: each node at its rate, 10 × 2 + 8 × 0.5 + 6 = 30 GB of
+	// 100, a week into a month, which is heading past the quota.
+	page(pageOverview)
+	q := a.data.ov.quota
+	if !q.Active || q.RawProxyBytes != 24*gb || q.BilledBytes != 30*gb || !q.HasMultipliers || q.TotalBytes != 100*gb ||
+		q.Remaining != 70*gb || q.DaysLeft != 25 || !q.OverrunLikely || len(q.TopNodes) != 3 || q.TopNodes[0].Node != "香港 01 [2x]" {
+		t.Fatalf("the plan: %+v", q)
+	}
+	present("the overview", "套餐配额", "已折算 30.0 GB / 100 GB", "已用 30%", "套餐已用 30%", "本周期剩 25 天 · 1/1 重置",
+		"剩余 70.0 GB · 本机代理 24.0 GB → 折算 30.0 GB", "预计超额：约 "+formatBytes(q.ProjectedBytes))
+	absent("the overview", "服务端已用", "本机占比", "才有记录", "按当前速率预计")
+	// Under the three cards of today, the month and the shares, as wide as
+	// the page.
+	card, _ := tt.Find("套餐配额")
+	month, _ := tt.Find("本月")
+	clock, _ := tt.Find("一天里的流量 · 今天")
+	if !(month.Y+month.H <= card.Y && card.Y+card.H <= clock.Y) || card.W < 700 {
+		t.Errorf("the plan's card at %+v, the month above at %+v, the hours under at %+v", card, month, clock)
+	}
+	snapshot(t, tt, "overview-quota")
+	tt.SetDark(true)
+	tt.Frame()
+	snapshot(t, tt, "overview-quota-dark")
+	tt.SetDark(false)
+	// At the window's least size nothing of it is outside the window.
+	tt.SetSize(860, 1500)
+	tt.Frame()
+	for _, s := range []string{"套餐配额", "已折算 30.0 GB / 100 GB", "已用 30%", "本周期剩 25 天 · 1/1 重置", "预计超额：约 " + formatBytes(q.ProjectedBytes)} {
+		if r, ok := tt.Find(s); !ok || r.X < sidebarWidth || r.X+r.W > 860 || r.W <= 0 {
+			t.Errorf("%q at %+v in a window 860 wide", s, r)
+		}
+	}
+	capture(t, tt, "overview-quota-narrow")
+	tt.SetSize(1060, 1500)
+	tt.Frame()
+
+	// The ranking by node says the rate of each node that has another
+	// than one, and of no node that went direct.
+	a.rank(store.DimNode, range30Days)
+	tt.Frame()
+	tt.Frame()
+	present("the ranking", "香港 01 [2x]", "计费倍率 2x", "美国 02 [0.5x]", "计费倍率 0.5x", "日本 03", "DIRECT")
+	rates := 0
+	for _, s := range tt.Texts() {
+		if strings.HasPrefix(s, "计费倍率 ") {
+			rates++
+		}
+	}
+	if rates != 2 {
+		t.Errorf("%d nodes say a rate, want 2: %q", rates, tt.Texts())
+	}
+	snapshot(t, tt, "rank-node-rates")
+
+	// A rate for the nodes whose names tell none.
+	page(pageSettings)
+	click("关键词")
+	tt.Type("日本")
+	click("倍率")
+	tt.Type("abc")
+	click("添加规则")
+	if len(a.quotaCfg.Rules) != 0 || !hasTextContaining(tt, "倍率要填 0 到 100 之间的数字") {
+		t.Errorf("a rate that is no number: %+v, %q", a.quotaCfg.Rules, tt.Texts())
+	}
+	a.quotaRuleMult = ""
+	tt.Frame()
+	click("倍率")
+	tt.Type("3")
+	click("添加规则")
+	want := []quota.Rule{{Pattern: "日本", Multiplier: 3}}
+	if cfg := keptQuota(t, a); len(cfg.Rules) != 1 || cfg.Rules[0] != want[0] || a.quotaRulePat != "" || a.quotaRuleMult != "" || a.quotaSyncErr != "" {
+		t.Fatalf("a rule added: %+v, fields %q %q, error %q", cfg.Rules, a.quotaRulePat, a.quotaRuleMult, a.quotaSyncErr)
+	}
+	present("a rule added", "日本", "计费倍率 3x", "移除倍率规则 日本")
+	absent("a rule added", "倍率要填")
+	// The same word again changes its rate, where it stands.
+	a.quotaRulePat, a.quotaRuleMult = " 日本 ", "1.5x"
+	tt.Frame()
+	click("添加规则")
+	if cfg := keptQuota(t, a); len(cfg.Rules) != 1 || cfg.Rules[0] != (quota.Rule{Pattern: "日本", Multiplier: 1.5}) {
+		t.Errorf("the rule given another rate: %+v", cfg.Rules)
+	}
+	a.quotaRulePat, a.quotaRuleMult = "美国", "0"
+	tt.Frame()
+	click("添加规则")
+	a.quotaRulePat, a.quotaRuleMult = "日本", "3"
+	tt.Frame()
+	click("添加规则")
+	if cfg := keptQuota(t, a); len(cfg.Rules) != 2 || cfg.Rules[0] != want[0] || cfg.Rules[1] != (quota.Rule{Pattern: "美国", Multiplier: 0}) {
+		t.Fatalf("two rules: %+v", cfg.Rules)
+	}
+	present("two rules", "计费倍率 3x", "计费倍率 0x", "移除倍率规则 日本", "移除倍率规则 美国")
+	snapshot(t, tt, "settings-quota-rules")
+	// At the window's least size each row of fields stands in the window,
+	// its fields wide enough to type in, and its button beside them.
+	tt.SetSize(860, 1500)
+	tt.Frame()
+	for _, row := range [][]string{{"套餐总量", "每月重置日", "保存"}, {"订阅链接", "同步"}, {"关键词", "倍率", "添加规则"}} {
+		first, _ := tt.Find(row[0])
+		for i, name := range row {
+			least := float32(120)
+			if i == len(row)-1 {
+				least = 1 // the button
+			}
+			r, ok := tt.Find(name)
+			if !ok || r.W < least || r.X < sidebarWidth || r.X+r.W > 860 || r.Y < first.Y || r.Y+r.H > first.Y+first.H {
+				t.Errorf("%s at %+v in a window 860 wide, the first of its row at %+v", name, r, first)
+			}
+		}
+	}
+	capture(t, tt, "settings-quota-narrow")
+	tt.SetSize(1060, 1500)
+	tt.Frame()
+
+	// With the rules: 10 × 2 + 8 × 0 + 6 × 3 = 38 GB; the user's rate goes
+	// before the one a name tells.
+	page(pageOverview)
+	if q := a.data.ov.quota; q.BilledBytes != 38*gb || q.RawProxyBytes != 24*gb {
+		t.Errorf("with rules: %+v", q)
+	}
+	present("with rules", "已折算 38.0 GB / 100 GB", "已用 38%", "剩余 62.0 GB · 本机代理 24.0 GB → 折算 38.0 GB")
+	a.rank(store.DimNode, range30Days)
+	tt.Frame()
+	tt.Frame()
+	present("the ranking with rules", "计费倍率 2x", "计费倍率 0x", "计费倍率 3x")
+	absent("the ranking with rules", "计费倍率 0.5x")
+
+	// The rules removed, each by its own button.
+	page(pageSettings)
+	click("移除倍率规则 日本")
+	if cfg := keptQuota(t, a); len(cfg.Rules) != 1 || cfg.Rules[0].Pattern != "美国" {
+		t.Fatalf("a rule removed: %+v", cfg.Rules)
+	}
+	click("移除倍率规则 美国")
+	if cfg := keptQuota(t, a); len(cfg.Rules) != 0 {
+		t.Fatalf("both rules removed: %+v", cfg.Rules)
+	}
+	absent("no rules", "移除倍率规则", "计费倍率")
+	page(pageOverview)
+	present("without rules", "已折算 30.0 GB / 100 GB")
+
+	// A plan of the 6th to the 6th: the cycle began yesterday, and only what
+	// was carried since counts: 6 × 2 + 8 × 0.5 = 16 GB.
+	a.quotaCfg.ResetDay = 6
+	a.setQuota(a.quotaCfg)
+	tt.Frame()
+	tt.Frame()
+	if q := a.data.ov.quota; q.BilledBytes != 16*gb || q.RawProxyBytes != 14*gb || q.DaysLeft != 30 {
+		t.Errorf("a cycle from the 6th: %+v", q)
+	}
+	present("a cycle from the 6th", "已折算 16.0 GB / 100 GB", "本周期剩 30 天 · 1/6 重置")
+	a.quotaCfg.ResetDay = 1
+	a.setQuota(a.quotaCfg)
+
+	// What a kernel's proxy provider reports is the plan as the server
+	// counts it, on every device: it goes before what this computer counted,
+	// and gives the quota where the user gave none.
+	expire := time.Date(2027, 3, 1, 0, 0, 0, 0, time.Local)
+	back.subs = []kernel.SubscriptionInfo{
+		{Provider: "small", Upload: gb, Download: gb, Total: 50 * gb},
+		{Provider: "机场A", Upload: 5 * gb, Download: 55 * gb, Total: 500 * gb, Expire: expire.Unix()},
+	}
+	a.quotaCfg.TotalBytes = 0
+	a.setQuota(a.quotaCfg)
+	tt.Frame()
+	tt.Frame()
+	q = a.data.ov.quota
+	if q.Sub.Source != "机场A" || q.EffectiveUsed != 60*gb || q.TotalBytes != 500*gb || q.OverrunLikely || q.ProjectedBytes == 0 {
+		t.Fatalf("a provider's plan: %+v", q)
+	}
+	present("a provider's plan", "服务端已用 60.0 GB / 500 GB", "已用 12%", "本周期剩 25 天 · 1/1 重置 · 2027/3/1 到期",
+		"剩余 440 GB · 本机代理 24.0 GB → 折算 30.0 GB · 本机占比 50% · 来自订阅源 机场A",
+		"按当前速率预计周期末约 "+formatBytes(q.ProjectedBytes))
+	absent("a provider's plan", "已折算 30.0 GB /", "预计超额")
+	snapshot(t, tt, "overview-quota-provider")
+	// It shows though the user counts no plan, and not once no kernel
+	// reports one either.
+	page(pageSettings)
+	present("the settings with a provider", "内核报告：已用 60.0 GB / 500 GB，2027/3/1 到期（来自订阅源 机场A）")
+	// Turned off by its switch, where it was turned on by its name.
+	sw, ok := tt.AccessByRole(ui.RoleSwitch, "启用套餐配额与倍率折算")
+	if !ok || !sw.Checked {
+		t.Fatalf("the plan's switch: %+v", sw)
+	}
+	tt.ClickAt(sw.Bounds.X+sw.Bounds.W/2, sw.Bounds.Y+sw.Bounds.H/2)
+	tt.Frame()
+	tt.Frame()
+	if sw, _ := tt.AccessByRole(ui.RoleSwitch, "启用套餐配额与倍率折算"); a.quotaCfg.Enabled || keptQuota(t, a).Enabled || sw.Checked {
+		t.Fatalf("the plan is still counted: %+v, the switch on: %v", a.quotaCfg, sw.Checked)
+	}
+	page(pageOverview)
+	present("a provider's plan that is not counted", "套餐配额", "服务端已用 60.0 GB / 500 GB")
+	back.subs = nil
+	a.ask(true)
+	tt.Frame()
+	tt.Frame()
+	if a.data.ov.quota.Active || hasTextContaining(tt, "套餐配额") {
+		t.Errorf("a plan that is neither counted nor reported: %+v", a.data.ov.quota)
+	}
+
+	// The subscription asked what is left of its plan. Its address holds
+	// its token, which no error says.
+	const address = "https://sub.example.com/api/v1/client/subscribe?token=s3cr3t-t0ken"
+	var asked []string
+	answer, failure := quota.SubInfo{Source: quota.SourceSubscription, Upload: gb, Download: 79 * gb, Total: 100 * gb,
+		Expire: expire.Unix(), UpdatedAt: testNow}, error(nil)
+	a.fetchUserinfo = func(_ context.Context, rawURL string) (quota.SubInfo, error) {
+		asked = append(asked, rawURL)
+		return answer, failure
+	}
+	page(pageSettings)
+	click("启用套餐配额与倍率折算")
+	// Nothing to ask without an address.
+	tt.Click("同步")
+	tt.Frame()
+	if len(asked) != 0 {
+		t.Fatalf("asked without an address: %q", asked)
+	}
+	click("订阅链接")
+	tt.Type(address)
+	failure = quota.ErrNoUserinfo
+	click("同步")
+	if len(asked) != 1 || asked[0] != address || a.quotaSyncing || a.quotaCfg.SubURL != address || a.quotaCfg.CachedSub.Valid() ||
+		!hasTextContaining(tt, "同步失败：订阅没有返回流量信息") {
+		t.Fatalf("a subscription that tells nothing: asked %q, %+v, %q", asked, a.quotaCfg, tt.Texts())
+	}
+	failure = errors.New("dial tcp: lookup sub.example.com: no such host")
+	click("同步")
+	if !hasTextContaining(tt, "同步失败：dial tcp: lookup sub.example.com: no such host") {
+		t.Errorf("a subscription that cannot be reached: %q", tt.Texts())
+	}
+	for _, s := range tt.Texts() {
+		if strings.Contains(s, "同步失败") && strings.Contains(s, "s3cr3t") {
+			t.Errorf("the error says the token: %q", s)
+		}
+	}
+	failure = nil
+	click("同步")
+	if cfg := keptQuota(t, a); len(asked) != 3 || cfg.SubURL != address || cfg.CachedSub != answer || a.quotaSyncErr != "" {
+		t.Fatalf("synced: asked %d times, kept %+v, error %q", len(asked), cfg, a.quotaSyncErr)
+	}
+	present("synced", "订阅报告：已用 80.0 GB / 100 GB，2027/3/1 到期（订阅链接同步于 12/7 15:30）")
+	absent("synced", "同步失败")
+	snapshot(t, tt, "settings-quota-synced")
+	page(pageOverview)
+	present("a subscription's plan", "服务端已用 80.0 GB / 100 GB", "已用 80%",
+		"剩余 20.0 GB · 本机代理 24.0 GB → 折算 30.0 GB · 本机占比 38% · 订阅链接同步于 12/7 15:30")
+	snapshot(t, tt, "overview-quota-synced")
+
+	// The plan is kept: a window opened again has it, in its fields too.
+	b := newApp(a.st, back, a.path)
+	if b.quotaCfg.SubURL != address || b.quotaCfg.CachedSub != answer || !b.quotaCfg.Enabled || b.quotaCfg.ResetDay != 1 ||
+		b.quotaCfg.TotalBytes != 100*gb || b.quotaSubURL != address || b.quotaResetDay != "1" || b.quotaTotalGB != "100" {
+		t.Errorf("opened again: %+v, fields %q %q %q", b.quotaCfg, b.quotaTotalGB, b.quotaResetDay, b.quotaSubURL)
+	}
+
+	// Another address is another subscription: what the last one answered
+	// is not kept for it; and with none, none is asked.
+	page(pageSettings)
+	a.quotaSubURL = ""
+	tt.Frame()
+	click("保存")
+	if cfg := keptQuota(t, a); cfg.SubURL != "" || cfg.CachedSub != (quota.SubInfo{}) {
+		t.Errorf("the subscription removed: %+v", cfg)
+	}
+	absent("the subscription removed", "订阅报告：")
+}
+
+// TestQuotaOfAFirstCycle is the plan on a computer whose records began in
+// the cycle: what was used before them is not known, which the card says
+// instead of where the plan is heading.
+func TestQuotaOfAFirstCycle(t *testing.T) {
+	a, _ := newTestApp(t)
+	// The ledger is of two weeks, the cycle of the last two days.
+	a.setQuota(quota.Config{Enabled: true, TotalBytes: 200 << 30, ResetDay: 6, Rules: []quota.Rule{{Pattern: "香港", Multiplier: 2}}})
+	a.data = data{}
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	tt.Frame()
+	q := a.data.ov.quota
+	if !q.Active || q.ProjectedBytes == 0 || !a.data.first.Before(q.From) {
+		t.Fatalf("the plan: %+v, the first record %v", q, a.data.first)
+	}
+	if !hasTextContaining(tt, "按当前速率预计周期末约") || hasTextContaining(tt, "才有记录") {
+		t.Errorf("a cycle within the records: %q", tt.Texts())
+	}
+	// The rule's rate shows beside the nodes it fits.
+	a.rank(store.DimNode, rangeToday)
+	tt.Frame()
+	tt.Frame()
+	if _, ok := tt.Find("计费倍率 2x"); !ok || !tt.HasText("美国 02") || hasTextContaining(tt, "计费倍率 1x") {
+		t.Errorf("the rate of a rule in the ranking: %q", tt.Texts())
+	}
+
+	// A cycle from the 1st of a month the records began in.
+	a.now = func() time.Time { return testNow.AddDate(0, 0, -9) } // 28 November
+	a.setQuota(quota.Config{Enabled: true, TotalBytes: 200 << 30, ResetDay: 1})
+	a.page = pageOverview
+	a.data = data{}
+	tt.Frame()
+	tt.Frame()
+	q = a.data.ov.quota
+	if !q.Active || q.ProjectedBytes == 0 || !a.data.first.After(q.From) {
+		t.Fatalf("the plan: %+v, the first record %v", q, a.data.first)
+	}
+	if !hasTextContaining(tt, "本周期自 11/24 起才有记录") || hasTextContaining(tt, "预计") {
+		t.Errorf("a cycle that began before the records: %q", tt.Texts())
+	}
+	// A quota that is not known shows no bar, and says where to give one.
+	a.setQuota(quota.Config{Enabled: true})
+	tt.Frame()
+	tt.Frame()
+	if !hasTextContaining(tt, "还不知道套餐总量") || hasTextContaining(tt, "套餐已用") || !hasTextContaining(tt, "本机已用 ") {
+		t.Errorf("a plan without a quota: %q", tt.Texts())
 	}
 }

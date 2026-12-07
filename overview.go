@@ -30,6 +30,9 @@ func (a *app) overview(c *ui.Context) {
 			a.monthCard(c)
 			a.ringCard(c)
 		})
+		if d.ov.quota.Active {
+			a.quotaCard(c)
+		}
 		ui.Row(c).Gap(inset).AlignItems(ui.Stretch).Children(func() {
 			a.clockCard(c)
 			a.domainsCard(c)
@@ -436,6 +439,85 @@ func (a *app) monthCard(c *ui.Context) {
 			}
 			ui.Spacer(c)
 			note(c, "虚线：上月").FontSize(11).NoWrap()
+		})
+	})
+}
+
+// quotaCard is the plan: what is used of its quota, as the subscription
+// counted it or as this computer carried it at the nodes' rates, how much
+// is left of it and for how long, and where it is heading at the pace so
+// far. Its bar is in the color of proxied traffic while there is room, in
+// the warning's past four fifths of the quota, and in the danger's once it
+// is used up or heading past its end; the words beside it say the same.
+func (a *app) quotaCard(c *ui.Context) {
+	l := lookOf(c.Theme())
+	d := &a.data
+	q := &d.ov.quota
+	now := a.now()
+	color, hi := l.proxy, l.proxyHi
+	switch {
+	case q.TotalBytes > 0 && (q.Ratio >= 1 || q.OverrunLikely):
+		color = c.Theme().Danger
+		hi = color
+	case q.Ratio > 0.8:
+		color = c.Theme().Warning
+		hi = color
+	}
+	// What this computer carried is known only since its first record: of a
+	// cycle that began before it, the count is of a part, and says nothing
+	// of where the whole is heading.
+	partial := !quotaServer(q) && d.hasFirst && !q.From.IsZero() && d.first.After(q.From)
+	card(c).Label("套餐配额").Children(func() {
+		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Children(func() {
+			kicker(c, "套餐配额")
+			ui.Spacer(c)
+			note(c, quotaCycle(q, now)).SingleLine().Shrink(1).MinWidth(0)
+		})
+		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Label(quotaUsed(q)).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Baseline).Shrink(1).MinWidth(0).Children(func() {
+				v, u := splitBytes(q.EffectiveUsed)
+				figure(c, v, u, 34)
+				if q.TotalBytes > 0 {
+					num(c, "/ "+formatBytes(q.TotalBytes)).FontSize(13).TextColor(l.mute)
+				}
+				note(c, quotaUsedName(q)).NoWrap()
+			})
+			ui.Spacer(c)
+			if q.TotalBytes > 0 {
+				badge(c, "已用 "+percent(q.Ratio))
+			}
+		})
+		if q.TotalBytes > 0 {
+			share, t := float32(min(q.Ratio, 1)), a.drawn
+			ui.Box(c).Height(8).Label("套餐已用 " + percent(q.Ratio)).Draw(func(p *ui.Painter, r ui.Rect) {
+				p.Fill(r, l.faint, 4)
+				if share <= 0 {
+					return
+				}
+				// A drop of it at the least, as round as the track.
+				w := min(max(r.W*share*t, 8), r.W)
+				p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H},
+					ui.LinearGradient{Angle: 90, Oklab: true, From: hi.Mix(color, 0.4), To: color}, 4)
+			})
+		} else {
+			note(c, "还不知道套餐总量：在“来源与设置”的“套餐与倍率”里填写，或同步订阅后，这里显示进度。")
+		}
+		ui.Row(c).Gap(gapRow).AlignItems(ui.Start).Children(func() {
+			facts := quotaFacts(q, now)
+			if partial {
+				if facts != "" {
+					facts += " · "
+				}
+				facts += fmt.Sprintf("本周期自 %d/%d 起才有记录", int(d.first.Month()), d.first.Day())
+			}
+			note(c, facts).Grow(1).Basis(0).MinWidth(0)
+			switch {
+			case q.ProjectedBytes <= 0 || partial:
+			case q.OverrunLikely:
+				ui.Text(c, "预计超额：约 "+formatBytes(q.ProjectedBytes)).FontSize(12).FontWeight(600).TextColor(c.Theme().Danger).NoWrap()
+			default:
+				note(c, "按当前速率预计周期末约 "+formatBytes(q.ProjectedBytes)).NoWrap()
+			}
 		})
 	})
 }

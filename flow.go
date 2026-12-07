@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/egoist/mygo/ui"
@@ -183,8 +184,16 @@ func (a *app) flow(c *ui.Context) {
 		return displayName(d, name)
 	}
 	a.frame(c, false, func() { a.flowBar(c) }, func() {
-		if (pair.From == store.DimProcess || pair.To == store.DimProcess) && !a.col.ProcessTracking() {
-			a.processHint(c)
+		if pair.From == store.DimProcess || pair.To == store.DimProcess {
+			// Whether any process is told: the side of the processes names one.
+			side := m.left
+			if pair.To == store.DimProcess {
+				side = m.right
+			}
+			named := slices.ContainsFunc(side, func(n flowNode) bool { return n.Name != "" && n.Name != otherName })
+			if msg, canEnable := processHintKind(a.data.status, a.col.ProcessTracking(), named); msg != "" {
+				a.processHint(c, msg, canEnable)
+			}
 		}
 		card(c).Grow(1).Basis(0).Children(func() {
 			ui.Column(c).Gap(4).Children(func() {

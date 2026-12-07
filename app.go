@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sort"
@@ -10,6 +11,8 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"flowtrace/internal/collector"
+	"flowtrace/internal/kernel"
+	"flowtrace/internal/quota"
 	"flowtrace/internal/store"
 	"flowtrace/internal/sysproxy"
 	"flowtrace/internal/tally"
@@ -88,6 +91,8 @@ type backend interface {
 	SetManual([]collector.Manual)
 	ProcessTracking() bool
 	SetProcessTracking(bool)
+	// Subscriptions is the quotas the kernels' proxy providers report.
+	Subscriptions() []kernel.SubscriptionInfo
 }
 
 // app is the state of the window. The view and Window.Update's functions
@@ -163,6 +168,27 @@ type app struct {
 	settingsErr        string
 	process            bool
 	login              bool
+	// secretInput is the field the secret of that controller is typed in,
+	// for the focus to be sent to.
+	secretInput ui.Handle
+
+	// The plan (quota.go): its quota and the rates of the nodes, as the
+	// store keeps them, and quotaRev how many times they changed, which the
+	// question of the overview says. The rest is what the settings page
+	// edits of them: the quota in GB, the day it starts over on, the
+	// subscription's address, and a rate to add for the nodes of a name.
+	quotaCfg      quota.Config
+	quotaRev      int
+	quotaTotalGB  string
+	quotaResetDay string
+	quotaSubURL   string
+	quotaRulePat  string
+	quotaRuleMult string
+	quotaSyncing  bool   // the subscription is being asked
+	quotaSyncErr  string // what went wrong with the plan's settings, or with asking
+	// fetchUserinfo asks a subscription what is left of its plan:
+	// quota.FetchUserinfo, or a test's.
+	fetchUserinfo func(ctx context.Context, rawURL string) (quota.SubInfo, error)
 
 	// appearance is whether the window is light, dark or as the system is,
 	// and appearanceKept what of it the store keeps.
@@ -245,6 +271,7 @@ type data struct {
 
 	// Settings.
 	manual []collector.Manual
+	subs   []kernel.SubscriptionInfo // the quotas the kernels' proxy providers report
 	dbSize int64
 	err    string
 }
@@ -279,6 +306,9 @@ type overviewData struct {
 	// exits is what each proxy node carried of the period through a proxy:
 	// the arcs of the ring.
 	exits map[string]int64
+
+	// quota is how the plan stands, when one is counted (quota.go).
+	quota quota.Report
 }
 
 // historyData is a year of days, and the months.
@@ -312,6 +342,9 @@ func newApp(st *store.Store, col backend, path string) *app {
 	a.form = formsOf(a.formSaved)
 	a.slotsKept, _ = st.Setting(nodeSlotsSetting)
 	a.nodeSlots = slotsOf(a.slotsKept)
+	keptQuota, _ := st.Setting(quota.SettingKey)
+	a.quotaCfg = quotaOf(keptQuota)
+	a.quotaForm()
 	return a
 }
 
@@ -392,7 +425,9 @@ func (a *app) question() string {
 	b.WriteString(a.page)
 	switch a.page {
 	case pageOverview:
-		fmt.Fprintf(&b, "|%d", a.period)
+		// The plan as well: its card is of the answer. The ranking reads the
+		// rates as it draws, and asks nothing of them.
+		fmt.Fprintf(&b, "|%d|q%d", a.period, a.quotaRev)
 	case pageFlow:
 		fmt.Fprintf(&b, "|%d|%d", a.flowPeriod, a.form.Flow)
 	case pageRank:
@@ -474,8 +509,9 @@ type request struct {
 	path    string
 	sources []string
 	pair    flowPair
-	lines   []string // rows to read the lines of, besides the first
-	slots   bool     // read the proxy nodes that carry most as well
+	lines   []string     // rows to read the lines of, besides the first
+	quota   quota.Config // the plan, as it was when the question was asked
+	slots   bool         // read the proxy nodes that carry most as well
 }
 
 func (a *app) request() request {
@@ -487,7 +523,7 @@ func (a *app) request() request {
 		st: a.st, col: a.col, key: a.question(), page: a.page, now: a.now(), period: period,
 		rng: a.rangeIndex(), from: a.customFrom, to: a.customTo,
 		source: a.source, by: a.by(), steps: append([]step(nil), a.steps...),
-		path: a.path, sources: a.data.sources, pair: a.form.pair(),
+		path: a.path, sources: a.data.sources, pair: a.form.pair(), quota: a.quotaCfg,
 	}
 	if a.inViewKey == r.key {
 		r.lines = append([]string(nil), a.inView...)
@@ -538,6 +574,7 @@ func (r request) run() data {
 		note(err)
 	case pageSettings:
 		d.manual = r.col.Manual()
+		d.subs = r.col.Subscriptions()
 		if fi, err := os.Stat(r.path); err == nil {
 			d.dbSize = fi.Size()
 		}
@@ -800,6 +837,7 @@ func (r request) overview(note func(error)) overviewData {
 	ov.groups, err = r.st.Top(f, store.DimGroup, listNodes)
 	note(err)
 	ov.groupSpark = spark(store.DimGroup, ov.groups)
+	ov.quota = r.plan(note)
 	return ov
 }
 

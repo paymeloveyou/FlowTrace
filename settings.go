@@ -21,7 +21,7 @@ func (a *app) settings(c *ui.Context) {
 	}, func() {
 		card(c).Children(func() {
 			group(c, "来源", "本机的 mihomo、sing-box 与 v2ray/xray 内核会被自动发现，不需要改动任何客户端的配置。")
-			proxyRow(c, d.proxy, d.status)
+			a.proxyRow(c, d.proxy, d.status)
 			if len(d.status) == 0 {
 				ui.Text(c, "还没有发现内核。客户端启动后会自动连接。").FontSize(13).TextColor(l.mute)
 			}
@@ -47,7 +47,7 @@ func (a *app) settings(c *ui.Context) {
 					field(c, ui.TextInput(c.Key("no-secret"), &a.noSecret).Placeholder("gRPC 无需密钥").Label("密钥").Disabled(true))
 				} else {
 					field(c, ui.TextInput(c.Key("addr"), &a.newAddr).Placeholder("192.168.1.1:9090").Label("控制器地址"))
-					field(c, ui.TextInput(c.Key("secret"), &a.newSecret).Placeholder("密钥（没有就留空）").Label("密钥").Password())
+					field(c, ui.TextInput(c.Key("secret"), &a.newSecret).Placeholder("密钥（没有就留空）").Label("密钥").Password().Bind(&a.secretInput))
 				}
 				if primaryButton(c, "添加", rowHeight).Disabled(strings.TrimSpace(a.newAddr) == "").Clicked() {
 					a.addManual()
@@ -91,6 +91,8 @@ func (a *app) settings(c *ui.Context) {
 			}
 			option(c, "减少动态效果", help, &calm, changed)
 		})
+
+		a.quotaSettings(c)
 
 		card(c).Children(func() {
 			heading(c, "数据")
@@ -218,9 +220,22 @@ func (a *app) sourceRow(c *ui.Context, s collector.Status) {
 
 // proxyRow says how this computer sends its traffic to a proxy: through
 // the system proxy, a virtual adapter, both or neither. With a system
-// proxy whose program no source reads, it says what to do about it.
-func proxyRow(c *ui.Context, p sysproxy.State, status []collector.Status) {
+// proxy whose program no source reads, it says what to do about it: where
+// that program serves its API with a secret, at which address, with a
+// button that writes the address into the form below; else in general.
+func (a *app) proxyRow(c *ui.Context, p sysproxy.State, status []collector.Status) {
 	l := lookOf(c.Theme())
+	// The controller that wants a secret, unless a source at its address is
+	// read by now or was added: the collector looks every few seconds, and
+	// what it last found may be of before.
+	secret := p.AuthAddr != ""
+	connected := false
+	for _, s := range status {
+		connected = connected || s.Connected
+		if _, at, ok := strings.Cut(s.Key, ":"); ok && strings.EqualFold(at, p.AuthAddr) && (s.Connected || !s.Local) {
+			secret = false
+		}
+	}
 	ui.Row(c.Key("proxy-mode")).Gap(gapRow).MinHeight(rowHeight).AlignItems(ui.Center).Children(func() {
 		color := l.mute
 		if p.Mode != sysproxy.ModeNone {
@@ -230,14 +245,132 @@ func proxyRow(c *ui.Context, p sysproxy.State, status []collector.Status) {
 		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).Children(func() {
 			ui.Text(c, "本机代理模式").FontSize(13).SingleLine()
 			note(c, p.Summary()).SingleLine()
-			connected := false
-			for _, s := range status {
-				connected = connected || s.Connected
-			}
-			if p.ProxyEnabled && p.OwnerProcess != "" && !connected {
+			switch {
+			case secret:
+				note(c, fmt.Sprintf("发现设了密钥的本地控制接口 %s，填入地址并输入密钥即可接入。", p.AuthAddr))
+			case p.ProxyEnabled && p.OwnerProcess != "" && !connected:
 				note(c, "检测到系统代理但尚未连上内核：请确认客户端已开启外部控制或 gRPC 统计接口，或在下方手动添加。")
 			}
 		})
+		if secret && primaryButton(c, "填入地址", compact).Clicked() {
+			a.fillController(c, p)
+		}
+	})
+}
+
+// fillController writes the controller that wants a secret into the form
+// for adding one by hand, as the kernel it is, and sends the focus to the
+// field for the secret: the one thing left to type. What that field holds
+// is selected, so that a secret typed for another controller is typed over.
+func (a *app) fillController(c *ui.Context, p sysproxy.State) {
+	a.newAddr, a.settingsErr = p.AuthAddr, ""
+	a.newKernel = 0
+	for i, k := range manualKernels {
+		if k == p.AuthKernel {
+			a.newKernel = i
+		}
+	}
+	a.secretInput.SelectAll(c)
+	c.Invalidate()
+}
+
+// captioned is a field of a row with what it holds said above it, taking
+// grow parts of the row's width: the fields of the plan hold something from
+// the start, which hides what a placeholder would say.
+func captioned(c *ui.Context, caption string, grow float32, input func()) {
+	ui.Column(c).Grow(grow).Basis(0).MinWidth(0).Gap(4).Children(func() {
+		note(c, caption).FontSize(11).SingleLine().Padding(0, 0, 0, 4)
+		ui.Row(c).Height(rowHeight).Children(input)
+	})
+}
+
+// quotaSettings is the plan: whether it is counted, its quota and the day
+// it starts over on, the subscription to ask what is left of it, and the
+// rates of the nodes whose names do not tell theirs.
+func (a *app) quotaSettings(c *ui.Context) {
+	cfg := a.quotaCfg
+	now := a.now()
+	card(c).Gap(padding).Children(func() {
+		heading(c, "套餐与倍率")
+		on := cfg.Enabled
+		option(c, "启用套餐配额与倍率折算",
+			"在总览里显示套餐的用量：代理流量按各节点的倍率折算后计入，直连和被拒绝的流量不计。"+
+				"mihomo 的 proxy-providers 报告了套餐流量时会自动显示，不需要开启。",
+			&on, func() { a.enableQuota(on) })
+
+		ui.Column(c).Gap(gapItem).Children(func() {
+			// The controls of a row stand on one line, under the captions.
+			ui.Row(c).Gap(gapItem).AlignItems(ui.End).Children(func() {
+				captioned(c, "套餐总量 (GB)", 1, func() {
+					field(c, ui.TextInput(c.Key("quota-total"), &a.quotaTotalGB).Placeholder("留空则用订阅报告的总量").Label("套餐总量"))
+				})
+				captioned(c, "每月重置日 (1-31，0 为不重置)", 1, func() {
+					field(c, ui.TextInput(c.Key("quota-day"), &a.quotaResetDay).Placeholder("1").Label("每月重置日"))
+				})
+				if primaryButton(c, "保存", rowHeight).Clicked() {
+					a.saveQuota()
+				}
+			})
+			note(c, planSummary(cfg))
+		})
+
+		ui.Column(c).Gap(gapItem).Children(func() {
+			ui.Row(c).Gap(gapItem).AlignItems(ui.End).Children(func() {
+				captioned(c, "订阅链接（可选，仅读流量头）", 1, func() {
+					field(c, ui.TextInput(c.Key("quota-url"), &a.quotaSubURL).Placeholder("https://…").Label("订阅链接"))
+				})
+				label := "同步"
+				if a.quotaSyncing {
+					label = "同步中…"
+				}
+				if primaryButton(c, label, rowHeight).Disabled(a.quotaSyncing || strings.TrimSpace(a.quotaSubURL) == "").Clicked() {
+					a.syncQuota()
+				}
+			})
+			// What is known of the plan from elsewhere: the subscription as it
+			// last answered, or else what a kernel's proxy provider reports.
+			switch provider, reported := providerSub(a.data.subs); {
+			case cfg.SubURL != "" && cfg.CachedSub.Valid():
+				note(c, "订阅报告："+subSummary(cfg.CachedSub, now))
+			case reported:
+				note(c, "内核报告："+subSummary(provider, now))
+			case cfg.SubURL != "" && cfg.CachedSub.Used() > 0:
+				note(c, "订阅只报告了已用 "+formatBytes(cfg.CachedSub.Used())+"，没有套餐总量：请在上面填写。")
+			default:
+				note(c, "只读取订阅回应里的 Subscription-Userinfo 流量头，不读取、不保存其中的节点。链接含有订阅令牌，只保存在本机的数据库里。")
+			}
+		})
+
+		ui.Column(c).Gap(gapItem).Children(func() {
+			ui.Column(c).Gap(4).Children(func() {
+				ui.Text(c, "节点倍率").FontSize(13)
+				note(c, "节点名中的 2x、0.5x、x3、2倍 会自动识别，此处仅用于覆盖未标注或特殊节点。")
+			})
+			ui.Row(c).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+				field(c, ui.TextInput(c.Key("quota-rule-word"), &a.quotaRulePat).Placeholder("节点名里的关键词，如 IEPL").Label("关键词")).Grow(2)
+				field(c, ui.TextInput(c.Key("quota-rule-rate"), &a.quotaRuleMult).Placeholder("倍率，如 2").Label("倍率"))
+				if primaryButton(c, "添加规则", rowHeight).Disabled(strings.TrimSpace(a.quotaRulePat) == "").Clicked() {
+					a.addQuotaRule()
+				}
+			})
+			remove := -1
+			for i, r := range cfg.Rules {
+				ui.Row(c.Key(fmt.Sprint("quota-rule", i))).Height(compact).Gap(gapRow).Padding(0, 0, 0, padding).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, r.Pattern).FontSize(13).SingleLine().TruncateMiddle().Grow(1).Basis(0).MinWidth(0)
+					rateTag(c, r.Multiplier)
+					if iconButton(c, iconTrash, "移除倍率规则 "+r.Pattern, compact).Clicked() {
+						remove = i
+					}
+				})
+			}
+			if remove >= 0 {
+				a.removeQuotaRule(remove)
+				c.Invalidate()
+			}
+		})
+		if a.quotaSyncErr != "" {
+			ui.Text(c, a.quotaSyncErr).FontSize(12).TextColor(c.Theme().Danger)
+		}
 	})
 }
 

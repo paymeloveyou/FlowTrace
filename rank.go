@@ -2,10 +2,13 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 
+	"flowtrace/internal/collector"
+	"flowtrace/internal/quota"
 	"flowtrace/internal/store"
 )
 
@@ -65,8 +68,13 @@ func (a *app) ranking(c *ui.Context) {
 		})
 		li := a.listed()
 		a.rankSummary(c, li)
-		if d.by == store.DimProcess && !a.col.ProcessTracking() {
-			a.processHint(c)
+		if d.by == store.DimProcess {
+			// Whether any process is told at all: what a kernel does not say
+			// the process of is listed under no name.
+			named := slices.ContainsFunc(d.rows, func(r store.Row) bool { return r.Name != "" })
+			if msg, canEnable := processHintKind(d.status, a.col.ProcessTracking(), named); msg != "" {
+				a.processHint(c, msg, canEnable)
+			}
 		}
 		if a.form.Rank != rankMap && a.mapExp.active {
 			a.mapExp.clear()
@@ -302,16 +310,67 @@ func (a *app) crumbs(c *ui.Context) {
 	}
 }
 
-func (a *app) processHint(c *ui.Context) {
+// processHintKind says why the ranking by process may tell no processes, by
+// the kernels that are connected, and whether the switch in the settings
+// mends it. A mihomo is told to look processes up while it runs, which the
+// switch does; a sing-box looks them up when its own configuration says so,
+// and is said so only while it tells none (hasRows is whether any process
+// is listed by name); a v2ray and an Xray count by outbound and know of no
+// process. With no kernel connected the switch is offered as it was, and
+// with nothing to say msg is empty.
+func processHintKind(status []collector.Status, tracking, hasRows bool) (msg string, canEnable bool) {
+	var connected, aggregate int
+	var mihomo, singbox bool
+	for _, s := range status {
+		if !s.Connected {
+			continue
+		}
+		connected++
+		if s.Aggregate {
+			aggregate++
+		}
+		switch s.Kernel {
+		case "", collector.KernelMihomo:
+			mihomo = true
+		case collector.KernelSingBox:
+			singbox = true
+		}
+	}
+	switch {
+	case !tracking && (mihomo || connected == 0):
+		return "按进程统计尚未开启，内核不会报告连接属于哪个进程。", true
+	case connected > 0 && aggregate == connected:
+		return "当前连接的 v2ray / xray 仅提供按出站统计，不报告连接所属进程。", false
+	case singbox && !mihomo && !hasRows:
+		return "sing-box 需要在自身配置中开启 route.find_process 才会报告连接所属进程。", false
+	}
+	return "", false
+}
+
+// processHint says why no processes are told, with a button to the switch
+// in the settings where that mends it.
+func (a *app) processHint(c *ui.Context, msg string, canEnable bool) {
 	l := lookOf(c.Theme())
-	// A card, its button a pill gapItem in.
-	applyGlassCard(ui.Row(c).Gap(gapRow).Padding(gapItem, gapItem, gapItem, cardPad), l, cardRadius).
+	// A card, its button a pill gapItem in; as high without one.
+	applyGlassCard(ui.Row(c).Gap(gapRow).Padding(gapItem, gapItem, gapItem, cardPad).MinHeight(compact+2*gapItem), l, cardRadius).
 		AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "按进程统计尚未开启，内核不会报告连接属于哪个进程。").FontSize(13).Grow(1).Basis(0)
-		if primaryButton(c, "去开启", compact).Clicked() {
+		ui.Text(c, msg).FontSize(13).Grow(1).Basis(0)
+		if canEnable && primaryButton(c, "去开启", compact).Clicked() {
 			a.page = pageSettings
 			c.Invalidate()
 		}
+	})
+}
+
+// rateTag is the rate a node's traffic counts against the plan at, beside
+// the node's name: a small pill, quiet, its digits of one width.
+func rateTag(c *ui.Context, rate float64) ui.Element {
+	l := lookOf(c.Theme())
+	const h = 18
+	s := quota.FormatMultiplier(rate)
+	return ui.Row(c).Height(h).Padding(0, 6).Radius(h / 2).Shrink(0).AlignItems(ui.Center).Background(l.faint).
+		Label("计费倍率 " + s).Children(func() {
+		num(c, s).FontSize(11).TextColor(l.mute)
 	})
 }
 
@@ -384,6 +443,13 @@ func (a *app) rowsTable(c *ui.Context, li *listing, fresh bool) {
 						// never the color alone.
 						if kind := kindOf(r); kind == "混合" || (kind != "" && d.by != store.DimNode) {
 							note(c, kind).FontSize(11).NoWrap()
+						}
+						// The rate a proxy node counts against the plan at,
+						// where it is not once.
+						if d.by == store.DimNode && r.Proxied > 0 {
+							if rate, shown := a.nodeRate(r.Name); shown {
+								rateTag(c, rate)
+							}
 						}
 					})
 					shareBar(c, share*stagger(t, min(row, 10), 11, 0.3), color)
