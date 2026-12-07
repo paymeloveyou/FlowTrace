@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/publicsuffix"
 
@@ -119,7 +120,14 @@ type Tracker struct {
 	Each           func(d Dims, up, down int64)
 	lastAt         time.Time
 	direct, reject map[string]bool
+	// domains is the registrable domain of each host seen lately: the
+	// connections that open every second go to the same few hosts. It
+	// holds maxDomains at most, and is emptied when full.
+	domains map[string]string
 }
+
+// maxDomains is how many hosts a Tracker keeps the domains of.
+const maxDomains = 4096
 
 // NewTracker returns a tracker that has seen nothing.
 func NewTracker() *Tracker {
@@ -297,7 +305,7 @@ func settle(carry int64) int64 {
 func (t *Tracker) dims(k *kernel.Conn) Dims {
 	d := Dims{Node: k.Node, Group: k.Group, Rule: k.Rule, Process: k.Process}
 	d.Host = HostOf(k.Host, k.Sniffed, k.DestIP)
-	d.Domain = DomainOf(d.Host)
+	d.Domain = t.domainOf(d.Host)
 	switch {
 	case t.direct[k.Node]:
 		d.Kind = Direct
@@ -307,16 +315,48 @@ func (t *Tracker) dims(k *kernel.Conn) Dims {
 	return d
 }
 
+// domainOf is DomainOf, of the hosts seen lately as it was then.
+func (t *Tracker) domainOf(host string) string {
+	if d, ok := t.domains[host]; ok {
+		return d
+	}
+	d := DomainOf(host)
+	if t.domains == nil {
+		t.domains = make(map[string]string, 64)
+	} else if len(t.domains) >= maxDomains {
+		clear(t.domains)
+	}
+	t.domains[host] = d
+	return d
+}
+
 // HostOf picks what a connection went to: the domain the client asked for,
 // else the one sniffed from the traffic, else the IP. A connection made to
 // an IP whose TLS names a domain is booked to that domain, not to the IP.
 func HostOf(host, sniffed, ip string) string {
-	for _, h := range []string{host, sniffed, ip} {
-		if h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), ".")); h != "" {
+	for _, h := range [...]string{host, sniffed, ip} {
+		if h = hostOf(h); h != "" {
 			return h
 		}
 	}
 	return ""
+}
+
+// hostOf is a host in small letters, without the space around it or the
+// dot it may end with: as most hosts are written already, and returned
+// then as they are.
+func hostOf(h string) string {
+	if h == "" || h[len(h)-1] == '.' {
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+	}
+	for i := 0; i < len(h); i++ {
+		// Space, letters of more than ASCII (some of them space too) and
+		// capitals are made what they are kept as.
+		if c := h[i]; c <= ' ' || c >= utf8.RuneSelf || 'A' <= c && c <= 'Z' {
+			return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		}
+	}
+	return h
 }
 
 // DomainOf is the registrable domain of a host, which gathers its
@@ -326,13 +366,28 @@ func DomainOf(host string) string {
 	if host == "" {
 		return ""
 	}
-	if _, err := netip.ParseAddr(host); err == nil {
-		return host
+	if mayBeIP(host) {
+		if _, err := netip.ParseAddr(host); err == nil {
+			return host
+		}
 	}
 	if d, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
 		return d
 	}
 	return host
+}
+
+// mayBeIP reports whether a host may be an IP address, as netip.ParseAddr
+// reads one: of version 4, digits and dots alone; of version 6, with a
+// colon. A domain is neither, and is known without the error ParseAddr
+// would make of it.
+func mayBeIP(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if c := host[i]; c != '.' && (c < '0' || c > '9') {
+			return strings.IndexByte(host[i:], ':') >= 0
+		}
+	}
+	return true
 }
 
 // Primed reports whether the tracker has taken its first snapshot.

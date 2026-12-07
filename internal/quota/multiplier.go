@@ -13,6 +13,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"flowtrace/internal/tally"
 )
@@ -162,15 +164,88 @@ func MultiplierOf(kind tally.Kind, node string, rules []Rule) float64 {
 	if kind != tally.Proxy {
 		return 0
 	}
-	name := strings.ToLower(node)
 	for _, r := range rules {
-		pattern := strings.ToLower(strings.TrimSpace(r.Pattern))
-		if pattern != "" && r.Multiplier >= 0 && strings.Contains(name, pattern) {
+		pattern := strings.TrimSpace(r.Pattern)
+		if pattern != "" && r.Multiplier >= 0 && containsFold(node, pattern) {
 			return r.Multiplier
 		}
 	}
 	m, _ := ParseMultiplier(node)
 	return m
+}
+
+// containsFold reports whether s holds substr in any case of its letters:
+// whether strings.ToLower(s) holds strings.ToLower(substr), without making
+// either.
+func containsFold(s, substr string) bool {
+	if substr == "" {
+		return true
+	}
+	// A match starts at a letter that is the first of substr in small
+	// letters. Of a first letter of ASCII, the letters of more than ASCII
+	// are none but one for i and one for k (İ and the Kelvin sign), and
+	// the others are passed over without being read as letters.
+	first, n := utf8.DecodeRuneInString(substr)
+	first = unicode.ToLower(first)
+	rest := substr[n:]
+	wide := rune(-1)
+	switch first {
+	case 'i':
+		wide = 'İ'
+	case 'k':
+		wide = 'K'
+	}
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c < utf8.RuneSelf:
+			if rune(lowerASCII(c)) == first && hasPrefixFold(s[i+1:], rest) {
+				return true
+			}
+			i++
+		case first < utf8.RuneSelf && wide < 0:
+			i++
+		default:
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if (r == wide || first >= utf8.RuneSelf && unicode.ToLower(r) == first) && hasPrefixFold(s[i+size:], rest) {
+				return true
+			}
+			i += size
+		}
+	}
+	return false
+}
+
+// hasPrefixFold reports whether s starts with prefix in any case of its
+// letters, as strings.ToLower makes them: letter by letter in small
+// letters, and a byte that is no UTF-8 as the replacement character.
+func hasPrefixFold(s, prefix string) bool {
+	for prefix != "" {
+		if s == "" {
+			return false
+		}
+		if a, b := s[0], prefix[0]; a < utf8.RuneSelf && b < utf8.RuneSelf {
+			if a != b && lowerASCII(a) != lowerASCII(b) {
+				return false
+			}
+			s, prefix = s[1:], prefix[1:]
+			continue
+		}
+		r1, n1 := utf8.DecodeRuneInString(s)
+		r2, n2 := utf8.DecodeRuneInString(prefix)
+		if r1 != r2 && unicode.ToLower(r1) != unicode.ToLower(r2) {
+			return false
+		}
+		s, prefix = s[n1:], prefix[n2:]
+	}
+	return true
+}
+
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
 }
 
 // FormatMultiplier writes a rate as providers do: 2x, 0.5x, 1.5x.
