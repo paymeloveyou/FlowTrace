@@ -21,6 +21,34 @@ type fakeBackend struct {
 	status  []collector.Status
 	manual  []collector.Manual
 	process bool
+	flows   []collector.Flow
+}
+
+// Flows is what the test says moves now, while a kernel runs.
+func (f *fakeBackend) Flows(time.Time) []collector.Flow {
+	if len(f.status) == 0 {
+		return nil
+	}
+	return f.flows
+}
+
+// testFlows is a moment of the ledger's traffic: a video and a download
+// carrying most, two that trickle, and two connections that idle.
+func testFlows() []collector.Flow {
+	flow := func(kind tally.Kind, host, node, group, rule, process string, up, down float64, open int) collector.Flow {
+		return collector.Flow{Dims: tally.Dims{Kind: kind, Host: host, Domain: tally.DomainOf(host), Node: node, Group: group,
+			Rule: rule, Process: process}, Up: up, Down: down, Open: open}
+	}
+	return []collector.Flow{
+		flow(tally.Proxy, "rr3---sn-abc.googlevideo.com", "香港 01", "📺 流媒体", "RuleSet(youtube)", "chrome.exe", 24<<10, 1.1*(1<<20), 4),
+		flow(tally.Direct, "www.bilibili.com", "DIRECT", "🎯 全球直连", "GeoSite(cn)", "chrome.exe", 8<<10, 240<<10, 3),
+		flow(tally.Proxy, "github.com", "香港 01", "🚀 节点选择", "RuleSet(github)", "git.exe", 6<<10, 180<<10, 1),
+		flow(tally.Proxy, "api.anthropic.com", "美国 02", "🤖 AI 服务", "RuleSet(anthropic)", "node.exe", 12<<10, 60<<10, 2),
+		flow(tally.Proxy, "www.youtube.com", "香港 01", "📺 流媒体", "RuleSet(youtube)", "chrome.exe", 0, 0, 2),
+		flow(tally.Direct, "d.pcs.baidu.com", "DIRECT", "🎯 全球直连", "GeoSite(cn)", "BaiduNetdisk.exe", 0, 0, 2),
+		// What no one carried is no way through the kernel.
+		{Dims: tally.Dims{Kind: tally.Unattributed}, Down: 900},
+	}
 }
 
 func (f *fakeBackend) Flush() error               { return nil }
@@ -101,7 +129,7 @@ func newTestApp(t *testing.T) (*app, *fakeBackend) {
 	back := &fakeBackend{status: []collector.Status{{
 		Key: `pipe:Sparkle\mihomo`, Name: "Sparkle", Local: true, Version: "v1.19.34", Connected: true,
 		Open: 44, UpRate: 31 << 10, DownRate: 1.4 * (1 << 20), ProcessMode: "strict",
-	}}}
+	}}, flows: testFlows()}
 	a := newApp(st, back, path)
 	a.now = func() time.Time { return testNow }
 	a.inline = true
@@ -419,6 +447,10 @@ func TestFlow(t *testing.T) {
 	a, _ := newTestApp(t)
 	tt := ui.NewTester(a.view, 1060, 740)
 	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	// Over a period, not of this moment.
+	if err := tt.Click("累计"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()

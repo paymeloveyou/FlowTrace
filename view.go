@@ -32,6 +32,10 @@ func (a *app) view(c *ui.Context) {
 	c.SetTheme(&theme)
 
 	backdrop(c, func() {
+		// The window's top edge moves it, also beside the sidebar's pane.
+		if tb := c.TitleBar(); tb.Height > 0 {
+			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(tb.Height).DragWindow()
+		}
 		// The page, right of the sidebar's pane; the pane floats over the
 		// window, and is built after the page so that it is painted over
 		// it.
@@ -223,6 +227,12 @@ func (a *app) frame(c *ui.Context, scrolls bool, bar, body func()) {
 			}})
 	} else {
 		ui.Column(c).Fill().Padding(under, inset, inset, inset).Gap(inset).Children(body)
+	}
+	// The band the row stands in moves the window, as a title bar does: it
+	// takes the press wherever no control of the row does. The row itself
+	// lets the pointer through, so a handle of its own would take nothing.
+	if tb.Height > 0 {
+		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(under).DragWindow()
 	}
 	row := ui.Row(c).Absolute().Top(top).Left(inset).Right(right).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).PassThrough()
 	if tb.Height > 0 {

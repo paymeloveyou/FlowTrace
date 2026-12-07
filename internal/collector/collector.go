@@ -90,7 +90,8 @@ type worker struct {
 	cancel  context.CancelFunc // nil while no goroutine reads it
 	done    chan struct{}
 	kick    chan struct{}
-	fresh   bool // its kernel appeared while FlowTally was watching
+	fresh   bool    // its kernel appeared while FlowTally was watching
+	pulses  []pulse // what it carried lately, read by read, for Flows
 }
 
 // New makes a collector over a store. Run starts it.
@@ -280,6 +281,7 @@ func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kic
 		c.mu.Lock()
 		w.status.Connected, w.status.Open, w.status.UpRate, w.status.DownRate = false, 0, 0, 0
 		w.status.Err = err.Error()
+		w.pulses = nil
 		c.mu.Unlock()
 		w.src.Close()
 	}
@@ -340,7 +342,18 @@ func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kic
 			l = tally.Ledger{}
 			c.ledgers[key] = l
 		}
+		// What this read books is also the traffic of this moment.
+		beat := pulse{from: lastAt, to: now, moved: map[tally.Dims][2]int64{}}
+		if lastAt.IsZero() {
+			beat.from = now.Add(-c.opt.Interval)
+		}
+		w.tracker.Each = func(d tally.Dims, up, down int64) {
+			v := beat.moved[d]
+			beat.moved[d] = [2]int64{v[0] + up, v[1] + down}
+		}
 		w.tracker.ApplyAt(snap, now, l)
+		w.tracker.Each = nil
+		w.beat(beat)
 		w.status.Open = len(snap.Conns)
 		if dt := now.Sub(lastAt).Seconds(); !lastAt.IsZero() && dt > 0 && snap.UploadTotal >= lastUp && snap.DownloadTotal >= lastDown {
 			up, down := float64(snap.UploadTotal-lastUp), float64(snap.DownloadTotal-lastDown)

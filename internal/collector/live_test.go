@@ -4,6 +4,9 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"flowtally/internal/kernel"
+	"flowtally/internal/tally"
 )
 
 func TestLiveSpreadsOverSeconds(t *testing.T) {
@@ -60,5 +63,77 @@ func TestLiveForgetsWhatIsOlderThanTheSpan(t *testing.T) {
 	}
 	if math.Abs(sum-300) > 1e-6 {
 		t.Errorf("%v bytes in the span, want the 300 of its seconds", sum)
+	}
+}
+
+// What moves now is told path by path, with the connections open on each.
+func TestFlowsOfThisMoment(t *testing.T) {
+	video := kernel.Conn{ID: "v", Host: "rr3.googlevideo.com", Node: "香港 01", Group: "流媒体", Rule: "RuleSet(video)", Process: "chrome.exe"}
+	idle := kernel.Conn{ID: "i", Host: "www.baidu.com", Node: "DIRECT", Group: "全球直连", Rule: "GeoIP(CN)"}
+	f := &fake{key: "k", conns: []kernel.Conn{video, idle}}
+	h := start(t, f)
+	f.await(t, func() bool { return f.reads > 0 })
+
+	// Nothing has moved: both are there, as their connections are open.
+	flows := h.c.Flows(time.Now())
+	if len(flows) != 2 || flows[0].Open != 1 || flows[1].Open != 1 || flows[0].Up+flows[0].Down+flows[1].Up+flows[1].Down != 0 {
+		t.Fatalf("before anything moved: %+v", flows)
+	}
+
+	// The video carries 30000 bytes down and 300 up.
+	f.set(t, func() {
+		f.up, f.dn = 300, 30000
+		f.conns[0].Upload, f.conns[0].Download = 300, 30000
+	})
+	flows = h.c.Flows(time.Now())
+	if len(flows) != 2 {
+		t.Fatalf("%d flows: %+v", len(flows), flows)
+	}
+	busy, quiet := flows[0], flows[1]
+	if busy.Host != "rr3.googlevideo.com" || busy.Domain != "googlevideo.com" || busy.Node != "香港 01" || busy.Group != "流媒体" ||
+		busy.Process != "chrome.exe" || busy.Kind != tally.Proxy || busy.Open != 1 {
+		t.Errorf("the busy one: %+v", busy)
+	}
+	if secs := FlowSpan.Seconds(); math.Abs(busy.Down-30000/secs) > 1e-6 || math.Abs(busy.Up-300/secs) > 1e-6 {
+		t.Errorf("its rates: %v down, %v up", busy.Down, busy.Up)
+	}
+	if quiet.Host != "www.baidu.com" || quiet.Kind != tally.Direct || quiet.Up+quiet.Down != 0 || quiet.Open != 1 {
+		t.Errorf("the quiet one: %+v", quiet)
+	}
+
+	// A kernel that went away carries nothing now.
+	f.mu.Lock()
+	f.down = true
+	f.mu.Unlock()
+	waitStatus(t, h.c, func(s Status) bool { return !s.Connected })
+	if flows := h.c.Flows(time.Now()); len(flows) != 0 {
+		t.Errorf("after the kernel went away: %+v", flows)
+	}
+}
+
+// A pulse counts for the part of it within the span, so that a kernel read
+// every few seconds shows a steady rate.
+func TestFlowsOfASlowKernel(t *testing.T) {
+	d := tally.Dims{Host: "a.example.com", Node: "n"}
+	t0 := time.Unix(1_800_000_000, 0)
+	c := &Collector{workers: map[string]*worker{}}
+	w := &worker{tracker: newTracker(), status: Status{Connected: true}}
+	c.workers["k"] = w
+	// Read every six seconds, 6000 bytes each time: a thousand a second.
+	for i := 1; i <= 3; i++ {
+		to := t0.Add(time.Duration(6*i) * time.Second)
+		w.beat(pulse{from: to.Add(-6 * time.Second), to: to, moved: map[tally.Dims][2]int64{d: {0, 6000}}})
+	}
+	if len(w.pulses) != 1 {
+		t.Errorf("%d pulses kept, want the last alone", len(w.pulses))
+	}
+	// Four seconds after the last read, it still tells that rate.
+	flows := c.Flows(t0.Add(22 * time.Second))
+	if len(flows) != 1 || math.Abs(flows[0].Down-1000) > 1e-6 {
+		t.Errorf("flows %+v, want 1000 bytes a second", flows)
+	}
+	// Long after, nothing is known of now.
+	if flows := c.Flows(t0.Add(60 * time.Second)); len(flows) != 0 {
+		t.Errorf("a minute on: %+v", flows)
 	}
 }

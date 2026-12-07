@@ -410,36 +410,66 @@ func emptyText(li *listing) string {
 	return "这段时间没有流量"
 }
 
-// mapTiles is how many names the ranking's treemap shows apart: more are
-// too small to tell apart.
-const mapTiles = 30
-
-// rankMap shows the names as a treemap: how the whole is shared among
-// them. A click looks into a name, and one on the rest lists them.
+// rankMap shows the names as a treemap: how the whole is shared between
+// what was proxied and what was not, and among the names of each. A click
+// looks into a name, and one on the rest of a kind lists them.
 func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 	l := lookOf(c.Theme())
 	d := &a.data
-	items, whole := mapItems(d.by, li.found, mapTiles)
+	if li.tiles == nil {
+		li.tiles = mapOf(d.by, li.found, [2]int64{}, [2]int{})
+	}
+	m := li.tiles
+	whole := m.whole()
 	canOpen := a.canOpen(fresh)
 	var opened string
 	open := false
-	card(c).Grow(1).Basis(0).MinHeight(200).Padding(padding).Label(dimNames[d.by] + "的份额").Children(func() {
-		if len(items) == 0 {
+	card(c).Grow(1).Basis(0).MinHeight(200).Padding(padding).Gap(gapItem).Label(dimNames[d.by] + "的份额").Children(func() {
+		if whole == 0 {
 			if fresh {
 				ui.Text(c, emptyText(li)).TextColor(l.mute).Padding(24).TextAlign(ui.Center)
 			}
 			return
 		}
+		// What the two colors are, and how the whole splits between them.
+		ui.Row(c).Gap(16).Padding(0, 4).AlignItems(ui.Center).Children(func() {
+			for k, name := range [2]string{"代理", "直连"} {
+				if m.sums[k] == 0 {
+					continue
+				}
+				share := formatShare(m.sums[k], whole)
+				ui.Row(c.Key(k)).Gap(6).AlignItems(ui.Center).Label(name + "占 " + share).Children(func() {
+					dot(c, l.kindColor(k == 0))
+					note(c, name).FontSize(11).NoWrap()
+					num(c, share).FontSize(11).FontWeight(600)
+				})
+			}
+			ui.Spacer(c)
+			hint := "每块的大小是它的流量"
+			if canOpen {
+				hint += "，点一块看它里面"
+			}
+			note(c, hint).FontSize(11).SingleLine()
+		})
 		area := ui.Box(c).Grow(1).Basis(0)
-		i := a.treemap(c, area, items, whole, 780, 320)
+		it, lined := a.treemap(c, area, m, d.spark, 780, 320)
+		// The largest tiles show the line of their traffic: read for those
+		// that have none yet.
+		var missing []string
+		for _, name := range lined {
+			if _, ok := d.spark[name]; !ok {
+				missing = append(missing, name)
+			}
+		}
+		a.lines(lined, missing)
 		switch {
-		case i < 0:
-		case items[i].Other:
+		case it == nil:
+		case it.Rest > 0:
 			// The rest are in the list, past the first.
 			a.form.Rank = rankList
 			c.Invalidate()
 		case canOpen:
-			opened, open = li.found[i].Name, true
+			opened, open = it.Key, true
 		}
 	})
 	if open {

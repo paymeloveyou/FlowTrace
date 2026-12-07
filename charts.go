@@ -181,6 +181,18 @@ func squarify(vals []float64, box ui.Rect) []ui.Rect {
 	return out
 }
 
+// squarifyWide is squarify for tiles that hold lines of text: as near as
+// rows allow to wide times as wide as they are high, not to squares, as a
+// tall strip has no room for a name.
+func squarifyWide(vals []float64, box ui.Rect, wide float32) []ui.Rect {
+	out := squarify(vals, ui.Rect{X: box.X / wide, Y: box.Y, W: box.W / wide, H: box.H})
+	for i := range out {
+		out[i].X *= wide
+		out[i].W *= wide
+	}
+	return out
+}
+
 // ---- A flow ----
 
 // flowNode is a name on one side of a flow: a policy group on the left, a

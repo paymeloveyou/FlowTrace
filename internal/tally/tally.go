@@ -113,7 +113,10 @@ type Tracker struct {
 	NoTails bool
 	// TailMemory is the time in which how busy a connection was counts for
 	// half as much, with ApplyAt. Zero counts the last interval alone.
-	TailMemory     time.Duration
+	TailMemory time.Duration
+	// Each, when set, is told all that an Apply books, whose it is: the
+	// traffic of this moment, for whoever shows it as it flows.
+	Each           func(d Dims, up, down int64)
 	lastAt         time.Time
 	direct, reject map[string]bool
 }
@@ -140,6 +143,13 @@ func (t *Tracker) SetOutbounds(direct, reject []string) {
 
 // Open is the number of connections in the last snapshot.
 func (t *Tracker) Open() int { return len(t.conns) }
+
+// Conns tells whose each connection of the last snapshot is.
+func (t *Tracker) Conns(fn func(Dims)) {
+	for _, c := range t.conns {
+		fn(c.dims)
+	}
+}
 
 // Apply books the traffic since the last snapshot to the hour into l.
 //
@@ -337,6 +347,9 @@ func (t *Tracker) StartFresh() {
 // book adds traffic to the ledger, and to what this Apply booked.
 func (t *Tracker) book(l Ledger, k Key, up, down, conns int64) {
 	l.add(k, up, down, conns)
+	if t.Each != nil && (up > 0 || down > 0) {
+		t.Each(k.Dims, up, down)
+	}
 	b := &t.booked[k.Kind]
 	b.Upload += up
 	b.Download += down

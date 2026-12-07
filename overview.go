@@ -712,26 +712,18 @@ func (a *app) clockColumns(c *ui.Context, top, all int64, day string) {
 func (a *app) domainsCard(c *ui.Context) {
 	l := lookOf(c.Theme())
 	ov := &a.data.ov
-	var whole int64
-	items := make([]mapItem, 0, len(ov.domains)+1)
+	whole := ov.domainRest[0] + ov.domainRest[1]
 	for _, d := range ov.domains {
 		whole += d.Bytes()
-		if d.Bytes() > 0 {
-			items = append(items, mapItem{Name: displayName(store.DimDomain, d.Name), Bytes: d.Bytes(), Proxied: proxiedMostly(d)})
-		}
-	}
-	whole += ov.otherDomains
-	if ov.otherDomains > 0 {
-		items = append(items, mapItem{Name: fmt.Sprintf("其他 %d 个", ov.domainCount-len(ov.domains)), Bytes: ov.otherDomains, Other: true})
 	}
 	all := func() { a.rank(store.DimDomain, periodRanges[a.period]) }
-	// open ranks what item i holds.
-	open := func(i int) {
-		if items[i].Other {
+	// open ranks the hosts of a domain, or all the domains for the rest.
+	open := func(name string, rest bool) {
+		if rest {
 			all()
 			return
 		}
-		a.rank(store.DimHost, periodRanges[a.period], step{store.DimDomain, ov.domains[i].Name})
+		a.rank(store.DimHost, periodRanges[a.period], step{store.DimDomain, name})
 	}
 	card(c).Grow(7).Basis(0).MinWidth(0).Label("流量去向").Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
@@ -749,37 +741,53 @@ func (a *app) domainsCard(c *ui.Context) {
 			}
 		})
 		if a.form.Domains == domainsList {
+			// The first domains, and the rest as one.
+			type line struct {
+				name, key string
+				bytes     int64
+				color     ui.Color
+				rest      bool
+			}
+			var lines []line
+			other := whole
+			for i, d := range ov.domains {
+				if i == listDomains || d.Bytes() <= 0 {
+					break
+				}
+				lines = append(lines, line{name: displayName(store.DimDomain, d.Name), key: d.Name, bytes: d.Bytes(), color: l.kindColor(proxiedMostly(d))})
+				other -= d.Bytes()
+			}
+			if other > 0 {
+				lines = append(lines, line{name: fmt.Sprintf("其他 %d 个", ov.domainCount-len(lines)), bytes: other, color: l.other, rest: true})
+			}
 			t := a.drawn
 			ui.Column(c).Height(232).Children(func() {
-				for i, it := range items {
-					color := l.kindColor(it.Proxied)
-					if it.Other {
-						color = l.other
-					}
+				for i, it := range lines {
 					row := ui.ButtonBase(c.Key(i)).Grow(1).Basis(0).MaxHeight(30).Padding(0, 8).Gap(gapRow).Radius(8).AlignItems(ui.Center).
-						Label(it.Name + " " + formatBytes(it.Bytes))
+						Label(it.name + " " + formatBytes(it.bytes))
 					if row.Hovered() {
 						row.Background(l.hover)
 					}
 					if row.Clicked() {
-						open(i)
+						open(it.key, it.rest)
 					}
 					row.Children(func() {
-						name := ui.Text(c, it.Name).FontSize(12).FontWeight(500).SingleLine().Grow(4).Basis(0).MinWidth(0)
-						if it.Other {
+						name := ui.Text(c, it.name).FontSize(12).FontWeight(500).SingleLine().Grow(4).Basis(0).MinWidth(0)
+						if it.rest {
 							name.TextColor(l.mute)
 						}
-						share := float32(it.Bytes) / float32(max(items[0].Bytes, 1))
-						shareBar(c, share*stagger(t, i, len(items), 0.3), color).Grow(3).Basis(0)
-						num(c, formatBytes(it.Bytes)).FontSize(12).FontWeight(600).Width(66).TextAlign(ui.End)
-						num(c, formatShare(it.Bytes, whole)).FontSize(11).TextColor(l.mute).Width(44).TextAlign(ui.End)
+						share := float32(it.bytes) / float32(max(lines[0].bytes, 1))
+						shareBar(c, share*stagger(t, i, len(lines), 0.3), it.color).Grow(3).Basis(0)
+						num(c, formatBytes(it.bytes)).FontSize(12).FontWeight(600).Width(66).TextAlign(ui.End)
+						num(c, formatShare(it.bytes, whole)).FontSize(11).TextColor(l.mute).Width(44).TextAlign(ui.End)
 					})
 				}
 			})
 			return
 		}
-		if i := a.treemap(c, ui.Box(c).Height(232), items, whole, 430, 232); i >= 0 {
-			open(i)
+		m := mapOf(store.DimDomain, ov.domains, ov.domainRest, ov.domainRestN)
+		if it, _ := a.treemap(c, ui.Box(c).Height(232), m, ov.domainSpark, 430, 232); it != nil {
+			open(it.Key, it.Rest > 0)
 		}
 	})
 }
