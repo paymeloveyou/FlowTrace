@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"flowtally/internal/tally"
+	"flowtrace/internal/tally"
 )
 
 // Dim is something traffic is counted by.
@@ -135,41 +135,138 @@ type Row struct {
 	Name string
 	Amount
 	Proxied int64 // the bytes of it that went through a proxy
+	// Node is the node most of it left by: the proxy node that carried the
+	// most of what was proxied when most of it was, and else the node that
+	// carried the most of the rest, which is DIRECT but for what a rule
+	// dropped. A node is its own.
+	Node string
+	// ProxyNode is the proxy node that carried the most of what was proxied
+	// of it, "" when nothing was: the node of that part of it, where it left
+	// both ways.
+	ProxyNode string
+}
+
+// exits tells which node carried the most of something. What was proxied
+// and what was not are told apart, as the node most of it left by is one of
+// the kind most of it was.
+type exits struct {
+	proxy, rest         string
+	proxyMost, restMost int64
+}
+
+// add counts what a node carried: proxied bytes through a proxy, and other
+// bytes not.
+func (e *exits) add(node string, proxied, other int64) {
+	if proxied > 0 && (proxied > e.proxyMost || proxied == e.proxyMost && node < e.proxy) {
+		e.proxy, e.proxyMost = node, proxied
+	}
+	if other > 0 && (other > e.restMost || other == e.restMost && node < e.rest) {
+		e.rest, e.restMost = node, other
+	}
+}
+
+// node is the node most of bytes left by, proxied of them through a proxy.
+func (e *exits) node(bytes, proxied int64) string {
+	if proxied > 0 && 2*proxied >= bytes {
+		return e.proxy
+	}
+	if e.restMost > 0 {
+		return e.rest
+	}
+	return e.proxy
 }
 
 // Top lists the names of a dimension with the most traffic, the most
 // first: up to limit of them, or all with a limit of 0. Traffic booked to
 // no one has no name in any dimension, and is left out unless the filter
-// asks for its kind.
+// asks for its kind. Each row names the node most of it left by, which the
+// traffic as it was always kept says: nothing more is kept for it.
 func (s *Store) Top(f Filter, by Dim, limit int) ([]Row, error) {
 	if len(f.Kinds) == 0 {
 		f.Kinds = []tally.Kind{tally.Proxy, tally.Direct, tally.Reject}
 	}
 	where, args := f.sql()
 	col := "t." + dimColumn[by]
-	q := `SELECT n.name, SUM(t.upload), SUM(t.download), SUM(t.conns),
-			SUM(CASE WHEN t.kind = 0 THEN t.upload + t.download ELSE 0 END)
-		FROM traffic t JOIN names n ON n.id = ` + col + `
-		WHERE ` + where + ` GROUP BY ` + col + `
-		ORDER BY SUM(t.upload) + SUM(t.download) DESC, n.name`
-	if limit > 0 {
-		q += ` LIMIT ?`
-		args = append(args, limit)
+	if by == DimNode {
+		q := `SELECT n.name, SUM(t.upload), SUM(t.download), SUM(t.conns),
+				SUM(CASE WHEN t.kind = 0 THEN t.upload + t.download ELSE 0 END)
+			FROM traffic t JOIN names n ON n.id = ` + col + `
+			WHERE ` + where + ` GROUP BY ` + col + `
+			ORDER BY SUM(t.upload) + SUM(t.download) DESC, n.name`
+		if limit > 0 {
+			q += ` LIMIT ?`
+			args = append(args, limit)
+		}
+		rows, err := s.db.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []Row
+		for rows.Next() {
+			var r Row
+			if err := rows.Scan(&r.Name, &r.Upload, &r.Download, &r.Conns, &r.Proxied); err != nil {
+				return nil, err
+			}
+			r.Node = r.Name
+			if r.Proxied > 0 {
+				r.ProxyNode = r.Name
+			}
+			out = append(out, r)
+		}
+		return out, rows.Err()
 	}
-	rows, err := s.db.Query(q, args...)
+	// By the name and the node, in one pass: the names are summed here, each
+	// with the node that carried the most of it.
+	rows, err := s.db.Query(`SELECT n.name, nn.name, SUM(t.upload), SUM(t.download), SUM(t.conns),
+			SUM(CASE WHEN t.kind = 0 THEN t.upload + t.download ELSE 0 END)
+		FROM traffic t JOIN names n ON n.id = `+col+` JOIN names nn ON nn.id = t.node
+		WHERE `+where+` GROUP BY `+col+`, t.node`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Row
+	type sum struct {
+		Row
+		exits
+	}
+	var sums []*sum
+	at := map[string]*sum{}
 	for rows.Next() {
-		var r Row
-		if err := rows.Scan(&r.Name, &r.Upload, &r.Download, &r.Conns, &r.Proxied); err != nil {
+		var name, node string
+		var a Amount
+		var proxied int64
+		if err := rows.Scan(&name, &node, &a.Upload, &a.Download, &a.Conns, &proxied); err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		r := at[name]
+		if r == nil {
+			r = &sum{Row: Row{Name: name}}
+			at[name] = r
+			sums = append(sums, r)
+		}
+		r.Amount.add(a)
+		r.Proxied += proxied
+		r.exits.add(node, proxied, a.Bytes()-proxied)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(sums, func(i, j int) bool {
+		if a, b := sums[i].Bytes(), sums[j].Bytes(); a != b {
+			return a > b
+		}
+		return sums[i].Name < sums[j].Name
+	})
+	if limit > 0 && len(sums) > limit {
+		sums = sums[:limit]
+	}
+	out := make([]Row, len(sums))
+	for i, r := range sums {
+		r.Node, r.ProxyNode = r.exits.node(r.Bytes(), r.Proxied), r.exits.proxy
+		out[i] = r.Row
+	}
+	return out, nil
 }
 
 // Point is the traffic of one step of a series.
@@ -357,6 +454,9 @@ type Link struct {
 	From, To string
 	Amount
 	Proxied int64 // the bytes of it that went through a proxy
+	// Node is the node most of it left by, as a Row's is, and ProxyNode the
+	// proxy node that carried the most of what was proxied of it.
+	Node, ProxyNode string
 }
 
 // Links sums traffic by pairs of names of two dimensions, the most first:
@@ -368,27 +468,64 @@ func (s *Store) Links(f Filter, from, to Dim, limit int) ([]Link, error) {
 	}
 	where, args := f.sql()
 	a, b := "t."+dimColumn[from], "t."+dimColumn[to]
-	q := `SELECT na.name, nb.name, SUM(t.upload), SUM(t.download), SUM(t.conns),
-			SUM(CASE WHEN t.kind = 0 THEN t.upload + t.download ELSE 0 END)
-		FROM traffic t JOIN names na ON na.id = ` + a + ` JOIN names nb ON nb.id = ` + b + `
-		WHERE ` + where + ` GROUP BY ` + a + `, ` + b + `
-		ORDER BY SUM(t.upload) + SUM(t.download) DESC, na.name, nb.name`
-	if limit > 0 {
-		q += ` LIMIT ?`
-		args = append(args, limit)
+	// By the node as well, which one of the two may be.
+	group := a + `, ` + b
+	if from != DimNode && to != DimNode {
+		group += `, t.node`
 	}
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.db.Query(`SELECT na.name, nb.name, nn.name, SUM(t.upload), SUM(t.download), SUM(t.conns),
+			SUM(CASE WHEN t.kind = 0 THEN t.upload + t.download ELSE 0 END)
+		FROM traffic t JOIN names na ON na.id = `+a+` JOIN names nb ON nb.id = `+b+` JOIN names nn ON nn.id = t.node
+		WHERE `+where+` GROUP BY `+group, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Link
+	type sum struct {
+		Link
+		exits
+	}
+	var sums []*sum
+	at := map[[2]string]*sum{}
 	for rows.Next() {
 		var l Link
-		if err := rows.Scan(&l.From, &l.To, &l.Upload, &l.Download, &l.Conns, &l.Proxied); err != nil {
+		var node string
+		var amount Amount
+		var proxied int64
+		if err := rows.Scan(&l.From, &l.To, &node, &amount.Upload, &amount.Download, &amount.Conns, &proxied); err != nil {
 			return nil, err
 		}
-		out = append(out, l)
+		key := [2]string{l.From, l.To}
+		r := at[key]
+		if r == nil {
+			r = &sum{Link: l}
+			at[key] = r
+			sums = append(sums, r)
+		}
+		r.Amount.add(amount)
+		r.Proxied += proxied
+		r.exits.add(node, proxied, amount.Bytes()-proxied)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(sums, func(i, j int) bool {
+		x, y := sums[i], sums[j]
+		switch {
+		case x.Bytes() != y.Bytes():
+			return x.Bytes() > y.Bytes()
+		case x.From != y.From:
+			return x.From < y.From
+		}
+		return x.To < y.To
+	})
+	if limit > 0 && len(sums) > limit {
+		sums = sums[:limit]
+	}
+	out := make([]Link, len(sums))
+	for i, r := range sums {
+		r.Node, r.ProxyNode = r.exits.node(r.Bytes(), r.Proxied), r.exits.proxy
+		out[i] = r.Link
+	}
+	return out, nil
 }

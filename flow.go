@@ -6,13 +6,15 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/store"
+	"flowtrace/internal/store"
 )
 
 // The flow answers "how did it go": the names of one dimension on the
 // left, those of another on the right, and between them bands as thick as
-// the traffic, from the color of how the traffic of a name on the left
-// left to that of the one on the right. Which two is a choice: the policy
+// the traffic. A name is of the color of the node most of its traffic left
+// by, and a band to a node of that node's color: which way it left. Between
+// names of which neither is a node, a band runs from the color of the one
+// to that of the other. Which two is a choice: the policy
 // groups and the nodes they chose, the rules and the groups they sort
 // into, or the sites or programs and the nodes they left by.
 
@@ -34,14 +36,42 @@ func buildFlow(links []store.Link) flowModel {
 	type side struct {
 		bytes, proxied map[string]int64
 		peers          map[string][]string // the names of the other side each has traffic with
+		// What of each name each node carried, through a proxy and not.
+		by [2]map[string]map[string]int64
 	}
-	ls := side{map[string]int64{}, map[string]int64{}, map[string][]string{}}
-	rs := side{map[string]int64{}, map[string]int64{}, map[string][]string{}}
+	newSide := func() side {
+		return side{map[string]int64{}, map[string]int64{}, map[string][]string{},
+			[2]map[string]map[string]int64{{}, {}}}
+	}
+	ls, rs := newSide(), newSide()
 	for _, l := range links {
 		ls.bytes[l.From] += l.Bytes()
 		ls.proxied[l.From] += l.Proxied
 		rs.bytes[l.To] += l.Bytes()
 		rs.proxied[l.To] += l.Proxied
+		// What of a link was proxied left by its proxy node, and the rest by
+		// the node most of it left by when that is no proxy, else direct.
+		rest := l.Node
+		if 2*l.Proxied >= l.Bytes() && l.Proxied > 0 {
+			rest = "DIRECT"
+		}
+		for k, part := range [2]struct {
+			node  string
+			bytes int64
+		}{{l.ProxyNode, l.Proxied}, {rest, l.Bytes() - l.Proxied}} {
+			if part.bytes <= 0 {
+				continue
+			}
+			for _, end := range [2]struct {
+				by   map[string]map[string]int64
+				name string
+			}{{ls.by[k], l.From}, {rs.by[k], l.To}} {
+				if end.by[end.name] == nil {
+					end.by[end.name] = map[string]int64{}
+				}
+				end.by[end.name][part.node] += part.bytes
+			}
+		}
 		if l.Bytes() > 0 {
 			ls.peers[l.From] = append(ls.peers[l.From], l.To)
 			rs.peers[l.To] = append(rs.peers[l.To], l.From)
@@ -77,8 +107,16 @@ func buildFlow(links []store.Link) flowModel {
 				continue
 			}
 			index[n] = len(out)
-			out = append(out, flowNode{Name: n, Bytes: s.bytes[n], Peers: len(s.peers[n]),
-				Proxied: 2*s.proxied[n] >= s.bytes[n] && s.proxied[n] > 0})
+			node := flowNode{Name: n, Bytes: s.bytes[n], Peers: len(s.peers[n]),
+				Proxied: 2*s.proxied[n] >= s.bytes[n] && s.proxied[n] > 0}
+			// The node that carried the most of it, of the kind most of it is.
+			var most int64
+			for via, b := range s.by[boolIndex(!node.Proxied)][n] {
+				if b > most || b == most && via < node.Node {
+					node.Node, most = via, b
+				}
+			}
+			out = append(out, node)
 		}
 		if restBytes > 0 {
 			for n, i := range index {
@@ -122,6 +160,14 @@ func (a *app) flow(c *ui.Context) {
 		return
 	}
 	l := lookOf(c.Theme())
+	// hue is the color of a name of a side: that of the node most of it left
+	// by. The rest of a side left by more than one.
+	hue := func(n flowNode) ui.Color {
+		if n.Name == otherName {
+			return restColor(l, n.Proxied)
+		}
+		return a.nodeColor(l, n.Node, n.Proxied)
+	}
 	period := periodLabels[a.flowPeriod]
 	// The flow chosen, drawn once the answer is of it.
 	pair := a.form.pair()
@@ -217,12 +263,19 @@ func (a *app) flow(c *ui.Context) {
 								alpha = 0.72
 							}
 						}
-						from, to := l.kindColor(m.left[k.From].Proxied), l.kindColor(m.right[k.To].Proxied)
+						from, to := hue(m.left[k.From]), hue(m.right[k.To])
+						// To a node, all in its color: which way it left.
+						switch {
+						case pair.To == store.DimNode:
+							from = to
+						case pair.From == store.DimNode:
+							to = from
+						}
 						p.FillPathGradient(band(x0+10, x1, k), ui.LinearGradient{Angle: 90, From: from.Alpha(alpha), To: to.Alpha(alpha), Oklab: true})
 					}
 				})
 				node := func(n flowNode, x float32, lit bool, fade float32) {
-					color := l.kindColor(n.Proxied)
+					color := hue(n)
 					if focus && !lit {
 						color = color.Alpha(0.5)
 					}
@@ -236,9 +289,18 @@ func (a *app) flow(c *ui.Context) {
 					if fade < 0.02 {
 						return
 					}
+					// A group's icon stands before its name, in the color of its
+					// node a shade toward the ink; the name has the room less it.
+					var icon *ui.SVG
+					if n.Name != otherName {
+						icon = groupIcon(d, n.Name)
+					}
+					const iconSize, iconGap = 14, 5
+					iw := boolf(icon != nil, iconSize+iconGap)
+					most := 150 - iw
 					name := ui.Span{Text: show(d, n.Name), Size: 13, Weight: 600, Color: l.ink.Alpha(fade)}
 					value := ui.Span{Text: formatBytes(n.Bytes), Size: 11, Color: l.mute.Alpha(fade), Features: "tnum"}
-					nw, nh := p.MeasureText(150, name)
+					nw, nh := p.MeasureText(most, name)
 					vw, vh := p.MeasureText(0, value)
 					mid := n.Y + n.H/2
 					place := func(w float32) float32 {
@@ -247,16 +309,25 @@ func (a *app) flow(c *ui.Context) {
 						}
 						return x
 					}
+					mark := func(at, y float32) {
+						if icon != nil {
+							p.Icon(icon, ui.Rect{X: at, Y: y + (nh-iconSize)/2 + 1, W: iconSize, H: iconSize}, hue(n).Mix(l.ink, 0.22).Alpha(fade))
+						}
+					}
 					if n.H >= nh+vh {
-						p.RichText(place(min(nw, 150)), mid-nh+1, 150, name)
-						p.RichText(place(vw), mid+1, 0, value)
+						left := place(iw + min(nw, most))
+						mark(left, mid-nh+1)
+						p.RichText(left+iw, mid-nh+1, most, name)
+						p.RichText(place(vw)+boolf(!end, iw), mid+1, 0, value)
 						return
 					}
 					value.Text = "  " + value.Text
 					vw, _ = p.MeasureText(0, value)
-					nw = min(nw, 150-vw)
-					p.RichText(place(nw+vw), mid-nh/2, nw, name)
-					p.RichText(place(vw)+boolf(!end, nw), mid-nh/2+1, 0, value)
+					nw = min(nw, most-vw)
+					left := place(iw + nw + vw)
+					mark(left, mid-nh/2)
+					p.RichText(left+iw, mid-nh/2, nw, name)
+					p.RichText(left+iw+nw, mid-nh/2+1, 0, value)
 				}
 				for i, n := range m.left {
 					node(n, x0, i == hoverLeft || hoverLink >= 0 && m.links[hoverLink].From == i, 1)
@@ -281,6 +352,14 @@ func (a *app) flow(c *ui.Context) {
 		})
 		a.errorLine(c)
 	})
+}
+
+// boolIndex is 1 when b, else 0.
+func boolIndex(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // boolf is v when b, else 0.

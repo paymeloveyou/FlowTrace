@@ -6,7 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/store"
+	"flowtrace/internal/store"
 )
 
 // The ranking answers "who, exactly": the names of a dimension over a
@@ -36,9 +36,10 @@ func (a *app) ranking(c *ui.Context) {
 			glassSelect(c, "source", &a.source, options, rowHeight).Width(156).Label("来源")
 		}
 		if a.rangeIndex() == rangeCustom {
-			ui.DateInput(c.Key("from"), &a.customFrom).Width(132).Height(rowHeight).Radius(rowHeight / 2).Label("开始日期")
+			l := lookOf(c.Theme())
+			applyGlass(ui.DateInput(c.Key("from"), &a.customFrom).Width(132).Height(rowHeight).Radius(rowHeight/2).Border(0, ui.Color{}), l, glassKindControl).Label("开始日期")
 			note(c, "至")
-			ui.DateInput(c.Key("to"), &a.customTo).Width(132).Height(rowHeight).Radius(rowHeight / 2).Label("结束日期")
+			applyGlass(ui.DateInput(c.Key("to"), &a.customTo).Width(132).Height(rowHeight).Radius(rowHeight/2).Border(0, ui.Color{}), l, glassKindControl).Label("结束日期")
 		}
 		glassSelect(c, "range", &a.rangeName, rangeNames, rowHeight).Width(124).Label("时间范围")
 	}, func() {
@@ -67,6 +68,9 @@ func (a *app) ranking(c *ui.Context) {
 		if d.by == store.DimProcess && !a.col.ProcessTracking() {
 			a.processHint(c)
 		}
+		if a.form.Rank != rankMap && a.mapExp.active {
+			a.mapExp.clear()
+		}
 		switch a.form.Rank {
 		case rankMap:
 			a.rankMap(c, li, fresh)
@@ -85,9 +89,12 @@ func (a *app) ranking(c *ui.Context) {
 			note(c, fmt.Sprintf("这里只读出流量最多的 %d 个%s，其余的合计 %s（占 %s），搜索也找不到它们。缩短时间范围，或先点进某一项，就能看全。",
 				len(d.rows), dimNames[d.by], formatBytes(max(named-read, 0)), formatShare(max(named-read, 0), named))).FontSize(11).Padding(0, 4)
 		}
-		if n := d.totals.Unattributed.Bytes(); n > 0 && len(a.steps) == 0 {
-			note(c, fmt.Sprintf("另有 %s 未归属（占 %s），不在上面的名称里。%s", formatBytes(n),
-				formatShare(n, d.totals.All().Bytes()), unattributedHelp)).FontSize(11).Padding(0, 4)
+		// What is booked to no one stands among the numbers above, where
+		// the pointer says what it is. Only when it is much is it said here
+		// as well: the names then add up to clearly less than the whole.
+		if n, all := d.totals.Unattributed.Bytes(), d.totals.All().Bytes(); len(a.steps) == 0 && n*unattributedMuch >= all && n > 0 {
+			note(c, fmt.Sprintf("有 %s 未归属（占 %s），不在上面的名称里：名称加起来比合计少这么多。", formatBytes(n),
+				formatShare(n, all))).FontSize(11).Padding(0, 4)
 		}
 		a.errorLine(c)
 	})
@@ -125,7 +132,7 @@ func (a *app) rankSummary(c *ui.Context, li *listing) {
 	}
 	// What has a name in the dimension: all but what is booked to no one.
 	named := d.totals.Proxy.Bytes() + d.totals.Direct.Bytes() + d.totals.Reject.Bytes()
-	box := card(c).Padding(padding, padding+4)
+	box := card(c)
 	// The chart gives way to the numbers in a narrow window.
 	chart := float32(240)
 	if w := box.Bounds().W; w > 0 && w < 700 {
@@ -155,16 +162,26 @@ func (a *app) rankSummary(c *ui.Context, li *listing) {
 					headline(c, s)
 				})
 				ui.Row(c).GapX(22).GapY(gapItem).AlignItems(ui.Start).Wrap().Children(func() {
-					fig := func(name, value string, color ui.Color) {
-						ui.Column(c.Key(name)).Gap(2).Label(name + " " + value).Children(func() {
+					// A number with its name over it; one whose name needs
+					// saying what it is has a mark for it, and says it once
+					// the pointer rests on it.
+					fig := func(name, value string, color ui.Color, help ...string) {
+						e := ui.Column(c.Key(name)).Gap(2).Label(name + " " + value)
+						e.Children(func() {
 							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 								if color.A > 0 {
 									dot(c, color)
 								}
 								note(c, name).FontSize(11).NoWrap()
+								if len(help) > 0 {
+									helpMark(c)
+								}
 							})
 							num(c, value).FontSize(15).FontWeight(600)
 						})
+						if len(help) > 0 {
+							hint(c, e, help...)
+						}
 					}
 					if searched {
 						// Of the names found alone.
@@ -181,7 +198,8 @@ func (a *app) rankSummary(c *ui.Context, li *listing) {
 					fig("直连", formatBytes(d.totals.Direct.Bytes()+d.totals.Reject.Bytes()), l.direct)
 					if n := d.totals.Unattributed.Bytes(); n > 0 {
 						// So that the kinds add up to the total.
-						fig("未归属", formatBytes(n), l.other)
+						fig("未归属", formatBytes(n), l.other,
+							fmt.Sprintf("占这段时间的 %s，不在下面的名称里。", formatShare(n, all.Bytes())), unattributedHelp)
 					}
 					fig("上传", formatBytes(all.Upload), ui.Color{})
 					fig("下载", formatBytes(all.Download), ui.Color{})
@@ -286,9 +304,8 @@ func (a *app) crumbs(c *ui.Context) {
 
 func (a *app) processHint(c *ui.Context) {
 	l := lookOf(c.Theme())
-	// The button's corners follow the row's: 24 less the 8 around it.
-	ui.Row(c).Gap(gapRow).Padding(gapItem, gapItem, gapItem, padding).Radius(compact/2+gapItem).
-		Background(l.card).Border(1, l.cardEdge).Shadow(0, 8, 24, -6, l.shadow).
+	// A card, its button a pill gapItem in.
+	applyGlassCard(ui.Row(c).Gap(gapRow).Padding(gapItem, gapItem, gapItem, cardPad), l, cardRadius).
 		AlignItems(ui.Center).Children(func() {
 		ui.Text(c, "按进程统计尚未开启，内核不会报告连接属于哪个进程。").FontSize(13).Grow(1).Basis(0)
 		if primaryButton(c, "去开启", compact).Clicked() {
@@ -316,7 +333,6 @@ func (a *app) rowsTable(c *ui.Context, li *listing, fresh bool) {
 	if len(li.found) > 0 {
 		top = li.found[0].Bytes()
 	}
-	icon := dimIcon(d.by)
 	t := a.drawn
 	canOpen := a.canOpen(fresh)
 	var opened string
@@ -331,7 +347,7 @@ func (a *app) rowsTable(c *ui.Context, li *listing, fresh bool) {
 	table := ui.Table(c.Key("rows"), &a.table, tableColumns, len(rows), func(row, col int) {
 		r := rows[row]
 		id := tableColumns[col].ID
-		color := l.kindColor(proxiedMostly(r))
+		color := a.rowColor(l, r)
 		// The cell fills its column, so that a click anywhere in the row
 		// is over one.
 		cell := ui.Row(c).Gap(gapItem).AlignItems(ui.Center).FillWidth()
@@ -351,7 +367,13 @@ func (a *app) rowsTable(c *ui.Context, li *listing, fresh bool) {
 				if top > 0 {
 					share = float32(r.Bytes()) / float32(top)
 				}
-				ui.Icon(c, icon).Size(16, 16).TextColor(l.mute)
+				// A group shows its own icon, in the color of the node most
+				// of it left by; other names that of their dimension.
+				if icon := groupIcon(d.by, r.Name); icon != nil {
+					ui.Icon(c, icon).Size(16, 16).TextColor(color)
+				} else {
+					ui.Icon(c, dimIcon(d.by)).Size(16, 16).TextColor(l.mute)
+				}
 				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(5).Children(func() {
 					ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 						name := ui.Text(c, displayName(d.by, r.Name)).FontWeight(500).SingleLine().Shrink(1).MinWidth(0)
@@ -383,8 +405,10 @@ func (a *app) rowsTable(c *ui.Context, li *listing, fresh bool) {
 				num(c, formatCount(r.Conns)).TextColor(l.mute)
 			}
 		})
-	}).Grow(1).Basis(0).MinHeight(160).Radius(cardRadius).Background(l.card).Border(1, l.cardEdge).
-		InsetShadow(0, 1, 0, 0, l.cardHi).Shadow(0, 12, 32, -8, l.shadow).Label("流量明细")
+	}).Grow(1).Basis(0).MinHeight(160).Label("流量明细")
+	// The table is a surface of glass, as a card: its header and its rows
+	// have no background of their own, so the glass shows under them.
+	applyGlassCard(table, l, cardRadius)
 	if canOpen && table.Submitted() && a.selected >= 0 && a.selected < len(rows) {
 		opened, open = rows[a.selected].Name, true
 	}
@@ -412,7 +436,8 @@ func emptyText(li *listing) string {
 
 // rankMap shows the names as a treemap: how the whole is shared between
 // what was proxied and what was not, and among the names of each. A click
-// looks into a name, and one on the rest of a kind lists them.
+// expands a name in place to show its next dimension while keeping siblings
+// visible around it; clicking the rest of a kind lists them.
 func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 	l := lookOf(c.Theme())
 	d := &a.data
@@ -422,67 +447,142 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 	m := li.tiles
 	whole := m.whole()
 	canOpen := a.canOpen(fresh)
-	var opened string
-	open := false
-	card(c).Grow(1).Basis(0).MinHeight(200).Padding(padding).Gap(gapItem).Label(dimNames[d.by] + "的份额").Children(func() {
+	a.mapExp.syncContext(d.key + "\x00" + li.query)
+	if a.mapExp.active && !canOpen {
+		a.mapExp.clear()
+	}
+	if a.mapExp.active && c.Shortcut(0, ui.KeyEscape) {
+		a.mapExp.collapse()
+		c.Invalidate()
+	}
+	if a.mapExp.active && !a.search.Focused(c) {
+		switch {
+		case c.Shortcut(0, ui.KeyLeft):
+			if a.mapExp.step(-1) {
+				a.loadMapSub()
+				c.Invalidate()
+			}
+		case c.Shortcut(0, ui.KeyRight):
+			if a.mapExp.step(1) {
+				a.loadMapSub()
+				c.Invalidate()
+			}
+		}
+	}
+	if a.mapExp.active && fresh {
+		a.loadMapSub()
+	}
+	var res rankMapResult
+	resetClicked := false
+	card(c).Grow(1).Basis(0).MinHeight(200).Gap(gapItem).Label(dimNames[d.by] + "的份额").Children(func() {
 		if whole == 0 {
 			if fresh {
 				ui.Text(c, emptyText(li)).TextColor(l.mute).Padding(24).TextAlign(ui.Center)
 			}
 			return
 		}
-		// What the two colors are, and how the whole splits between them.
-		ui.Row(c).Gap(16).Padding(0, 4).AlignItems(ui.Center).Children(func() {
-			for k, name := range [2]string{"代理", "直连"} {
-				if m.sums[k] == 0 {
-					continue
-				}
-				share := formatShare(m.sums[k], whole)
-				ui.Row(c.Key(k)).Gap(6).AlignItems(ui.Center).Label(name + "占 " + share).Children(func() {
-					dot(c, l.kindColor(k == 0))
-					note(c, name).FontSize(11).NoWrap()
+		// What the colors are, and how the whole splits between them: the
+		// nodes it left by, the most first, and what went direct.
+		ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
+			for i, part := range exitLegend(l, a.exitParts(l, m.exits(), m.sums[1]), mapLegend) {
+				share := formatShare(part.bytes, whole)
+				ui.Row(c.Key(i)).Gap(6).AlignItems(ui.Center).Shrink(0).Label(part.name + "占 " + share).Children(func() {
+					dot(c, part.color)
+					name := ui.Text(c, part.name).FontSize(11).SingleLine().TruncateMiddle().MaxWidth(132)
+					if part.direct || part.nodes > 0 {
+						name.TextColor(l.mute)
+					}
 					num(c, share).FontSize(11).FontWeight(600)
 				})
 			}
-			ui.Spacer(c)
-			hint := "每块的大小是它的流量"
-			if canOpen {
-				hint += "，点一块看它里面"
+			ui.Spacer(c).MinWidth(0)
+			if a.mapExp.active {
+				reset := ui.ButtonBase(c.Key("reset-expand")).Height(24).Padding(0, 8, 0, 10).Radius(12).
+					Row().Gap(4).AlignItems(ui.Center).Shrink(0).
+					Background(l.faint).
+					Label("恢复全部比例").Tooltip("收起展开的块，恢复原始流量比例 (Esc)")
+				if reset.Hovered() {
+					reset.Background(l.hover)
+				}
+				if reset.Clicked() {
+					resetClicked = true
+				}
+				reset.Children(func() {
+					ui.Text(c, "恢复全部比例").FontSize(11).FontWeight(500).TextColor(l.ink).NoWrap()
+					ui.Icon(c, iconClose).Size(11, 11).TextColor(l.mute)
+				})
+			} else {
+				hint := "每块的大小是它的流量"
+				if canOpen {
+					hint += "，点一块展开里面"
+				}
+				note(c, hint).FontSize(11).SingleLine().Shrink(1).MinWidth(0)
 			}
-			note(c, hint).FontSize(11).SingleLine()
 		})
 		area := ui.Box(c).Grow(1).Basis(0)
-		it, lined := a.treemap(c, area, m, d.spark, 780, 320)
+		res = a.rankTreemap(c, area, m, d.spark, 780, 320)
 		// The largest tiles show the line of their traffic: read for those
 		// that have none yet.
 		var missing []string
-		for _, name := range lined {
+		for _, name := range res.lined {
 			if _, ok := d.spark[name]; !ok {
 				missing = append(missing, name)
 			}
 		}
-		a.lines(lined, missing)
-		switch {
-		case it == nil:
-		case it.Rest > 0:
+		a.lines(res.lined, missing)
+	})
+	switch {
+	case resetClicked || res.collapsed:
+		a.mapExp.collapse()
+		c.Invalidate()
+	case res.stepDelta != 0 && a.mapExp.active:
+		if a.mapExp.step(res.stepDelta) {
+			a.loadMapSub()
+			c.Invalidate()
+		}
+	case res.openFull && a.mapExp.active:
+		a.open(a.mapExp.key)
+		c.Invalidate()
+	case res.subClick != nil && a.mapExp.active:
+		parent, subDim := a.mapExp.key, a.mapExp.subDim
+		if res.subClick.Rest > 0 {
+			a.open(parent)
+			a.form.Rank = rankList
+		} else if len(a.steps) < len(drillDims)-2 {
+			a.openSub(parent, subDim, res.subClick.Key)
+		} else {
+			a.open(parent)
+		}
+		c.Invalidate()
+	case res.clicked != nil:
+		if res.clicked.Rest > 0 {
 			// The rest are in the list, past the first.
+			a.mapExp.clear()
 			a.form.Rank = rankList
 			c.Invalidate()
-		case canOpen:
-			opened, open = it.Key, true
+		} else if canOpen {
+			if subDim, ok := a.nextDrillDim(); ok {
+				a.mapExp.focus(res.clicked.Key, res.clicked.Proxied, subDim)
+				a.loadMapSub()
+				c.Invalidate()
+			} else {
+				a.open(res.clicked.Key)
+				c.Invalidate()
+			}
 		}
-	})
-	if open {
-		a.open(opened)
-		c.Invalidate()
 	}
 }
+
+// mapLegend is how many colors the treemap's legend names at the most: the
+// nodes past it are one.
+const mapLegend = 5
 
 // trendTiles is how many names the ranking draws a line of traffic for.
 const trendTiles = 24
 
-// rankTrend shows a line of traffic over the range for each of the first
-// names, side by side: when each was busy. Each is drawn to its own peak,
+// rankTrend shows the traffic of the first names over the range: the first
+// few together in one chart, at one scale, and under it a line for each,
+// side by side: when each was busy. Each of those is drawn to its own peak,
 // which it names, as the first would flatten the others.
 func (a *app) rankTrend(c *ui.Context, li *listing, fresh bool) {
 	l := lookOf(c.Theme())
@@ -496,13 +596,6 @@ func (a *app) rankTrend(c *ui.Context, li *listing, fresh bool) {
 	per := "天"
 	if d.lineHourly {
 		per = "时"
-	}
-	stepName := func(i int) string {
-		at := d.lineStep(i)
-		if d.lineHourly {
-			return fmt.Sprintf("%s %d 时", at.Format("1 月 2 日"), at.Hour())
-		}
-		return at.Format("1 月 2 日")
 	}
 	t := a.drawn
 	box := ui.Scroll(c.Key("trend")).Grow(1).Basis(0).MinHeight(160).Gap(gapRow).Label("各项的走势")
@@ -519,11 +612,32 @@ func (a *app) rankTrend(c *ui.Context, li *listing, fresh bool) {
 			}
 			return
 		}
+		// Together first, at one scale; then each alone, to its own peak.
+		together, lacking, over, clicked := a.trendTogether(c, li, canOpen)
+		seen, missing = append(seen, together...), append(missing, lacking...)
+		if clicked != "" {
+			opened, open = clicked, true
+		}
+		// The step the pointer is over there is read in every line here.
+		shared := a.hotGet("trend")
+		ui.Row(c).Padding(4, 4, 0, 4).Gap(gapItem).AlignItems(ui.Baseline).Children(func() {
+			if len(rows) > n {
+				kicker(c, fmt.Sprintf("前 %d 个各自的走势", n))
+			} else {
+				kicker(c, "各自的走势")
+			}
+			caption := "各按自己的最高点画，格子之间不比高低"
+			if len(rows) > n {
+				caption += fmt.Sprintf("；其余 %d 个在列表里", len(rows)-n)
+			}
+			note(c, caption).FontSize(11).SingleLine().Shrink(1).MinWidth(0)
+		})
 		ui.Grid(c).Columns(cols).Gap(inset).Children(func() {
 			for i := range n {
 				r := rows[i]
 				name := displayName(d.by, r.Name)
-				color := l.kindColor(proxiedMostly(r))
+				color := a.rowColor(l, r)
+				hue := a.hueOf(r.Name)
 				line, ok := d.spark[r.Name]
 				seen = append(seen, r.Name)
 				if !ok {
@@ -533,19 +647,37 @@ func (a *app) rankTrend(c *ui.Context, li *listing, fresh bool) {
 				for _, v := range line {
 					peak = max(peak, v)
 				}
-				tile := ui.ButtonBase(c.Key("row:"+r.Name)).Column().AlignItems(ui.Stretch).Padding(12, 14, 10, 14).Gap(6).
-					Radius(16).Background(l.card).Border(1, l.cardEdge).InsetShadow(0, 1, 0, 0, l.cardHi).
+				// A tile of glass drawn with gradients: there are two dozen
+				// of them, which panes reading what is behind them would
+				// cost too much for.
+				tile := ui.ButtonBase(c.Key("row:"+r.Name)).Column().AlignItems(ui.Stretch).Padding(12, 14).Gap(6).
 					Label(name + " 的走势")
 				if !canOpen {
+					applyGlassTile(tile, l, cardRadius, ui.Color{}, false)
 					tile.Disabled(true).DimDisabled(false)
 				} else if tile.Hovered() {
-					tile.Border(1, color.Alpha(0.6))
+					// Under the pointer its rim lights in its color, and it
+					// lifts a little.
+					applyGlassTile(tile, l, cardRadius, color, true)
+				} else {
+					applyGlassTile(tile, l, cardRadius, ui.Color{}, false)
+				}
+				if hue >= 0 && tile.Hovered() {
+					over = hue
 				}
 				if tile.Clicked() && canOpen {
 					opened, open = r.Name, true
 				}
 				tile.Children(func() {
 					ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+						// Its color in the chart of them together, when it
+						// has one.
+						if hue >= 0 && hue < len(a.huedColors) {
+							ui.Box(c).Size(10, 10).Radius(3).Shrink(0).Background(a.huedColors[hue])
+						}
+						if icon := groupIcon(d.by, r.Name); icon != nil {
+							ui.Icon(c, icon).Size(14, 14).Shrink(0).TextColor(color)
+						}
 						ui.Text(c, name).FontSize(13).FontWeight(500).SingleLine().Grow(1).Basis(0).MinWidth(0)
 						num(c, formatBytes(r.Bytes())).FontSize(13).FontWeight(600)
 					})
@@ -559,6 +691,9 @@ func (a *app) rankTrend(c *ui.Context, li *listing, fresh bool) {
 							x -= cb.X - tile.Bounds().X
 							hover = min(max(int(x/cb.W*float32(len(line)-1)+0.5), 0), len(line)-1)
 						}
+					}
+					if hover < 0 && shared >= 0 && shared < len(line) {
+						hover = shared
 					}
 					k := stagger(t, min(i, 11), 12, 0.3)
 					chart.Draw(func(p *ui.Painter, r ui.Rect) {
@@ -582,7 +717,7 @@ func (a *app) rankTrend(c *ui.Context, li *listing, fresh bool) {
 					ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 						switch {
 						case hover >= 0:
-							note(c, stepName(hover)).FontSize(11).SingleLine().Grow(1).Basis(0).MinWidth(0)
+							note(c, d.stepName(hover)).FontSize(11).SingleLine().Grow(1).Basis(0).MinWidth(0)
 							num(c, formatBytes(line[hover])).FontSize(11).FontWeight(600)
 						case !ok:
 							note(c, "正在读取…").FontSize(11)
@@ -597,11 +732,7 @@ func (a *app) rankTrend(c *ui.Context, li *listing, fresh bool) {
 				})
 			}
 		})
-		if len(rows) > n {
-			note(c, fmt.Sprintf("这里画出前 %d 个的走势，各按自己的最高点画；其余 %d 个在列表里。", n, len(rows)-n)).FontSize(11).Padding(0, 4)
-		} else {
-			note(c, "每一格按自己的最高点画，高度不能在格子之间比较。").FontSize(11).Padding(0, 4)
-		}
+		a.hotSet(c, "trendLayer", over)
 	})
 	if fresh {
 		a.lines(seen, missing)

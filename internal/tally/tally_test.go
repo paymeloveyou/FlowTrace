@@ -5,7 +5,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"flowtally/internal/kernel"
+	"flowtrace/internal/kernel"
 )
 
 const hour0 = 1_700_000_000 / 3600 * 3600
@@ -324,8 +324,8 @@ func TestLedgerSumsToWhatTheKernelCarried(t *testing.T) {
 	}
 }
 
-// A kernel that started while FlowTally was waiting for it has carried
-// nothing FlowTally should leave out.
+// A kernel that started while FlowTrace was waiting for it has carried
+// nothing FlowTrace should leave out.
 func TestStartFreshBooksTheFirstSnapshot(t *testing.T) {
 	tr, l := NewTracker(), Ledger{}
 	tr.StartFresh()

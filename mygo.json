@@ -1,6 +1,6 @@
 {
-  "name": "FlowTally",
-  "identifier": "app.flowtally.desktop",
+  "name": "FlowTrace",
+  "identifier": "app.flowtrace.desktop",
   "version": "0.1.0",
   "out": "build",
   "ios": { "minimumSystemVersion": "17.0" },

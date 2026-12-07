@@ -201,6 +201,7 @@ type flowNode struct {
 	Name    string
 	Bytes   int64
 	Proxied bool    // most of it went through a proxy
+	Node    string  // the node most of it left by: its color
 	Peers   int     // how many names of the other side it has traffic with
 	Y, H    float32 // where it is drawn, from layoutFlow
 }

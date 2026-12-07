@@ -1,4 +1,4 @@
-// FlowTally keeps a ledger of what the proxy kernels on this computer
+// FlowTrace keeps a ledger of what the proxy kernels on this computer
 // carry: it sits in the notification area, reads every mihomo kernel it
 // finds twice a second, and shows the traffic by category, node,
 // domain and process in a window that opens from its icon.
@@ -18,12 +18,12 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/collector"
-	"flowtally/internal/mihomo"
-	"flowtally/internal/store"
+	"flowtrace/internal/collector"
+	"flowtrace/internal/mihomo"
+	"flowtrace/internal/store"
 )
 
-const appName = "FlowTally"
+const appName = "FlowTrace"
 
 // shell is the app around the window: the tray icon, and the window while
 // it is open. All of it is read and changed on the main thread.
@@ -42,7 +42,7 @@ type shell struct {
 func main() {
 	dataDir := flag.String("data", "", "keep the database in this directory instead of the user's")
 	hidden := flag.Bool("hidden", false, "start without opening the window")
-	quit := flag.Bool("quit", false, "ask the FlowTally that is running to quit")
+	quit := flag.Bool("quit", false, "ask the FlowTrace that is running to quit")
 	flag.Parse()
 
 	if !mygo.App.RequestSingleInstanceLock() {
@@ -64,13 +64,13 @@ func main() {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Fatal(err)
 	}
-	logFile := openLog(filepath.Join(dir, "flowtally.log"))
+	logFile := openLog(filepath.Join(dir, "flowtrace.log"))
 	if logFile != nil {
 		defer logFile.Close()
 		log.SetOutput(logFile)
 	}
 
-	path := filepath.Join(dir, "flowtally.db")
+	path := filepath.Join(dir, "flowtrace.db")
 	st, err := store.Open(path)
 	if err != nil {
 		fatal("打不开数据库 " + path + "：\n" + err.Error())
@@ -102,6 +102,12 @@ func main() {
 		})
 	}
 	s.app.openFolder = func(p string) { mygo.Shell.ShowItemInFolder(p) }
+	// The appearance chosen is the app's: the window's buttons and the
+	// menus are drawn in it too. Set before the app runs, it starts in it.
+	s.app.applyAppearance = func(appearance int) {
+		mygo.Theme.SetSource([]mygo.ThemeSource{mygo.ThemeSystem, mygo.ThemeLight, mygo.ThemeDark}[appearance])
+	}
+	s.app.applyAppearance(s.app.appearance)
 	if own {
 		s.app.openAtLogin = mygo.App.OpenAtLogin
 		s.app.setOpenAtLogin = mygo.App.SetOpenAtLogin
@@ -139,7 +145,7 @@ func openLog(path string) *os.File {
 	return f
 }
 
-// fatal tells the user why FlowTally cannot start, then exits.
+// fatal tells the user why FlowTrace cannot start, then exits.
 func fatal(msg string) {
 	log.Print(msg)
 	mygo.App.WhenReady(func() {
@@ -152,7 +158,7 @@ func fatal(msg string) {
 
 func (s *shell) ready(hidden bool) {
 	var err error
-	s.tray, err = mygo.NewTray(mygo.TrayOptions{ID: "flowtally", Icon: trayIcon(), ToolTip: appName})
+	s.tray, err = mygo.NewTray(mygo.TrayOptions{ID: "flowtrace", Icon: trayIcon(), ToolTip: appName})
 	if err != nil {
 		// Without an icon there is no way back to a closed window, nor to
 		// quit: the window stays the way in.
@@ -164,7 +170,7 @@ func (s *shell) ready(hidden bool) {
 		go s.tooltips()
 	}
 
-	// The first time it runs, FlowTally sets itself to start with the
+	// The first time it runs, FlowTrace sets itself to start with the
 	// session: a ledger with days missing is of little use. The setting
 	// stays the user's from then on.
 	if s.own && mygo.App.IsPackaged() {
@@ -194,7 +200,7 @@ func (s *shell) open() {
 		return
 	}
 	s.win = mygo.NewWindow(mygo.WindowOptions{
-		Title:     "FlowTally 流量账本",
+		Title:     "FlowTrace",
 		Width:     1060,
 		Height:    740,
 		MinWidth:  860,
@@ -263,7 +269,7 @@ func (s *shell) menu() {
 			},
 		})
 	}
-	items = append(items, mygo.Separator(), &mygo.MenuItem{Label: "退出 FlowTally", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }})
+	items = append(items, mygo.Separator(), &mygo.MenuItem{Label: "退出 FlowTrace", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }})
 	// Set for this popup alone, so that a click still opens the window.
 	s.tray.SetMenu(mygo.NewMenu(items))
 	defer s.tray.SetMenu(nil)

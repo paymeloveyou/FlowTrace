@@ -3,14 +3,15 @@ package main
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/collector"
-	"flowtally/internal/store"
-	"flowtally/internal/tally"
+	"flowtrace/internal/collector"
+	"flowtrace/internal/store"
+	"flowtrace/internal/tally"
 )
 
 // addHosts books an hour of traffic this morning to n hosts, of n domains
@@ -121,7 +122,7 @@ func TestRankingSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if len(a.steps) != 1 || a.steps[0] != (step{store.DimHost, "www.bilibili.com"}) || a.query != "" || !tt.HasText("🎯 全球直连") {
+	if len(a.steps) != 1 || a.steps[0] != (step{store.DimHost, "www.bilibili.com"}) || a.query != "" || !tt.HasText("全球直连") {
 		t.Errorf("steps %+v, searching %q: %q", a.steps, a.query, tt.Texts())
 	}
 }
@@ -158,7 +159,18 @@ func TestRankingForms(t *testing.T) {
 	tt.Frame()
 	snapshot(t, tt, "rank-map-dark")
 	tt.SetDark(false)
+	// A click expands the domain in place into its hosts, keeping siblings around it.
 	if err := tt.Click(tile); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Advance(expandOpenSettle + 50*time.Millisecond)
+	tt.Frame()
+	if !a.mapExp.active || len(a.steps) != 0 || !tt.HasText("rr3---sn-abc.googlevideo.com") {
+		t.Errorf("expanded: active=%v steps=%+v texts=%q", a.mapExp.active, a.steps, tt.Texts())
+	}
+	// Clicking "明细" in the expanded header enters the full drill-down page.
+	if err := tt.Click("查看 googlevideo.com 的明细"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -179,10 +191,59 @@ func TestRankingForms(t *testing.T) {
 	}
 	tt.Frame()
 	tt.Frame()
-	if a.form.Rank != rankTrend || !hasTextContaining(tt, "最高 ") || !hasTextContaining(tt, "每一格按自己的最高点画") {
+	if a.form.Rank != rankTrend || !hasTextContaining(tt, "最高 ") || !hasTextContaining(tt, "各按自己的最高点画") {
 		t.Errorf("form %d: %q", a.form.Rank, tt.Texts())
 	}
 	snapshot(t, tt, "rank-trend")
+
+	// Above them, the first five together in one chart at one scale, each
+	// in a color of its own, and the other names as one.
+	if !tt.HasText("合在一起 · 同一刻度") || !tt.HasText("12 月 7 日 15 时最多：共 648 MB，其中 baidu.com 占 47%") {
+		t.Errorf("together: %q", tt.Texts())
+	}
+	if len(a.hued) != trendHues || a.hued[0] != "baidu.com" || a.hued[1] != "googlevideo.com" {
+		t.Errorf("the names with a color: %q", a.hued)
+	}
+	for _, entry := range []string{"baidu.com 830 MB", "googlevideo.com 500 MB", "其他 2 个 19.3 MB"} {
+		if _, ok := tt.Find(entry); !ok {
+			t.Errorf("no %q in the legend: %q", entry, tt.Texts())
+		}
+	}
+	// The pointer over it reads a step: in its legend, and in every line
+	// under it.
+	chart, ok := tt.Find("前几个合在一起的走势")
+	if !ok {
+		t.Fatal("no chart of them together")
+	}
+	tt.Move(chart.X+56+(chart.W-56)*9/23, chart.Y+chart.H/2)
+	tt.Frame()
+	tt.Frame()
+	if a.hotGet("trend") != 9 || !hasTextContaining(tt, "12 月 7 日 9 时：共 ") || tt.HasText("baidu.com 830 MB") {
+		t.Errorf("step %d: %q", a.hotGet("trend"), tt.Texts())
+	}
+	if n := countText(tt, "12 月 7 日 9 时"); n < 3 {
+		t.Errorf("%d lines read the step: %q", n, tt.Texts())
+	}
+	capture(t, tt, "rank-trend-together")
+	// Over a name in the legend, its layer stands out.
+	entry, ok := tt.Find("googlevideo.com 500 MB")
+	if ok {
+		t.Errorf("the legend still says the whole range: %+v", entry)
+	}
+	tt.Move(chart.X+chart.W/2, chart.Y-60)
+	tt.Frame()
+	tt.Frame()
+	if entry, ok = tt.Find("googlevideo.com 500 MB"); !ok {
+		t.Fatalf("no googlevideo.com in the legend: %q", tt.Texts())
+	}
+	tt.Move(entry.X+entry.W/2, entry.Y+entry.H/2)
+	tt.Frame()
+	tt.Frame()
+	if a.hotGet("trendLayer") != 1 || a.hotGet("trend") != -1 {
+		t.Errorf("layer %d, step %d", a.hotGet("trendLayer"), a.hotGet("trend"))
+	}
+	capture(t, tt, "rank-trend-layer")
+
 	box, ok := tt.Find("googlevideo.com 的走势")
 	if !ok {
 		t.Fatal("no line of googlevideo.com")
@@ -420,7 +481,7 @@ func TestFlowPairs(t *testing.T) {
 	if a.form.Flow != 1 || a.data.flow.from != store.DimRule || a.data.flow.to != store.DimGroup || len(m.left) != 5 || len(m.right) != 5 {
 		t.Fatalf("flow %d, %v to %v: %d to %d", a.form.Flow, a.data.flow.from, a.data.flow.to, len(m.left), len(m.right))
 	}
-	if !hasTextContaining(tt, "最宽的一条：GeoSite(cn) → 🎯 全球直连") {
+	if !hasTextContaining(tt, "最宽的一条：GeoSite(cn) → 全球直连") {
 		t.Errorf("headline: %q", tt.Texts())
 	}
 	snapshot(t, tt, "flow-rules")
@@ -594,7 +655,7 @@ func TestFlowLive(t *testing.T) {
 		t.Errorf("places: googlevideo %d, baidu %d: %q", s.nodes[0]["googlevideo.com"].place, s.nodes[0]["baidu.com"].place, tt.Texts())
 	}
 	// And the connections that carry the most are listed, with their way.
-	if !tt.HasText("rr3---sn-abc.googlevideo.com") || !tt.HasText("chrome.exe · 📺 流媒体 → 香港 01") || tt.HasText("d.pcs.baidu.com") {
+	if !tt.HasText("rr3---sn-abc.googlevideo.com") || !tt.HasText("chrome.exe ·") || !tt.HasText("流媒体 → 香港 01") || tt.HasText("d.pcs.baidu.com") {
 		t.Errorf("the busiest connections: %q", tt.Texts())
 	}
 	snapshot(t, tt, "flow-live")
@@ -799,6 +860,41 @@ func TestFlowLiveFrames(t *testing.T) {
 	}
 }
 
+// A name that takes another's place glides to it over frames, though the
+// view is built only twice a second until it does.
+func TestFlowLiveGlides(t *testing.T) {
+	a, back := newTestApp(t)
+	tt := ui.NewTester(a.view, 1060, 740)
+	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(3 * time.Second)
+	s := &a.live
+	top, n := s.nodes[0]["googlevideo.com"], s.nodes[0]["github.com"]
+	to, from := top.y, n.y
+	if n.place == 0 || to >= from {
+		t.Fatalf("github.com at %d, %v; googlevideo.com at %v", n.place, from, to)
+	}
+	back.flows[2].Down = 40 << 20
+	var ys []float32
+	for range 4 * 60 {
+		tt.Advance(time.Second / 60)
+		if len(ys) == 0 || n.y != ys[len(ys)-1] {
+			ys = append(ys, n.y)
+		}
+		if n.y == to {
+			break
+		}
+	}
+	if n.y != to {
+		t.Fatalf("github.com at %d, %v, not at the top %v", n.place, n.y, to)
+	}
+	// From where it was to the top, through places between.
+	if len(ys) < 5 || ys[1] < from-(from-to)/2 {
+		t.Errorf("from %v to %v by %v", from, to, ys)
+	}
+}
+
 // In the smallest window the live flow keeps its three stages, with fewer
 // places and narrower cards.
 func TestFlowLiveSmall(t *testing.T) {
@@ -809,7 +905,7 @@ func TestFlowLiveSmall(t *testing.T) {
 	}
 	tt.Frame()
 	tt.Frame()
-	for _, name := range []string{"域名 googlevideo.com", "策略组 📺 流媒体", "节点 香港 01"} {
+	for _, name := range []string{"域名 googlevideo.com", "策略组 流媒体", "节点 香港 01"} {
 		box, ok := tt.Find(name)
 		if !ok || box.W < 120 || box.X+box.W > 860 {
 			t.Errorf("%s: %+v, %v", name, box, ok)
@@ -817,4 +913,217 @@ func TestFlowLiveSmall(t *testing.T) {
 	}
 	tt.Advance(900 * time.Millisecond)
 	capture(t, tt, "flow-live-small")
+}
+
+// countText is how many of the texts shown hold part.
+func countText(tt *ui.Tester, part string) int {
+	n := 0
+	for _, s := range tt.Texts() {
+		if strings.Contains(s, part) {
+			n++
+		}
+	}
+	return n
+}
+
+// A name keeps its place in the stack, and its color, while it is among
+// the first: traffic still coming in changes their ranks.
+func TestHueSlots(t *testing.T) {
+	first := hueSlots(nil, []string{"a", "b", "c", "d", "e"})
+	for _, tc := range []struct {
+		prev, names []string
+		want        string
+	}{
+		{nil, []string{"a", "b", "c", "d", "e"}, "a b c d e"},
+		// Two change ranks: none changes its place.
+		{first, []string{"a", "c", "b", "d", "e"}, "a b c d e"},
+		// One comes among them: it takes the place of the one that left.
+		{first, []string{"f", "a", "b", "c", "e"}, "a b c f e"},
+		// Fewer: those whose places are gone take the ones left.
+		{first, []string{"e", "a"}, "a e"},
+		{first, nil, ""},
+	} {
+		if got := strings.Join(hueSlots(tc.prev, tc.names), " "); got != tc.want {
+			t.Errorf("hueSlots(%q, %q) = %q, want %q", tc.prev, tc.names, got, tc.want)
+		}
+	}
+}
+
+func TestNiceTop(t *testing.T) {
+	const mb = 1 << 20
+	for _, tc := range []struct{ n, want int64 }{
+		{0, 1}, {1, 1}, {648 * mb, 800 * mb}, {900 * mb, 1024 * mb}, {1740 * mb, 2048 * mb}, {31 * mb, 40 * mb}, {500, 500}, {501, 600},
+	} {
+		if got := niceTop(tc.n); got != tc.want {
+			t.Errorf("niceTop(%d) = %d, want %d", tc.n, got, tc.want)
+		}
+	}
+}
+
+// What is booked to no one stands among the ranking's numbers, and says
+// what it is once the pointer rests on it: not in a line under the rows all
+// the time, unless it is much of the whole.
+func TestUnattributedHint(t *testing.T) {
+	a, _ := newTestApp(t)
+	tt := ui.NewTester(a.view, 1060, 740)
+	if err := tt.Click("排行"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	fig, ok := tt.Find("未归属 1.33 MB")
+	if !ok {
+		t.Fatalf("no number of what is booked to no one: %q", tt.Texts())
+	}
+	if hasTextContaining(tt, "两次读取之间") || hasTextContaining(tt, "不在上面的名称里") {
+		t.Errorf("it is explained all the time: %q", tt.Texts())
+	}
+	tt.Move(fig.X+fig.W/2, fig.Y+fig.H/2)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if !hasTextContaining(tt, "两次读取之间就已经结束的连接") || !hasTextContaining(tt, "占这段时间的 ") {
+		t.Errorf("no explanation under the pointer: %q", tt.Texts())
+	}
+	capture(t, tt, "rank-hint")
+	tt.SetDark(true)
+	tt.Frame()
+	capture(t, tt, "rank-hint-dark")
+	tt.SetDark(false)
+	tt.Move(4, 4)
+	tt.Frame()
+	tt.Frame()
+
+	// Much of the whole, it is said under the rows too, in short.
+	a.data.totals.Unattributed.Download = a.data.totals.All().Bytes()
+	tt.Frame()
+	tt.Frame()
+	if !hasTextContaining(tt, "不在上面的名称里：名称加起来比合计少这么多") {
+		t.Errorf("much of it goes unsaid: %q", tt.Texts())
+	}
+}
+
+// TestTreemapGaps is the treemap's tiles: mapGap apart everywhere, the
+// tiles along its edges at its edges, nothing over another, and each
+// rounded concentrically, by no more than innerRadius.
+func TestTreemapGaps(t *testing.T) {
+	items := func(proxied bool, sizes ...int64) []mapItem {
+		out := make([]mapItem, len(sizes))
+		for i, n := range sizes {
+			out[i] = mapItem{Name: fmt.Sprint(i), Bytes: n, Proxied: proxied}
+		}
+		return out
+	}
+	const w, h = 430, 232
+	for _, tc := range []struct {
+		name         string
+		major, minor []mapItem
+	}{
+		{"one kind", items(true, 50, 30, 20, 10, 6, 4), nil},
+		{"a large minor", items(true, 60, 30, 10), items(false, 40, 20, 10)},
+		{"a small minor", items(true, 80, 50, 40, 30, 20, 10), items(false, 8, 4)},
+	} {
+		a, b := mapPlaces(tc.major, tc.minor, w, h)
+		var tiles []ui.Rect
+		for _, r := range append(append([]ui.Rect{}, a...), b...) {
+			// The tile, half of mapGap in from its place.
+			tiles = append(tiles, ui.Rect{X: r.X + mapGap/2, Y: r.Y + mapGap/2, W: r.W - mapGap, H: r.H - mapGap})
+		}
+		near := func(x, y float32) bool { return x-y < 0.01 && y-x < 0.01 }
+		var minX, minY, maxX, maxY float32 = w, h, 0, 0
+		for i, r := range tiles {
+			minX, minY = min(minX, r.X), min(minY, r.Y)
+			maxX, maxY = max(maxX, r.X+r.W), max(maxY, r.Y+r.H)
+			for j, o := range tiles {
+				if i == j {
+					continue
+				}
+				// Apart by mapGap where they face each other, at least.
+				overlapY := min(r.Y+r.H, o.Y+o.H) - max(r.Y, o.Y)
+				overlapX := min(r.X+r.W, o.X+o.W) - max(r.X, o.X)
+				switch {
+				case overlapY > 0 && overlapX > 0:
+					t.Errorf("%s: tiles %v and %v overlap", tc.name, r, o)
+				case overlapY > 0 && o.X >= r.X+r.W && o.X-(r.X+r.W) < mapGap-0.01:
+					t.Errorf("%s: tiles %v and %v %.2f apart, want %d", tc.name, r, o, o.X-(r.X+r.W), mapGap)
+				case overlapX > 0 && o.Y >= r.Y+r.H && o.Y-(r.Y+r.H) < mapGap-0.01:
+					t.Errorf("%s: tiles %v and %v %.2f apart, want %d", tc.name, r, o, o.Y-(r.Y+r.H), mapGap)
+				}
+				// Side by side, they are exactly mapGap apart.
+				if overlapY > 0 && o.X > r.X+r.W && o.X-(r.X+r.W) < 2*mapGap && !near(o.X-(r.X+r.W), mapGap) {
+					t.Errorf("%s: tiles %v and %v %.2f apart side by side, want %d", tc.name, r, o, o.X-(r.X+r.W), mapGap)
+				}
+			}
+		}
+		if !near(minX, 0) || !near(minY, 0) || !near(maxX, w) || !near(maxY, h) {
+			t.Errorf("%s: the tiles reach %.1f,%.1f to %.1f,%.1f, want the edges 0,0 to %d,%d", tc.name, minX, minY, maxX, maxY, w, h)
+		}
+	}
+	for _, tc := range []struct{ tw, th, want float32 }{
+		{200, 120, innerRadius}, {40, 20, 5}, {24, 60, 6}, {8, 8, 2},
+	} {
+		if got := mapTileRadius(tc.tw, tc.th); got != tc.want {
+			t.Errorf("mapTileRadius(%v, %v) = %v, want %v", tc.tw, tc.th, got, tc.want)
+		}
+	}
+	// A tile that stands apart has room for its name whole.
+	if mapTileArea < tileNamedW*tileNamedH || tileNamedW < 72 || tileNamedH < 28 {
+		t.Errorf("a tile of %d DIPs squared stands apart, but one %dx%d is needed to name it", mapTileArea, tileNamedW, tileNamedH)
+	}
+}
+
+// TestTreemapNamesRead is when a tile shows its name: whole, or cut to
+// no less than the share it asks for, never to a few letters.
+func TestTreemapNamesRead(t *testing.T) {
+	for _, tc := range []struct {
+		w, room, least float32
+		want           bool
+	}{
+		{80, 100, 0.8, true}, {100, 100, 0.85, true}, {120, 100, 0.8, true}, {130, 100, 0.8, false},
+		{300, 100, 0, true}, {40, 0, 0, false},
+	} {
+		if got := nameReads(tc.w, tc.room, tc.least); got != tc.want {
+			t.Errorf("nameReads(%v, %v, %v) = %v, want %v", tc.w, tc.room, tc.least, got, tc.want)
+		}
+	}
+}
+
+// TestTreemapNoSlivers is a treemap of names of every size, laid out in a
+// card's treemap: no tile of a name is too small to name, a sliver or a
+// scrap, as such a name joins the rest of its kind.
+func TestTreemapNoSlivers(t *testing.T) {
+	m := &mapData{}
+	for i := range 80 {
+		for k, n := range [2]int64{int64(4000 / (i + 1) / (i + 1)), int64(900 / (i + 1))} {
+			if n <= 0 {
+				continue
+			}
+			m.kinds[k] = append(m.kinds[k], mapItem{Name: fmt.Sprint(k, i), Key: fmt.Sprint(k, i), Bytes: n, Proxied: k == 0})
+			m.sums[k] += n
+		}
+	}
+	for k := range m.rest {
+		m.rest[k] = mapItem{Proxied: k == 0}
+	}
+	for _, size := range [][2]float32{{430, 232}, {600, 232}, {900, 420}} {
+		w, h := size[0], size[1]
+		per := float64(w) * float64(h) / float64(m.whole())
+		tiles, rects := mapFit(m, per, 0, w, h)
+		for k := range tiles {
+			if len(tiles[k]) != len(rects[k]) {
+				t.Fatalf("%v: %d tiles of kind %d in %d places", size, len(tiles[k]), k, len(rects[k]))
+			}
+			for i, r := range rects[k] {
+				tw, th := r.W-mapGap, r.H-mapGap
+				if tiles[k][i].Rest > 0 {
+					if min(tw, th) < mapThin {
+						t.Errorf("%v: the rest of kind %d is %.1f by %.1f, a sliver", size, k, tw, th)
+					}
+					continue
+				}
+				if tw < tileNamedW || th < tileNamedH {
+					t.Errorf("%v: tile %q is %.1f by %.1f, less than %d by %d", size, tiles[k][i].Name, tw, th, tileNamedW, tileNamedH)
+				}
+			}
+		}
+	}
 }

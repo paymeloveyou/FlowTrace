@@ -57,12 +57,12 @@ var (
 )
 
 // trayIcon draws the notification area's icon: three bars of a chart, in
-// the cyan of proxied traffic, deep enough to show on light and dark
-// taskbars alike.
+// the indigo of proxied traffic, between its shade by day and by night, to
+// show on light and dark taskbars alike.
 func trayIcon() []byte {
 	const size = 32
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	ink := color.NRGBA{R: 0x12, G: 0x98, B: 0xc0, A: 0xff}
+	ink := color.NRGBA{R: 0x5f, G: 0x78, B: 0xe2, A: 0xff}
 	bars := []struct{ x, top int }{{4, 18}, {13, 9}, {22, 3}}
 	for _, b := range bars {
 		for y := b.top; y < 29; y++ {

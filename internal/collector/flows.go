@@ -4,7 +4,7 @@ import (
 	"sort"
 	"time"
 
-	"flowtally/internal/tally"
+	"flowtrace/internal/tally"
 )
 
 // FlowSpan is the time a Flow's rates are over: long enough to even out

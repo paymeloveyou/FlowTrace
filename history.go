@@ -7,7 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/store"
+	"flowtrace/internal/store"
 )
 
 // The history answers "from that day to now": the days of the year as a

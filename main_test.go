@@ -11,9 +11,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/collector"
-	"flowtally/internal/store"
-	"flowtally/internal/tally"
+	"flowtrace/internal/collector"
+	"flowtrace/internal/store"
+	"flowtrace/internal/tally"
 )
 
 // fakeBackend is a collector that collects nothing.
@@ -83,7 +83,7 @@ var testNow = time.Date(2026, 12, 7, 15, 30, 0, 0, time.Local)
 // two nodes, domestic sites direct, and a little booked to no one.
 func newTestApp(t *testing.T) (*app, *fakeBackend) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "flowtally.db")
+	path := filepath.Join(t.TempDir(), "flowtrace.db")
 	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +137,7 @@ func newTestApp(t *testing.T) (*app, *fakeBackend) {
 }
 
 // snapshot writes the window, once its charts have drawn themselves in,
-// as a PNG when FLOWTALLY_SHOTS names a directory, to look at.
+// as a PNG when FLOWTRACE_SHOTS names a directory, to look at.
 func snapshot(t *testing.T, tt *ui.Tester, name string) {
 	t.Helper()
 	tt.Advance(drawInTime + 100*time.Millisecond)
@@ -147,7 +147,7 @@ func snapshot(t *testing.T, tt *ui.Tester, name string) {
 // capture writes the window as it is, as snapshot does.
 func capture(t *testing.T, tt *ui.Tester, name string) {
 	t.Helper()
-	dir := os.Getenv("FLOWTALLY_SHOTS")
+	dir := os.Getenv("FLOWTRACE_SHOTS")
 	if dir == "" {
 		return
 	}
@@ -263,7 +263,8 @@ func TestRankingAndLookingIn(t *testing.T) {
 	if err := tt.Click("排行"); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"策略组", "规则", "域名", "节点", "进程", "📺 流媒体", "🎯 全球直连", "🤖 AI 服务"} {
+	// Groups show without the emoji they start with.
+	for _, want := range []string{"策略组", "规则", "域名", "节点", "进程", "流媒体", "全球直连", "AI 服务"} {
 		if !tt.HasText(want) {
 			t.Errorf("no %q among %q", want, tt.Texts())
 		}
@@ -278,7 +279,7 @@ func TestRankingAndLookingIn(t *testing.T) {
 	if err := tt.Click("规则"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("RuleSet(youtube)") || tt.HasText("📺 流媒体") {
+	if !tt.HasText("RuleSet(youtube)") || tt.HasText("流媒体") {
 		t.Errorf("by rule: %q", tt.Texts())
 	}
 	if err := tt.Click("域名"); err != nil {
@@ -292,9 +293,10 @@ func TestRankingAndLookingIn(t *testing.T) {
 	if err := tt.Click("策略组"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("📺 流媒体"); err != nil {
+	if err := tt.Click("流媒体"); err != nil {
 		t.Fatal(err)
 	}
+	// What is looked into is the group as the kernel names it.
 	if len(a.steps) != 1 || a.steps[0] != (step{store.DimGroup, "📺 流媒体"}) {
 		t.Fatalf("steps %+v", a.steps)
 	}
@@ -311,7 +313,7 @@ func TestRankingAndLookingIn(t *testing.T) {
 	if err := tt.Click("返回排行"); err != nil {
 		t.Fatal(err)
 	}
-	if len(a.steps) != 0 || !tt.HasText("🎯 全球直连") {
+	if len(a.steps) != 0 || !tt.HasText("全球直连") {
 		t.Errorf("back: steps %+v, texts %q", a.steps, tt.Texts())
 	}
 }
@@ -486,7 +488,7 @@ func TestFlow(t *testing.T) {
 	tt.Move(box.X+mid, box.Y+y)
 	tt.Frame()
 	tt.Frame()
-	if !hasTextContaining(tt, "📺 流媒体 → 香港 01") {
+	if !hasTextContaining(tt, "流媒体 → 香港 01") {
 		t.Errorf("hover: %q", tt.Texts())
 	}
 	snapshot(t, tt, "flow-hover-dark")
@@ -494,6 +496,44 @@ func TestFlow(t *testing.T) {
 	tt.Frame()
 	if a.page != pageRank || len(a.steps) != 2 || a.steps[1] != (step{store.DimNode, "香港 01"}) {
 		t.Errorf("page %q, steps %+v", a.page, a.steps)
+	}
+}
+
+func TestLiveBandHeight(t *testing.T) {
+	const room = float32(liveCardH - 14)
+	if h := liveBandHeight(0, 0); h != 1 {
+		t.Errorf("idle height = %v, want 1", h)
+	}
+	if h := liveBandHeight(0.5, liveFull); h != 1 {
+		t.Errorf("sub-byte height = %v, want 1", h)
+	}
+	// Strictly increasing across orders of magnitude under the default floor.
+	rates := []float64{100, 1 << 10, 10 << 10, 128 << 10, 1 << 20, 10 << 20, liveFull}
+	prev := float32(0)
+	for _, r := range rates {
+		h := liveBandHeight(r, 0)
+		if h < 2 || h > room {
+			t.Errorf("rate %.0f: height %v out of [2, %v]", r, h, room)
+		}
+		if h <= prev {
+			t.Errorf("rate %.0f: height %v not greater than previous %v", r, h, prev)
+		}
+		prev = h
+	}
+	// Moderate 128 KB/s stays well below full room, while liveFull fills it.
+	if h := liveBandHeight(128<<10, 0); h > room*0.5 {
+		t.Errorf("128 KB/s height = %.1f, want <= %.1f", h, room*0.5)
+	}
+	if h := liveBandHeight(liveFull, 0); h != room {
+		t.Errorf("liveFull height = %v, want %v", h, room)
+	}
+	// A burst above liveFull expands the top without collapsing medium traffic.
+	big := float64(50 << 20)
+	if h := liveBandHeight(big, big); h != room {
+		t.Errorf("50 MB/s at 50 MB/s top = %v, want %v", h, room)
+	}
+	if h := liveBandHeight(1<<20, big); h < 12 || h >= room {
+		t.Errorf("1 MB/s under 50 MB/s top = %.1f, want visible mid-band", h)
 	}
 }
 
@@ -563,7 +603,7 @@ func TestGlassControls(t *testing.T) {
 // TestWaitingForAKernel is the window before any kernel runs, and with
 // nothing recorded.
 func TestWaitingForAKernel(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "flowtally.db")
+	path := filepath.Join(t.TempDir(), "flowtrace.db")
 	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -587,7 +627,7 @@ func TestWaitingForAKernel(t *testing.T) {
 // TestFirstDayHasNoAverage is the dial on the first day recorded: with no
 // day before it, there is no average to draw, rather than an average of 0.
 func TestFirstDayHasNoAverage(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "flowtally.db")
+	path := filepath.Join(t.TempDir(), "flowtrace.db")
 	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -707,7 +747,7 @@ func TestReduceMotion(t *testing.T) {
 		t.Errorf("after turning it on: calm %v, kept %q", a.calm, v)
 	}
 	snapshot(t, tt, "settings-calm")
-	// It holds the next time FlowTally starts.
+	// It holds the next time FlowTrace starts.
 	if b := newApp(a.st, &fakeBackend{}, a.path); !b.calm {
 		t.Errorf("not kept")
 	}

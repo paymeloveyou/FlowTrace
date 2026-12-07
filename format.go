@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"flowtally/internal/store"
+	"flowtrace/internal/store"
 )
 
 // formatBytes writes a number of bytes as people read sizes: 1.46 GB.

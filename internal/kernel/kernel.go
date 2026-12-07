@@ -1,4 +1,4 @@
-// Package kernel describes what FlowTally needs from a proxy kernel,
+// Package kernel describes what FlowTrace needs from a proxy kernel,
 // whichever kernel that is. A kernel adapter (package mihomo today,
 // sing-box later) turns its own API into these types.
 package kernel
@@ -32,10 +32,10 @@ type Snapshot struct {
 	Conns         []Conn
 }
 
-// Source is a running kernel FlowTally reads.
+// Source is a running kernel FlowTrace reads.
 type Source interface {
 	// Key identifies the source in the database. It stays the same across
-	// restarts of the kernel and of FlowTally.
+	// restarts of the kernel and of FlowTrace.
 	Key() string
 	// Name is what the interface shows for it.
 	Name() string

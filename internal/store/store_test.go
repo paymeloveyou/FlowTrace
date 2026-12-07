@@ -5,14 +5,14 @@ import (
 	"testing"
 	"time"
 
-	"flowtally/internal/tally"
+	"flowtrace/internal/tally"
 )
 
 func open(t *testing.T) *Store {
 	t.Helper()
 	// A directory with a space and non-ASCII letters, as a user's profile
 	// may have.
-	s, err := Open(filepath.Join(t.TempDir(), "流量 账本", "flowtally.db"))
+	s, err := Open(filepath.Join(t.TempDir(), "数据 目录", "flowtrace.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestSettings(t *testing.T) {
 }
 
 func TestReopenKeepsNames(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "flowtally.db")
+	path := filepath.Join(t.TempDir(), "flowtrace.db")
 	h := time.Date(2026, 12, 7, 10, 0, 0, 0, time.Local)
 	for range 2 {
 		s, err := Open(path)
@@ -201,10 +201,10 @@ func TestLinksAndSeriesOf(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Link{
-		{From: "Video", To: "hk-01", Amount: Amount{10, 190, 0}, Proxied: 200},
-		{From: "Domestic", To: "DIRECT", Amount: Amount{2, 48, 0}},
-		{From: "Video", To: "jp-02", Amount: Amount{5, 15, 0}, Proxied: 20},
-		{From: "AI", To: "hk-01", Amount: Amount{1, 9, 0}, Proxied: 10},
+		{From: "Video", To: "hk-01", Amount: Amount{10, 190, 0}, Proxied: 200, Node: "hk-01", ProxyNode: "hk-01"},
+		{From: "Domestic", To: "DIRECT", Amount: Amount{2, 48, 0}, Node: "DIRECT"},
+		{From: "Video", To: "jp-02", Amount: Amount{5, 15, 0}, Proxied: 20, Node: "jp-02", ProxyNode: "jp-02"},
+		{From: "AI", To: "hk-01", Amount: Amount{1, 9, 0}, Proxied: 10, Node: "hk-01", ProxyNode: "hk-01"},
 	}
 	if len(links) != len(want) {
 		t.Fatalf("links %+v", links)
@@ -266,5 +266,98 @@ func TestSeriesOfDaysFollowsWrites(t *testing.T) {
 	p, _ = s.Series(f, false)
 	if p[0].All().Bytes() != 15 || p[1].All().Bytes() != 7 {
 		t.Errorf("after compacting: %+v", p)
+	}
+}
+
+// A row names the node most of it left by: the proxy node that carried the
+// most of what was proxied when most of it was, else the node the rest left
+// by. It is read from the traffic as it was always kept.
+func TestTopNode(t *testing.T) {
+	s := open(t)
+	h := time.Date(2026, 12, 7, 10, 0, 0, 0, time.Local)
+	l := tally.Ledger{
+		// AI: two proxy nodes, the second carrying more over two hours.
+		key(h, tally.Proxy, "api.example.com", "zgo-xhttp", "AI"):              {Upload: 10, Download: 90},
+		key(h, tally.Proxy, "chat.example.com", "rn-cdn", "AI"):                {Upload: 5, Download: 55},
+		key(h.Add(time.Hour), tally.Proxy, "chat.example.com", "rn-cdn", "AI"): {Upload: 5, Download: 55},
+		// Mixed: mostly direct, a little through a proxy.
+		key(h, tally.Direct, "www.mixed.cn", "DIRECT", "Mixed"):   {Upload: 10, Download: 290},
+		key(h, tally.Proxy, "cdn.mixed.cn", "zgo-xhttp", "Mixed"): {Upload: 1, Download: 99},
+		// Half and half counts as proxied, as the window colors it.
+		key(h, tally.Proxy, "a.half.org", "rn-cdn", "Half"):  {Upload: 0, Download: 50},
+		key(h, tally.Direct, "b.half.org", "DIRECT", "Half"): {Upload: 0, Download: 50},
+		// Direct alone, and dropped alone.
+		key(h, tally.Direct, "www.baidu.com", "DIRECT", "Domestic"):  {Upload: 2, Download: 48},
+		key(h, tally.Reject, "ads.example.net", "REJECT", "Ads"):     {Upload: 1, Download: 0},
+		{Hour: h.Unix(), Dims: tally.Dims{Kind: tally.Unattributed}}: {Upload: 3, Download: 4},
+	}
+	if err := s.Write("pipe:Test", l); err != nil {
+		t.Fatal(err)
+	}
+	groups, err := s.Top(Filter{}, DimGroup, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Row{
+		{Name: "Mixed", Amount: Amount{11, 389, 0}, Proxied: 100, Node: "DIRECT", ProxyNode: "zgo-xhttp"},
+		{Name: "AI", Amount: Amount{20, 200, 0}, Proxied: 220, Node: "rn-cdn", ProxyNode: "rn-cdn"},
+		{Name: "Half", Amount: Amount{0, 100, 0}, Proxied: 50, Node: "rn-cdn", ProxyNode: "rn-cdn"},
+		{Name: "Domestic", Amount: Amount{2, 48, 0}, Node: "DIRECT"},
+		{Name: "Ads", Amount: Amount{1, 0, 0}, Node: "REJECT"},
+	}
+	if len(groups) != len(want) {
+		t.Fatalf("groups %+v", groups)
+	}
+	for i := range want {
+		if groups[i] != want[i] {
+			t.Errorf("group %d = %+v, want %+v", i, groups[i], want[i])
+		}
+	}
+	// The first of them alone are the same rows, cut.
+	if two, _ := s.Top(Filter{}, DimGroup, 2); len(two) != 2 || two[0] != want[0] || two[1] != want[1] {
+		t.Errorf("the first two %+v", two)
+	}
+	// Within a filter, the node is of that traffic: the first hour of AI
+	// went mostly by the other node.
+	first, _ := s.Top(Filter{From: h, To: h.Add(time.Hour)}, DimGroup, 0)
+	for _, r := range first {
+		if r.Name == "AI" && (r.Node != "zgo-xhttp" || r.Bytes() != 160) {
+			t.Errorf("the first hour of AI %+v", r)
+		}
+	}
+	// A domain's, as a group's.
+	domains, _ := s.Top(Filter{}, DimDomain, 0)
+	nodes := map[string]string{}
+	for _, r := range domains {
+		nodes[r.Name] = r.Node
+	}
+	if nodes["example.com"] != "rn-cdn" || nodes["mixed.cn"] != "DIRECT" || nodes["baidu.com"] != "DIRECT" {
+		t.Errorf("the nodes of the domains %v", nodes)
+	}
+	// A node is its own, with nothing else read for it.
+	byNode, _ := s.Top(Filter{}, DimNode, 0)
+	for _, r := range byNode {
+		proxy := r.Name
+		if r.Proxied == 0 {
+			proxy = ""
+		}
+		if r.Node != r.Name || r.ProxyNode != proxy {
+			t.Errorf("node %+v", r)
+		}
+	}
+	if len(byNode) != 4 || byNode[0].Name != "DIRECT" || byNode[1].Name != "zgo-xhttp" || byNode[1].Proxied != 200 {
+		t.Errorf("nodes %+v", byNode)
+	}
+	// Between two dimensions neither of which is the node, a link names it.
+	links, _ := s.Links(Filter{}, DimRule, DimGroup, 0)
+	for _, k := range links {
+		for _, w := range want {
+			if k.To == w.Name && (k.Node != w.Node || k.ProxyNode != w.ProxyNode || k.Bytes() != w.Bytes()) {
+				t.Errorf("link %+v, want the node of %+v", k, w)
+			}
+		}
+	}
+	if len(links) != len(want) {
+		t.Errorf("links %+v", links)
 	}
 }

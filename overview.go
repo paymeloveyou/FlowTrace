@@ -7,8 +7,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/collector"
-	"flowtally/internal/store"
+	"flowtrace/internal/collector"
+	"flowtrace/internal/store"
 )
 
 // The overview answers, from the top: how fast is it now, how much today
@@ -74,9 +74,12 @@ func (a *app) liveCard(c *ui.Context) {
 		proxy += s.Proxy
 		direct += s.Direct
 	}
-	card(c).Height(252).Padding(0).Gap(0).Label("此刻").Children(func() {
+	// cardPad in on every side as every card, its figures on the line the
+	// cards under it start theirs on, and a hairline between them and the
+	// chart.
+	card(c).Height(252).Gap(0).Label("此刻").Children(func() {
 		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c).Width(236).Shrink(0).Padding(padding+2, 0, padding+2, padding+4).Gap(4).Children(func() {
+			ui.Column(c).Width(212).Shrink(0).Padding(0, cardPad, 0, 0).Gap(4).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Icon(c, iconLive).Size(16, 16).TextColor(l.mute)
 					kicker(c, "此刻")
@@ -102,15 +105,21 @@ func (a *app) liveCard(c *ui.Context) {
 					note(c, fmt.Sprintf("%d 条连接，来自 %d 个内核", open, len(names))).SingleLine()
 				}
 				ui.Spacer(c)
-				// How the last five minutes left: proxied, or direct.
+				// How the last five minutes left: proxied, or direct, each a
+				// capsule of its color brightening toward its start, as the
+				// bands of the flow are.
 				if proxy+direct > 0 {
 					share := proxy / (proxy + direct)
-					ui.Row(c).Height(6).Gap(2).Children(func() {
+					capsule := func(key string, part float64, hi, color ui.Color) {
+						ui.Box(c.Key(key)).Height(6).Grow(float32(part)).Basis(0).MinWidth(6).Radius(3).
+							LinearGradient(ui.LinearGradient{Angle: 90, Oklab: true, From: hi.Mix(color, 0.4), To: color})
+					}
+					ui.Row(c).Height(6).Gap(3).Children(func() {
 						if proxy > 0 {
-							ui.Box(c.Key("p")).Height(6).Grow(float32(proxy)).Basis(0).MinWidth(3).Radius(3).Background(l.proxy)
+							capsule("p", proxy, l.proxyHi, l.proxy)
 						}
 						if direct > 0 {
-							ui.Box(c.Key("d")).Height(6).Grow(float32(direct)).Basis(0).MinWidth(3).Radius(3).Background(l.direct)
+							capsule("d", direct, l.directHi, l.direct)
 						}
 					})
 					ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
@@ -126,6 +135,7 @@ func (a *app) liveCard(c *ui.Context) {
 					note(c, "近 5 分钟").FontSize(11)
 				}
 			})
+			ui.Box(c).Width(1).Shrink(0).Margin(4, 0).Background(l.line)
 			a.liveChart(c, live).Grow(1).Basis(0).MinWidth(0)
 		})
 	})
@@ -155,7 +165,7 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 	}
 	// The plot, inside the box.
 	plot := func(r ui.Rect) (area ui.Rect, mid float32) {
-		area = ui.Rect{X: r.X + 8, Y: r.Y + 42, W: r.W - 30, H: r.H - 74}
+		area = ui.Rect{X: r.X + cardPad, Y: r.Y + 26, W: r.W - cardPad - 10, H: r.H - 26 - 26}
 		return area, area.Y + area.H*0.62
 	}
 	scale := func(area ui.Rect, mid float32) float32 { // bytes a second to a DIP
@@ -213,7 +223,8 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 		label(area.X, area.Y+area.H+10, "5 分钟前", false)
 		label(area.X+area.W, area.Y+area.H+10, "现在", true)
 		label(area.X+area.W, area.Y-22, "下载", true)
-		label(area.X+area.W, area.Y+area.H-16, "上传", true)
+		x, y := uploadLabelAt(p, upPts, area, mid)
+		label(x, y, "上传", true)
 	})
 	box.Children(func() {
 		if hover < 0 {
@@ -237,6 +248,27 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 		})
 	})
 	return box
+}
+
+// uploadLabelAt is where the label of the uploads goes under the line of
+// the live chart, its right end at x: under the axis at the right, or under
+// the uploads where they reach down there, never on them nor on the labels
+// under the chart; else as far right as that can be.
+func uploadLabelAt(p *ui.Painter, up []ui.Point, area ui.Rect, mid float32) (x, y float32) {
+	w, h := p.MeasureText(0, ui.Span{Text: "上传", Size: 11})
+	lowest := area.Y + area.H + 6 // the labels under the chart start 10 under it
+	for x = area.X + area.W; x-w >= area.X; x -= 8 {
+		y = mid + 5
+		for _, pt := range up {
+			if pt.X >= x-w-3 && pt.X <= x+3 {
+				y = max(y, pt.Y+4)
+			}
+		}
+		if y+h <= lowest {
+			return x, y
+		}
+	}
+	return area.X + area.W, mid + 5
 }
 
 // calm is a running mean of three.
@@ -400,47 +432,79 @@ func (a *app) monthCard(c *ui.Context) {
 	})
 }
 
-// ringCard is the share of the period that went through a proxy, as two
-// arcs of a ring.
+// ringLegend is how many lines the ring's legend has at the most: more
+// nodes than it has room for are one line, so that the card stays as high
+// as those beside it.
+const ringLegend = 5
+
+// ringCard is how the period left, as the arcs of a ring: one for each
+// proxy node that has a color, in it, one for the other proxy nodes, and
+// one for what went direct, round the share of it all that was proxied.
+// Under it, the nodes by name with what they carried.
 func (a *app) ringCard(c *ui.Context) {
 	l := lookOf(c.Theme())
-	t := a.data.ov.period
+	ov := &a.data.ov
+	t := ov.period
 	proxy, direct := t.Proxy.Bytes(), t.Direct.Bytes()+t.Reject.Bytes()
 	share := 0.0
 	if proxy+direct > 0 {
 		share = float64(proxy) / float64(proxy+direct)
 	}
+	// What each proxy node carried, and what of the proxied no node is
+	// known of, so that the arcs add up to the whole.
+	exits, known := map[string]int64{}, int64(0)
+	for node, n := range ov.exits {
+		exits[node] = n
+		known += n
+	}
+	if proxy > known {
+		exits[""] += proxy - known
+	}
+	parts := a.exitParts(l, exits, direct)
+	var whole int64
+	for _, part := range parts {
+		whole += part.bytes
+	}
 	card(c).Grow(2).Basis(0).MinWidth(0).Label("代理与直连").Children(func() {
 		kicker(c, "代理与直连 · "+periodLabels[a.period]).SingleLine()
 		t := float64(a.drawn)
-		ui.Box(c).Height(128).Draw(func(p *ui.Painter, r ui.Rect) {
+		ui.Box(c).Height(116).Label("各出口节点的份额").Draw(func(p *ui.Painter, r ui.Rect) {
 			cx, cy := r.X+r.W/2, r.Y+r.H/2
 			rr := min(r.H/2-8, r.W/2-10)
-			const width = 11
+			const width = 10
 			p.StrokePath(arcPath(cx, cy, rr, 0, 2*math.Pi), width, l.faint)
-			if proxy+direct > 0 {
-				// Apart by the width of the round ends, and a little.
+			// Drawing in, the ring sweeps round from twelve o'clock.
+			lim := 2 * math.Pi * t
+			switch {
+			case whole <= 0 || lim <= 0:
+			case len(parts) == 1:
+				p.StrokePath(arcPath(cx, cy, rr, 0, lim), width, parts[0].color)
+			default:
+				// Apart by the width of the round ends, and a little: less
+				// where there are many, which would else be mostly gaps.
 				gap := float64(width+5) / float64(rr)
-				turn := 2 * math.Pi * share
-				// Drawing in, the ring sweeps round from twelve o'clock.
-				lim := 2 * math.Pi * t
-				switch {
-				case direct == 0 && lim > 0:
-					p.StrokePath(arcPath(cx, cy, rr, 0, lim), width, l.proxy)
-				case proxy == 0 && lim > 0:
-					p.StrokePath(arcPath(cx, cy, rr, 0, lim), width, l.direct)
-				default:
-					a0, a1 := gap/2, min(max(turn-gap/2, gap/2+0.001), lim)
-					if a1 > a0 {
-						p.StrokePath(arcPath(cx, cy, rr, a0, a1), width+12, l.proxyHi.Alpha(l.halo+0.02))
-						p.StrokePath(arcPath(cx, cy, rr, a0, a1), width, l.proxy)
+				if len(parts) > 3 {
+					gap = float64(width+2.5) / float64(rr)
+				}
+				free := 2*math.Pi - gap*float64(len(parts))
+				at := gap / 2
+				for _, part := range parts {
+					a0 := at
+					a1 := a0 + free*float64(part.bytes)/float64(whole)
+					at = a1 + gap
+					// The smallest is a dot of its color, never nothing.
+					a1 = min(max(a1, a0+0.001), lim)
+					if a1 <= a0 {
+						continue
 					}
-					if b0, b1 := turn+gap/2, min(2*math.Pi-gap/2, lim); b1 > b0 {
-						p.StrokePath(arcPath(cx, cy, rr, b0, b1), width, l.direct)
+					// What was proxied glows, each node in its own light.
+					if !part.direct {
+						p.StrokePath(arcPath(cx, cy, rr, a0, a1), width+12, part.hi.Alpha(l.halo+0.02))
 					}
+					p.StrokePath(arcPath(cx, cy, rr, a0, a1), width, part.color)
 				}
 			}
-			value := ui.Span{Text: percent(share), Size: 24, Weight: 650, Color: l.ink, Features: "tnum"}
+			value := ui.Span{Text: percent(share), Size: 24, Weight: figureWeight, Color: l.ink, Features: "tnum"}
 			w, h := p.MeasureText(0, value)
 			p.RichText(cx-w/2, cy-h/2-7, 0, value)
 			name := ui.Span{Text: "代理", Size: 11, Color: l.mute}
@@ -448,18 +512,22 @@ func (a *app) ringCard(c *ui.Context) {
 			p.RichText(cx-w2/2, cy+h/2-5, 0, name)
 		})
 		ui.Column(c).Gap(2).Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				dot(c, l.proxy)
-				note(c, "代理").FontSize(11)
-				ui.Spacer(c)
-				num(c, formatBytes(proxy)).FontSize(11).TextColor(l.mute)
-			})
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				dot(c, l.direct)
-				note(c, "直连").FontSize(11)
-				ui.Spacer(c)
-				num(c, formatBytes(direct)).FontSize(11).TextColor(l.mute)
-			})
+			if len(parts) == 0 {
+				note(c, "这段时间没有流量").FontSize(11)
+				return
+			}
+			for i, part := range exitLegend(l, parts, ringLegend) {
+				value := formatBytes(part.bytes)
+				ui.Row(c.Key(i)).Gap(6).AlignItems(ui.Center).Label("出口 " + part.name + " " + value).Children(func() {
+					dot(c, part.color)
+					name := ui.Text(c, part.name).FontSize(11).SingleLine().TruncateMiddle().Grow(1).Basis(0).MinWidth(0)
+					// A node is named in ink; the kinds, as before, quieter.
+					if part.direct || part.nodes > 0 {
+						name.TextColor(l.mute)
+					}
+					num(c, value).FontSize(11).TextColor(l.mute)
+				})
+			}
 		})
 	})
 }
@@ -565,8 +633,13 @@ func (a *app) clockCard(c *ui.Context) {
 				if k := stagger(t, h, 24, 0.5); k < 1 {
 					rp, rt = r0+(rp-r0)*k, r0+(rt-r0)*k
 				}
-				dim := float32(1)
-				if hover >= 0 && h != hover {
+				// Clear glass of the colors, as the tiles and the bands are;
+				// the hour under the pointer whole, the others faint.
+				dim := float32(0.86)
+				switch {
+				case h == hover:
+					dim = 1
+				case hover >= 0:
 					dim = 0.4
 				}
 				if v[0] > 0 {
@@ -599,7 +672,7 @@ func (a *app) clockCard(c *ui.Context) {
 				p.RichText(x-w/2, y-th/2, 0, span)
 			}
 			v, u := splitBytes(all)
-			value := ui.Span{Text: v, Size: 17, Weight: 650, Color: l.ink, Features: "tnum"}
+			value := ui.Span{Text: v, Size: 17, Weight: 600, Color: l.ink, Features: "tnum"}
 			w, h := p.MeasureText(0, value)
 			p.RichText(cx-w/2, cy-h+2, 0, value)
 			sub := ui.Span{Text: u + " " + day, Size: 10, Color: l.mute}
@@ -666,7 +739,10 @@ func (a *app) clockColumns(c *ui.Context, top, all int64, day string) {
 			}
 			ph := hgt * float32(v[0]) / float32(v[0]+v[1])
 			alpha := float32(0.86)
-			if hover >= 0 && h != hover {
+			switch {
+			case h == hover:
+				alpha = 1
+			case hover >= 0:
 				alpha = 0.4
 			}
 			// One column, rounded at the top, its two parts inside.
@@ -706,7 +782,7 @@ func (a *app) clockColumns(c *ui.Context, top, all int64, day string) {
 // ---- Where it went ----
 
 // domainsCard is the domains of the period: as a treemap, each as large as
-// its traffic in the color of how most of it left, which shows the shares;
+// its traffic in the color of the node it left by, which shows the shares;
 // or as a list, where every name reads, however small its share. A click
 // ranks a domain's hosts, and one on the rest ranks all the domains.
 func (a *app) domainsCard(c *ui.Context) {
@@ -754,7 +830,7 @@ func (a *app) domainsCard(c *ui.Context) {
 				if i == listDomains || d.Bytes() <= 0 {
 					break
 				}
-				lines = append(lines, line{name: displayName(store.DimDomain, d.Name), key: d.Name, bytes: d.Bytes(), color: l.kindColor(proxiedMostly(d))})
+				lines = append(lines, line{name: displayName(store.DimDomain, d.Name), key: d.Name, bytes: d.Bytes(), color: a.rowColor(l, d)})
 				other -= d.Bytes()
 			}
 			if other > 0 {
@@ -763,7 +839,7 @@ func (a *app) domainsCard(c *ui.Context) {
 			t := a.drawn
 			ui.Column(c).Height(232).Children(func() {
 				for i, it := range lines {
-					row := ui.ButtonBase(c.Key(i)).Grow(1).Basis(0).MaxHeight(30).Padding(0, 8).Gap(gapRow).Radius(8).AlignItems(ui.Center).
+					row := ui.ButtonBase(c.Key(i)).Grow(1).Basis(0).MaxHeight(30).Padding(0, 8).Gap(gapRow).Radius(innerRadius).AlignItems(ui.Center).
 						Label(it.name + " " + formatBytes(it.bytes))
 					if row.Hovered() {
 						row.Background(l.hover)
@@ -795,7 +871,7 @@ func (a *app) domainsCard(c *ui.Context) {
 // ---- Who carried it ----
 
 // barList ranks the names of a dimension over the period: each row tinted
-// as far as its share of the first, in the color of how most of it left,
+// as far as its share of the first, in the color of the node most of it left by,
 // with a line of its traffic over the period. A click ranks what is in
 // it.
 func (a *app) barList(c *ui.Context, title string, icon *ui.SVG, dim store.Dim, rows []store.Row, spark map[string][]int64) {
@@ -817,12 +893,14 @@ func (a *app) barList(c *ui.Context, title string, icon *ui.SVG, dim store.Dim, 
 		t := a.drawn
 		ui.Column(c).Gap(2).Children(func() {
 			for i, r := range rows {
-				color := l.kindColor(proxiedMostly(r))
+				// In the color of the node most of it left by: a node in its
+				// own, a group in that of the node it chose.
+				color := a.rowColor(l, r)
 				share := float32(0)
 				if top > 0 {
 					share = float32(r.Bytes()) / float32(top)
 				}
-				row := ui.ButtonBase(c.Key(i)).Height(46).Padding(0, 10).Gap(gapRow + 4).Radius(12).AlignItems(ui.Center).
+				row := ui.ButtonBase(c.Key(i)).Height(46).Padding(0, 10).Gap(gapRow + 4).Radius(innerRadius).AlignItems(ui.Center).
 					Label(displayName(dim, r.Name) + " " + formatBytes(r.Bytes()))
 				if row.Hovered() {
 					row.Background(l.hover)
@@ -832,7 +910,13 @@ func (a *app) barList(c *ui.Context, title string, icon *ui.SVG, dim store.Dim, 
 				}
 				row.Children(func() {
 					ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(6).Children(func() {
-						ui.Text(c, displayName(dim, r.Name)).FontSize(13).FontWeight(500).SingleLine()
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							// A group's own icon, in the color of how it left.
+							if icon := groupIcon(dim, r.Name); icon != nil {
+								ui.Icon(c, icon).Size(14, 14).TextColor(color)
+							}
+							ui.Text(c, displayName(dim, r.Name)).FontSize(13).FontWeight(500).SingleLine().Shrink(1).MinWidth(0)
+						})
 						shareBar(c, share*stagger(t, i, len(rows), 0.3), color)
 					})
 					sparkline(c, spark[r.Name], color, t).Size(60, 22)

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"flowtally/internal/kernel"
-	"flowtally/internal/store"
+	"flowtrace/internal/kernel"
+	"flowtrace/internal/store"
 )
 
 // fake is a kernel a test drives.
@@ -169,7 +169,7 @@ func TestCollectsAndSurvivesARestartOfTheKernel(t *testing.T) {
 	h := start(t, f)
 	f.await(t, func() bool { return f.reads > 0 })
 
-	// What it carried before FlowTally looked is not counted.
+	// What it carried before FlowTrace looked is not counted.
 	if got := h.total(t); got.Bytes() != 0 {
 		t.Fatalf("booked %+v before anything moved", got)
 	}
@@ -192,7 +192,7 @@ func TestCollectsAndSurvivesARestartOfTheKernel(t *testing.T) {
 	}
 }
 
-// A kernel that starts while FlowTally waits for it is counted from its
+// A kernel that starts while FlowTrace waits for it is counted from its
 // first byte.
 func TestKernelThatStartsLaterIsCountedInFull(t *testing.T) {
 	h := start(t)

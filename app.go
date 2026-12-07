@@ -9,8 +9,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"flowtally/internal/collector"
-	"flowtally/internal/store"
+	"flowtrace/internal/collector"
+	"flowtrace/internal/store"
+	"flowtrace/internal/tally"
 )
 
 // The pages of the window, by the IDs of their sidebar items.
@@ -103,6 +104,9 @@ type app struct {
 	openAtLogin    func() bool
 	setOpenAtLogin func(bool) error
 	openFolder     func(path string)
+	// applyAppearance has the system draw the app light, dark or as it is
+	// itself: the window's buttons, the menus.
+	applyAppearance func(appearance int)
 
 	page    string
 	shown   string // the page the view last built
@@ -139,6 +143,8 @@ type app struct {
 	inView    []string
 	inViewKey string
 	lining    bool
+	// mapExp holds an in-place expanded tile of the ranking treemap.
+	mapExp mapExpand
 
 	// The forms things show in, and what of them the store keeps.
 	form      forms
@@ -152,6 +158,10 @@ type app struct {
 	process            bool
 	login              bool
 
+	// appearance is whether the window is light, dark or as the system is,
+	// and appearanceKept what of it the store keeps.
+	appearance, appearanceKept int
+
 	// Motion: calm is the user's asking for less of it here, kept in the
 	// store; drawn is how far the page's charts have drawn themselves in,
 	// from 0 to 1, in this frame, and drawnKey the question of the data
@@ -164,6 +174,21 @@ type app struct {
 	// headings above a chart say: the chart is built after them.
 	hot    map[string]int
 	hotDay time.Time
+	// hued is the names the ranking's lines are drawn together of, by their
+	// places among the colors: a name keeps its place, and with it its color,
+	// while it is among them.
+	hued []string
+	// huedColors are the colors of those names, by their places: the hues,
+	// or where the names are nodes, the nodes' own.
+	huedColors []ui.Color
+
+	// nodeSlots are the proxy nodes that have a color of their own, by
+	// their places among the colors (nodes.go); slotsKept is what of them
+	// the store keeps, and slotsRead when the nodes that carry most were
+	// last asked for.
+	nodeSlots nodeSlots
+	slotsKept string
+	slotsRead time.Time
 
 	// Loading.
 	want     string // the question the view asks for now
@@ -186,6 +211,10 @@ type data struct {
 	sources  []string // the keys of the sources with traffic or a status
 	first    time.Time
 	hasFirst bool
+	// active is the proxy nodes with traffic lately, the most first, when
+	// they were read with this answer (hasActive): who the colors go to.
+	active    []string
+	hasActive bool
 
 	ov   overviewData
 	hist historyData
@@ -197,11 +226,15 @@ type data struct {
 	rows   []store.Row
 	cut    bool               // there are more rows than were read
 	spark  map[string][]int64 // the traffic of rows over the range, step by step
-	by     store.Dim
+	by         store.Dim
+	rankFilter store.Filter
 	// What the lines are of: the traffic chosen, from lineFrom on, by the
 	// hour or by the day.
 	lineFilter store.Filter
 	lineHourly bool
+	// lineAll is what all the names carried together at each step of the
+	// lines: what the first of them leave to the rest.
+	lineAll []int64
 
 	// Settings.
 	manual []collector.Manual
@@ -236,6 +269,9 @@ type overviewData struct {
 
 	nodes, groups         []store.Row
 	nodeSpark, groupSpark map[string][]int64
+	// exits is what each proxy node carried of the period through a proxy:
+	// the arcs of the ring.
+	exits map[string]int64
 }
 
 // historyData is a year of days, and the months.
@@ -262,8 +298,13 @@ func newApp(st *store.Store, col backend, path string) *app {
 		sort:   ui.SortOrder{Column: colTotal, Descending: true},
 		update: func(fn func()) { fn() },
 	}
+	kept, _ := st.Setting(appearanceSetting)
+	a.appearance = appearanceOf(kept)
+	a.appearanceKept = a.appearance
 	a.formSaved, _ = st.Setting(formSetting)
 	a.form = formsOf(a.formSaved)
+	a.slotsKept, _ = st.Setting(nodeSlotsSetting)
+	a.nodeSlots = slotsOf(a.slotsKept)
 	return a
 }
 
@@ -376,12 +417,19 @@ func (a *app) ask(refresh bool) {
 	}
 	a.loading, a.asked, a.again = true, q, false
 	req := a.request()
+	if now := a.now(); a.slotsDue(now) {
+		req.slots, a.slotsRead = true, now
+	}
 	answer := func() {
 		start := time.Now()
 		d := req.run()
 		cost := time.Since(start)
 		a.update(func() {
 			a.loading, a.answered, a.cost = false, time.Now(), cost
+			// The colors of the nodes first: the answer is drawn in them.
+			if d.hasActive {
+				a.syncNodeSlots(d.active)
+			}
 			if d.key == a.want || a.data.key == "" {
 				keepSelection := a.data.key == d.key
 				a.data = d
@@ -420,6 +468,7 @@ type request struct {
 	sources []string
 	pair    flowPair
 	lines   []string // rows to read the lines of, besides the first
+	slots   bool     // read the proxy nodes that carry most as well
 }
 
 func (a *app) request() request {
@@ -465,6 +514,9 @@ func (r request) run() data {
 	d.sources = known
 	d.first, d.hasFirst, err = r.st.Span()
 	note(err)
+	if r.slots {
+		d.active, d.hasActive = r.activeNodes(note), true
+	}
 
 	switch r.page {
 	case pageOverview:
@@ -493,6 +545,7 @@ func (r request) run() data {
 			where[s.Dim] = s.Name
 		}
 		f := store.Filter{From: from, To: to, Where: where}
+		d.rankFilter = f
 		d.totals, err = r.st.Totals(f)
 		note(err)
 		points, err := r.st.Series(f, hourly)
@@ -510,8 +563,14 @@ func (r request) run() data {
 		// they come into view.
 		if !hourly && to.Sub(from) > 31*24*time.Hour {
 			f.From = to.AddDate(0, 0, -31)
+			points, err = r.st.Series(f, hourly)
+			note(err)
 		}
 		d.lineFilter, d.lineHourly = f, hourly
+		d.lineAll = make([]int64, len(points))
+		for i, p := range points {
+			d.lineAll[i] = p.Proxy.Bytes() + p.Direct.Bytes() + p.Reject.Bytes()
+		}
 		names := make([]string, 0, sparkRows+len(r.lines))
 		listed := map[string]bool{}
 		for i, row := range d.rows {
@@ -529,6 +588,24 @@ func (r request) run() data {
 		note(err)
 	}
 	return d
+}
+
+// activeNodes is the proxy nodes that carried traffic in the last
+// slotsDays days, the most first: who the colors of the nodes go to. It is
+// of one span whatever the page shows, so that a node has one color on
+// every page and over every range.
+func (r request) activeNodes(note func(error)) []string {
+	today := midnight(r.now)
+	rows, err := r.st.Top(store.Filter{From: today.AddDate(0, 0, 1-slotsDays), To: today.AddDate(0, 0, 1),
+		Kinds: []tally.Kind{tally.Proxy}}, store.DimNode, 0)
+	note(err)
+	names := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if row.Name != "" && row.Bytes() > 0 {
+			names = append(names, row.Name)
+		}
+	}
+	return names
 }
 
 // rankLimit is how many rows of the ranking are read at the most: far more
@@ -701,10 +778,18 @@ func (r request) overview(note func(error)) overviewData {
 		return m
 	}
 	ov.domainSpark = spark(store.DimDomain, ov.domains[:min(len(ov.domains), sparkDomains)])
-	ov.nodes, err = r.st.Top(f, store.DimNode, 5)
+	// All the nodes, for the ring; the first of them are listed.
+	nodes, err := r.st.Top(f, store.DimNode, 0)
 	note(err)
+	ov.exits = map[string]int64{}
+	for _, row := range nodes {
+		if row.Proxied > 0 {
+			ov.exits[row.Name] += row.Proxied
+		}
+	}
+	ov.nodes = nodes[:min(len(nodes), listNodes)]
 	ov.nodeSpark = spark(store.DimNode, ov.nodes)
-	ov.groups, err = r.st.Top(f, store.DimGroup, 5)
+	ov.groups, err = r.st.Top(f, store.DimGroup, listNodes)
 	note(err)
 	ov.groupSpark = spark(store.DimGroup, ov.groups)
 	return ov
@@ -719,6 +804,8 @@ const (
 	// sparkDomains is how many have the line of their traffic read: the
 	// treemap's largest tiles show it.
 	sparkDomains = 6
+	// listNodes is how many nodes, and how many groups, the overview lists.
+	listNodes = 5
 )
 
 // The history shows up to 53 weeks, and the 12 months.
@@ -779,8 +866,10 @@ func (a *app) listed() *listing {
 	*li = listing{made: true, src: d.rows, by: d.by, query: query, sort: a.sort, found: d.rows}
 	if query != "" {
 		li.found = nil
+		// The name as it shows, and as the kernel has it: a group is found by
+		// its emoji too.
 		for _, r := range d.rows {
-			if strings.Contains(strings.ToLower(displayName(d.by, r.Name)), query) {
+			if strings.Contains(strings.ToLower(displayName(d.by, r.Name)), query) || strings.Contains(strings.ToLower(r.Name), query) {
 				li.found = append(li.found, r)
 			}
 		}
@@ -789,17 +878,18 @@ func (a *app) listed() *listing {
 		li.total = sum(li.total, r.Amount)
 		li.proxied += r.Proxied
 	}
-	li.sorted = sortRows(li.found, a.sort)
+	li.sorted = sortRows(d.by, li.found, a.sort)
 	return li
 }
 
-// sortRows returns rows in the order the table's header asks for.
-func sortRows(from []store.Row, order ui.SortOrder) []store.Row {
+// sortRows returns rows of the dimension by in the order the table's header
+// asks for: names by how they show.
+func sortRows(by store.Dim, from []store.Row, order ui.SortOrder) []store.Row {
 	rows := append([]store.Row(nil), from...)
 	less := func(i, j int) bool { return rows[i].Bytes() > rows[j].Bytes() }
 	switch order.Column {
 	case colName:
-		less = func(i, j int) bool { return rows[i].Name < rows[j].Name }
+		less = func(i, j int) bool { return displayName(by, rows[i].Name) < displayName(by, rows[j].Name) }
 	case colUp:
 		less = func(i, j int) bool { return rows[i].Upload > rows[j].Upload }
 	case colDown:
@@ -824,21 +914,54 @@ func sortRows(from []store.Row, order ui.SortOrder) []store.Row {
 
 // open looks into a name of the dimension listed.
 func (a *app) open(name string) {
+	a.mapExp.clear()
 	a.steps = append(a.steps, step{Dim: a.by(), Name: name})
 	a.byIndex, a.selected, a.query = 0, -1, ""
+}
+
+// openSub looks into a child inside an expanded treemap tile: first the
+// parent of the current dimension, then the child of subDim.
+func (a *app) openSub(parent string, subDim store.Dim, child string) {
+	a.mapExp.clear()
+	a.steps = append(a.steps, step{Dim: a.by(), Name: parent}, step{Dim: subDim, Name: child})
+	a.byIndex, a.selected, a.query = 0, -1, ""
+}
+
+// nextDrillDim is the first dimension available once a name of the current
+// dimension is chosen.
+func (a *app) nextDrillDim() (store.Dim, bool) {
+	cur := a.by()
+	for _, d := range drillDims {
+		taken := d == cur || (cur == store.DimHost && d == store.DimDomain)
+		for _, s := range a.steps {
+			if s.Dim == d || (s.Dim == store.DimHost && d == store.DimDomain) {
+				taken = true
+			}
+		}
+		if !taken {
+			return d, true
+		}
+	}
+	return 0, false
 }
 
 // back returns to the n first choices.
 func (a *app) back(n int) {
 	if n < len(a.steps) {
+		a.mapExp.clear()
 		a.steps = a.steps[:n]
 		a.byIndex, a.selected, a.query = 0, -1, ""
 	}
 }
 
 // displayName is how a name of a dimension shows: what the kernel calls
-// it, or what it means when the kernel has no name for it.
+// it, a group without the emoji it starts with (its icon shows instead), or
+// what it means when the kernel has no name for it.
 func displayName(d store.Dim, name string) string {
+	if name != "" && d == store.DimGroup {
+		_, label := groupBadge(name)
+		return label
+	}
 	if name != "" {
 		return name
 	}
@@ -865,5 +988,11 @@ func kindOf(r store.Row) string {
 }
 
 // proxiedMostly is whether most of a row's traffic went through a proxy:
-// the color it shows in.
+// the node it shows in the color of is then a proxy node.
 func proxiedMostly(r store.Row) bool { return 2*r.Proxied >= r.Bytes() && r.Proxied > 0 }
+
+// rowColor is the color a row shows in: that of the node most of its
+// traffic left by.
+func (a *app) rowColor(l *look, r store.Row) ui.Color {
+	return a.nodeColor(l, r.Node, proxiedMostly(r))
+}
