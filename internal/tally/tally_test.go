@@ -178,6 +178,36 @@ func TestKinds(t *testing.T) {
 	}
 }
 
+// The outbounds sing-box's profiles name direct and block are told apart
+// before the kernel has listed its outbounds, and after a list that does
+// not name them.
+func TestKindsOfSingBoxOutbounds(t *testing.T) {
+	want := map[string]Kind{"direct": Direct, "DIRECT": Direct, "block": Reject, "reject": Reject,
+		"REJECT": Reject, "REJECT-DROP": Reject, "Direct": Proxy, "hk-01": Proxy}
+	check := func(tr *Tracker) {
+		t.Helper()
+		l := Ledger{}
+		tr.Apply(snap(0, 0), hour0, l)
+		var conns []kernel.Conn
+		for node := range want {
+			conns = append(conns, kernel.Conn{ID: node, Upload: 1, Node: node, Group: "PROXY"})
+		}
+		tr.Apply(snap(int64(len(conns)), 0, conns...), hour0, l)
+		if len(l) != len(want) {
+			t.Errorf("%d counts for %d nodes: %v", len(l), len(want), l)
+		}
+		for k := range l {
+			if want[k.Node] != k.Kind {
+				t.Errorf("%s is kind %d, want %d", k.Node, k.Kind, want[k.Node])
+			}
+		}
+	}
+	check(NewTracker())
+	listed := NewTracker()
+	listed.SetOutbounds([]string{"wan"}, nil)
+	check(listed)
+}
+
 // The process is looked up as a connection opens, but a kernel may report
 // it a snapshot late.
 func TestProcessLearnedLater(t *testing.T) {

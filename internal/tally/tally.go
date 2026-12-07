@@ -129,10 +129,11 @@ func NewTracker() *Tracker {
 }
 
 // SetOutbounds tells which nodes leave without a proxy and which drop
-// traffic. mihomo's built-in ones are always known.
+// traffic. mihomo's built-in ones are always known, and the names
+// sing-box's have by custom.
 func (t *Tracker) SetOutbounds(direct, reject []string) {
-	t.direct = map[string]bool{"DIRECT": true}
-	t.reject = map[string]bool{"REJECT": true, "REJECT-DROP": true}
+	t.direct = map[string]bool{"DIRECT": true, "direct": true}
+	t.reject = map[string]bool{"REJECT": true, "REJECT-DROP": true, "block": true, "reject": true}
 	for _, n := range direct {
 		t.direct[n] = true
 	}
