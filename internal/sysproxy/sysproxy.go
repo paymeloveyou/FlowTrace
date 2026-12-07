@@ -58,6 +58,13 @@ type State struct {
 	OwnerProcess string
 	// TUNs are the virtual adapters of proxy kernels that are up, by name.
 	TUNs []string
+	// AuthAddr is a local loopback controller address owned by OwnerPID that
+	// answered 401/403 (requires a secret) and therefore could not be opened
+	// automatically, together with the inferred kernel ("mihomo" or
+	// "sing-box"). Detect does not look for it: whoever reads the kernels
+	// does, as it knows which controllers are read already.
+	AuthAddr   string
+	AuthKernel string
 }
 
 // stateOf is the State of the system's settings, as they are read: whether

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -79,6 +80,9 @@ type Options struct {
 	// Proxy reads how this computer sends its traffic to a proxy:
 	// sysproxy.Detect when not set.
 	Proxy func() sysproxy.State
+	// Listeners lists the loopback addresses a process listens on, each as
+	// 127.0.0.1:port: sysproxy.ProcessListeners when not set.
+	Listeners func(pid uint32) []string
 }
 
 // DiscoverLocal lists the controllers of every kernel found on this
@@ -228,6 +232,12 @@ type Collector struct {
 	scanned bool // the local controllers have been listed once
 	live    liveRing
 
+	// auth is what the ports of the program the system proxy points to
+	// answered when asked whether they are an API that wants a secret, and
+	// when. It is read and written while the sources are looked at, by Run's
+	// goroutine alone.
+	auth map[authPort]authAnswer
+
 	rescan chan struct{}
 	wg     sync.WaitGroup
 }
@@ -245,6 +255,9 @@ type worker struct {
 	kick    chan struct{}
 	fresh   bool    // its kernel appeared while FlowTrace was watching
 	pulses  []pulse // what it carried lately, read by read, for Flows
+	// subs is what the kernel's proxy providers last reported of their
+	// subscriptions' quotas, when the kernel reports such.
+	subs []kernel.SubscriptionInfo
 }
 
 // New makes a collector over a store. Run starts it.
@@ -275,6 +288,9 @@ func New(opt Options) (*Collector, error) {
 	}
 	if opt.Proxy == nil {
 		opt.Proxy = sysproxy.Detect
+	}
+	if opt.Listeners == nil {
+		opt.Listeners = sysproxy.ProcessListeners
 	}
 	c := &Collector{
 		opt:     opt,
@@ -337,6 +353,7 @@ func (c *Collector) Run(ctx context.Context) {
 func (c *Collector) sync(ctx context.Context) {
 	proxy := c.opt.Proxy()
 	local := c.local(proxy)
+	proxy.AuthAddr, proxy.AuthKernel = c.authHint(ctx, proxy)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.proxy = proxy
@@ -468,6 +485,8 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 		w.status.Connected, w.status.Open, w.status.UpRate, w.status.DownRate = false, 0, 0, 0
 		w.status.Err = err.Error()
 		w.pulses = nil
+		// What its providers reported is asked for again once it is back.
+		w.subs = nil
 		c.mu.Unlock()
 		src.Close()
 	}
@@ -503,9 +522,12 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 		}
 
 		// The outbounds change when the user changes profile, and the mode
-		// goes back to the profile's when the kernel reloads.
+		// goes back to the profile's when the kernel reloads. What is left
+		// of a subscription changes as the kernel asks its provider anew,
+		// every few hours.
 		if tick%1200 == 0 {
 			c.outbounds(ctx, w, src)
+			c.subscriptions(ctx, w, src)
 		}
 		if tick%60 == 0 {
 			c.processMode(ctx, w, src)
@@ -586,6 +608,25 @@ func (c *Collector) outbounds(ctx context.Context, w *worker, src kernel.Source)
 	}
 	c.mu.Lock()
 	w.tracker.SetOutbounds(direct, reject)
+	c.mu.Unlock()
+}
+
+// subscriptions reads what the kernel's proxy providers report of their
+// subscriptions' quotas, from a kernel that reports such. One that cannot
+// be asked now leaves what it reported before.
+func (c *Collector) subscriptions(ctx context.Context, w *worker, src kernel.Source) {
+	sr, ok := src.(kernel.SubscriptionReader)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	subs, err := sr.Subscriptions(ctx)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	w.subs = subs
 	c.mu.Unlock()
 }
 
@@ -759,6 +800,35 @@ func (c *Collector) Proxy() sysproxy.State {
 	p := c.proxy
 	p.TUNs = append([]string(nil), p.TUNs...)
 	return p
+}
+
+// Subscriptions is what the proxy providers of the kernels connected report
+// of their subscriptions' quotas, in the order of the providers' names. A
+// provider two sources of one kernel report is there once.
+func (c *Collector) Subscriptions() []kernel.SubscriptionInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []kernel.SubscriptionInfo
+	for _, w := range c.workers {
+		if w.status.Connected {
+			out = append(out, w.subs...)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		switch {
+		case a.Provider != b.Provider:
+			return a.Provider < b.Provider
+		case a.Total != b.Total:
+			return a.Total > b.Total
+		case a.Upload+a.Download != b.Upload+b.Download:
+			return a.Upload+a.Download > b.Upload+b.Download
+		case a.Download != b.Download:
+			return a.Download > b.Download
+		}
+		return a.Expire > b.Expire
+	})
+	return slices.Compact(out)
 }
 
 // Manual lists the controllers added by hand.
