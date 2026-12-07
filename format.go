@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"flowtrace/internal/collector"
 	"flowtrace/internal/store"
 )
 
@@ -160,20 +161,38 @@ func sum(a, b store.Amount) store.Amount {
 
 // sourceLabel is what the interface calls a source, from its key: the
 // client that owns a pipe (pipe:Sparkle\mihomo is Sparkle), or the address
-// of a controller added by hand.
+// of a controller, after its kernel when that is sing-box: a mihomo at the
+// same address is another source.
 func sourceLabel(key string) string {
 	kind, rest, ok := strings.Cut(key, ":")
 	if !ok {
 		return key
 	}
-	if kind == "pipe" {
+	switch kind {
+	case "pipe":
 		for _, part := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
-			if !strings.EqualFold(part, "mihomo") {
+			if !strings.EqualFold(part, "mihomo") && !strings.EqualFold(part, "sing-box") && !strings.EqualFold(part, "singbox") {
 				return part
 			}
 		}
+	case "singbox":
+		return collector.KernelSingBox + " " + rest
 	}
 	return rest
+}
+
+// kernelVersion is the kernel of a source and its version: mihomo
+// v1.19.34, sing-box v1.14.8. Before the kernel has answered it is the
+// kernel alone, which tells the two at one address apart. A source that
+// names no kernel is a mihomo once it has answered, and nothing before.
+func kernelVersion(s collector.Status) string {
+	switch {
+	case s.Version == "":
+		return s.Kernel
+	case s.Kernel == "":
+		return collector.KernelMihomo + " " + s.Version
+	}
+	return s.Kernel + " " + s.Version
 }
 
 // splitBytes is formatBytes as a number and its unit apart, to set the

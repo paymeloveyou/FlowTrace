@@ -1,6 +1,6 @@
 // FlowTrace keeps a ledger of what the proxy kernels on this computer
-// carry: it sits in the notification area, reads every mihomo kernel it
-// finds twice a second, and shows the traffic by category, node,
+// carry: it sits in the notification area, reads every mihomo and sing-box
+// kernel it finds twice a second, and shows the traffic by category, node,
 // domain and process in a window that opens from its icon.
 package main
 
@@ -19,7 +19,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"flowtrace/internal/collector"
-	"flowtrace/internal/mihomo"
 	"flowtrace/internal/store"
 )
 
@@ -299,6 +298,3 @@ func (s *shell) tooltips() {
 		time.Sleep(5 * time.Second)
 	}
 }
-
-// manualKey is the key of the source a controller added by hand makes.
-func manualKey(m collector.Manual) string { return mihomo.NewTCP(m.Addr, "").Key() }
