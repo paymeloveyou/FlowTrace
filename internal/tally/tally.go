@@ -129,11 +129,11 @@ func NewTracker() *Tracker {
 }
 
 // SetOutbounds tells which nodes leave without a proxy and which drop
-// traffic. mihomo's built-in ones are always known, and the names
-// sing-box's have by custom.
+// traffic. mihomo's built-in ones are always known, the names sing-box's
+// have by custom, and those of v2ray's and Xray's protocols for them.
 func (t *Tracker) SetOutbounds(direct, reject []string) {
-	t.direct = map[string]bool{"DIRECT": true, "direct": true}
-	t.reject = map[string]bool{"REJECT": true, "REJECT-DROP": true, "block": true, "reject": true}
+	t.direct = map[string]bool{"DIRECT": true, "direct": true, "freedom": true}
+	t.reject = map[string]bool{"REJECT": true, "REJECT-DROP": true, "block": true, "reject": true, "blackhole": true}
 	for _, n := range direct {
 		t.direct[n] = true
 	}
@@ -206,7 +206,11 @@ func (t *Tracker) apply(s *kernel.Snapshot, hour int64, fade float64, l Ledger) 
 		if c == nil {
 			c = &conn{dims: t.dims(k)}
 			t.conns[k.ID] = c
-			up, down, opened = k.Upload, k.Download, 1
+			up, down = k.Upload, k.Download
+			// A counter of an outbound is no connection that opened.
+			if !s.Aggregate {
+				opened = 1
+			}
 		} else {
 			// A count never goes down. One that did is taken as it stands,
 			// booking nothing.

@@ -41,6 +41,28 @@ func Discover() []string {
 	return found
 }
 
+// DiscoverPIDs lists the controllers the processes given serve on a
+// loopback port without a secret, whatever their names, each as "tcp:" and
+// its address: the program the system proxy points to may be a sing-box
+// under another name. Those Discover finds by their names are left to it.
+func DiscoverPIDs(pids map[uint32]bool) []string {
+	if len(pids) == 0 {
+		return nil
+	}
+	known := processes()
+	rest := map[uint32]bool{}
+	for pid := range pids {
+		if !known[pid] {
+			rest[pid] = true
+		}
+	}
+	var found []string
+	for _, addr := range given.controllers(rest) {
+		found = append(found, "tcp:"+addr)
+	}
+	return found
+}
+
 func looksLikeSingBox(name string) bool {
 	n := strings.ToLower(name)
 	return strings.Contains(n, "sing-box") || strings.Contains(n, "singbox")
@@ -151,32 +173,41 @@ const (
 	probeAgain = time.Minute
 )
 
-// probed is what the ports of the sing-box processes turned out to be, and
-// when they were asked. A port is asked once while its process listens on
-// it, and now and then while it does not answer as the API: Discover runs
+// probes is what the ports of some processes turned out to be, and when
+// they were asked. A port is asked once while its process listens on it,
+// and now and then while it does not answer as the API: Discover runs
 // every few seconds, and a request for /version every time would fill the
 // log of a proxy port with errors.
-var probed struct {
+type probes struct {
 	sync.Mutex
 	api map[listener]bool
 	at  map[listener]time.Time
 }
 
+// named remembers the ports of the processes found by their names, and
+// given those of the processes DiscoverPIDs was told of: each forgets the
+// ports it is not asked about again, so they do not share one memory.
+var named, given probes
+
+// controllers is the loopback addresses at which the processes named after
+// sing-box serve its API without a secret.
+func controllers(pids map[uint32]bool) []string { return named.controllers(pids) }
+
 // controllers is the loopback addresses at which the processes serve
 // sing-box's API without a secret. Without such a process it opens nothing.
-func controllers(pids map[uint32]bool) []string {
-	probed.Lock()
-	defer probed.Unlock()
+func (p *probes) controllers(pids map[uint32]bool) []string {
+	p.Lock()
+	defer p.Unlock()
 	api, at := map[listener]bool{}, map[listener]time.Time{}
-	defer func() { probed.api, probed.at = api, at }()
+	defer func() { p.api, p.at = api, at }()
 	if len(pids) == 0 {
 		return nil
 	}
 	now := time.Now()
 	var ask []listener
 	for _, l := range listening(pids) {
-		if when, ok := probed.at[l]; ok && (probed.api[l] || now.Sub(when) < probeAgain) {
-			api[l], at[l] = probed.api[l], when
+		if when, ok := p.at[l]; ok && (p.api[l] || now.Sub(when) < probeAgain) {
+			api[l], at[l] = p.api[l], when
 			continue
 		}
 		if _, asked := at[l]; !asked {

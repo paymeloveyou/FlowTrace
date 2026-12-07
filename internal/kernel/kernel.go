@@ -1,6 +1,6 @@
 // Package kernel describes what FlowTrace needs from a proxy kernel,
-// whichever kernel that is. A kernel adapter (packages mihomo and singbox)
-// turns its own API into these types.
+// whichever kernel that is. A kernel adapter (packages mihomo, singbox and
+// v2ray) turns its own API into these types.
 package kernel
 
 import (
@@ -30,6 +30,9 @@ type Snapshot struct {
 	UploadTotal   int64
 	DownloadTotal int64
 	Conns         []Conn
+	// Aggregate is true when Conns are per-outbound traffic counters
+	// rather than individual open connections (as in v2ray/xray StatsService).
+	Aggregate bool
 }
 
 // Source is a running kernel FlowTrace reads.
