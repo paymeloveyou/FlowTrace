@@ -52,8 +52,22 @@ func testFlows() []collector.Flow {
 }
 
 func (f *fakeBackend) Flush() error               { return nil }
-func (f *fakeBackend) Status() []collector.Status { return f.status }
 func (f *fakeBackend) Manual() []collector.Manual { return f.manual }
+
+// Status is the sources the test says there are, then the controllers
+// added by hand, each connected to a kernel of the kind it was added as.
+func (f *fakeBackend) Status() []collector.Status {
+	out := append([]collector.Status(nil), f.status...)
+	for _, m := range f.manual {
+		s := collector.Status{Key: collector.ManualKey(m), Kernel: collector.KernelMihomo, Version: "v1.19.34", Connected: true}
+		if m.Kernel == collector.KernelSingBox {
+			s.Kernel, s.Version = collector.KernelSingBox, "v1.14.8"
+		}
+		_, s.Name, _ = strings.Cut(s.Key, ":")
+		out = append(out, s)
+	}
+	return out
+}
 
 // Live is five minutes of a download that swells and ebbs, and some
 // uploads, a fifth of it direct.
@@ -386,6 +400,139 @@ func TestProcessesAndSettings(t *testing.T) {
 	if len(back.manual) != 1 || back.manual[0].Addr != "192.168.1.1:9090" || a.newAddr != "" {
 		t.Errorf("manual %+v, field %q", back.manual, a.newAddr)
 	}
+	// It is a mihomo unless said otherwise.
+	if got := collector.ManualKey(back.manual[0]); got != "tcp:192.168.1.1:9090" {
+		t.Errorf("added as %q", got)
+	}
+}
+
+// TestSourcesOfBothKernels is the settings with a mihomo and a sing-box
+// running: each says which it is, and a sing-box is added by hand, told
+// from a mihomo at the same address, and removed.
+func TestSourcesOfBothKernels(t *testing.T) {
+	a, back := newTestApp(t)
+	back.status[0].Kernel = collector.KernelMihomo
+	back.status = append(back.status, collector.Status{
+		Key: "singbox:127.0.0.1:29091", Name: "127.0.0.1:29091", Kernel: collector.KernelSingBox, Local: true,
+		Version: "v1.14.8", Connected: true, Open: 3,
+	})
+	a.page = pageSettings
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	for _, want := range []string{"Sparkle", "mihomo v1.19.34", "127.0.0.1:29091", "sing-box v1.14.8", "内核类型",
+		"本机自动发现，已连接，44 条连接，find-process-mode: strict", "本机自动发现，已连接，3 条连接"} {
+		if _, ok := tt.Find(want); !ok {
+			t.Errorf("no %q among %q", want, tt.Texts())
+		}
+	}
+	for _, wrong := range []string{"mihomo sing-box", "mihomo v1.14.8", "sing-box v1.19.34", "sing-box sing-box"} {
+		if tt.HasText(wrong) {
+			t.Errorf("%q among %q", wrong, tt.Texts())
+		}
+	}
+	// What was found here is not the user's to remove.
+	if hasTextContaining(tt, "移除 ") {
+		t.Errorf("a source found here can be removed: %q", tt.Texts())
+	}
+	snapshot(t, tt, "settings-kernels")
+
+	// At the window's least size, the kernels, the two fields and the button
+	// still stand in one row, the fields wide enough to type an address in.
+	tt.SetSize(860, 600)
+	tt.Frame()
+	row, _ := tt.Find("内核类型")
+	for name, least := range map[string]float32{"内核类型": 100, "控制器地址": 150, "密钥": 150, "添加": 1} {
+		r, ok := tt.Find(name)
+		if !ok || r.W < least || r.X < 0 || r.X+r.W > 860 || r.Y < row.Y || r.Y+r.H > row.Y+row.H {
+			t.Errorf("%s at %+v in a window 860 wide, the row at %+v", name, r, row)
+		}
+	}
+	capture(t, tt, "settings-kernels-narrow")
+	tt.SetSize(1060, 740)
+	tt.Frame()
+
+	add := func(kernel, addr, secret string) {
+		t.Helper()
+		for _, step := range []struct{ click, typed string }{{kernel, ""}, {"控制器地址", addr}, {"密钥", secret}, {"添加", ""}} {
+			if err := tt.Click(step.click); err != nil {
+				t.Fatal(err)
+			}
+			tt.Type(step.typed)
+		}
+		tt.Frame()
+	}
+	// A mihomo until the other kernel is chosen.
+	if a.newKernel != 0 {
+		t.Fatalf("the kernel chosen at first: %d", a.newKernel)
+	}
+	singbox := collector.Manual{Kernel: collector.KernelSingBox, Addr: "192.168.1.2:9090", Secret: "s3cret"}
+	add("sing-box", singbox.Addr, singbox.Secret)
+	if len(back.manual) != 1 || back.manual[0] != singbox {
+		t.Fatalf("manual %+v, want %+v", back.manual, singbox)
+	}
+	// The fields are empty for the next, of the same kernel.
+	if a.newAddr != "" || a.newSecret != "" || a.newKernel != 1 || a.settingsErr != "" {
+		t.Errorf("after adding: address %q, secret %q, kernel %d, error %q", a.newAddr, a.newSecret, a.newKernel, a.settingsErr)
+	}
+	if _, ok := tt.Find("移除 sing-box 192.168.1.2:9090"); !ok {
+		t.Errorf("the source added does not show: %q", tt.Texts())
+	}
+	snapshot(t, tt, "settings-kernels-added")
+
+	// The same kernel at the same address, however written, is the same
+	// source; so is one found here.
+	add("sing-box", "http://192.168.1.2:9090/", "")
+	if len(back.manual) != 1 || !tt.HasText("这个地址已经添加过了。") {
+		t.Errorf("added twice: %+v, %q", back.manual, tt.Texts())
+	}
+	a.newAddr = ""
+	add("sing-box", "127.0.0.1:29091", "")
+	if len(back.manual) != 1 || !hasTextContaining(tt, "已经在本机自动发现") {
+		t.Errorf("added what was found here: %+v, %q", back.manual, tt.Texts())
+	}
+	a.newAddr = ""
+	// A mihomo there is another.
+	mihomo := collector.Manual{Kernel: collector.KernelMihomo, Addr: singbox.Addr}
+	add("mihomo", mihomo.Addr, "")
+	if len(back.manual) != 2 || back.manual[1] != mihomo || a.settingsErr != "" {
+		t.Fatalf("manual %+v, error %q", back.manual, a.settingsErr)
+	}
+	snapshot(t, tt, "settings-kernels-both")
+
+	// The page left and come back to keeps the kernel chosen.
+	a.newKernel = 1
+	a.page = pageOverview
+	tt.Frame()
+	tt.Frame()
+	a.page = pageSettings
+	tt.Frame()
+	tt.Frame()
+	if a.newKernel != 1 {
+		t.Errorf("the kernel chosen after coming back: %d", a.newKernel)
+	}
+
+	// Each of the two rows of that address has a button of its own:
+	// removing the sing-box leaves the mihomo, and removing that leaves
+	// none.
+	for _, step := range []struct {
+		click string
+		left  []collector.Manual
+	}{{"移除 sing-box 192.168.1.2:9090", []collector.Manual{mihomo}}, {"移除 192.168.1.2:9090", nil}} {
+		if err := tt.Click(step.click); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		tt.Frame()
+		if len(back.manual) != len(step.left) || (len(step.left) == 1 && back.manual[0] != step.left[0]) {
+			t.Fatalf("after %s: manual %+v, want %+v", step.click, back.manual, step.left)
+		}
+	}
+	if hasTextContaining(tt, "移除 ") || tt.HasText("192.168.1.2:9090") {
+		t.Errorf("the sources removed still show: %q", tt.Texts())
+	}
+	if !tt.HasText("mihomo v1.19.34") || !tt.HasText("sing-box v1.14.8") {
+		t.Errorf("the sources found here are gone: %q", tt.Texts())
+	}
 }
 
 func TestHistory(t *testing.T) {
@@ -546,11 +693,36 @@ func TestFormat(t *testing.T) {
 			t.Errorf("formatBytes(%d) = %q, want %q", n, got, want)
 		}
 	}
-	if got := sourceLabel(`pipe:Sparkle\mihomo`); got != "Sparkle" {
-		t.Errorf("sourceLabel = %q", got)
+	for key, want := range map[string]string{
+		`pipe:Sparkle\mihomo`:     "Sparkle",
+		`pipe:verge-mihomo`:       "verge-mihomo",
+		`pipe:Hiddify\sing-box`:   "Hiddify",
+		`pipe:singbox/NekoBox`:    "NekoBox",
+		"pipe:sing-box":           "sing-box",
+		"tcp:192.168.1.1:9090":    "192.168.1.1:9090",
+		"singbox:127.0.0.1:29091": "sing-box 127.0.0.1:29091",
+		"elsewhere":               "elsewhere",
+	} {
+		if got := sourceLabel(key); got != want {
+			t.Errorf("sourceLabel(%q) = %q, want %q", key, got, want)
+		}
 	}
-	if got := sourceLabel("tcp:192.168.1.1:9090"); got != "192.168.1.1:9090" {
-		t.Errorf("sourceLabel = %q", got)
+	// A mihomo and a sing-box at one address are two sources, and two names
+	// among the sources to choose from.
+	if sourceLabel("tcp:127.0.0.1:9090") == sourceLabel("singbox:127.0.0.1:9090") {
+		t.Error("the two kernels at one address have one label")
+	}
+	for s, want := range map[collector.Status]string{
+		{Version: "v1.19.34"}: "mihomo v1.19.34",
+		{Kernel: collector.KernelMihomo, Version: "v1.19.34"}: "mihomo v1.19.34",
+		{Kernel: collector.KernelSingBox, Version: "v1.14.8"}: "sing-box v1.14.8",
+		// Before it has answered.
+		{Kernel: collector.KernelSingBox}: "sing-box",
+		{}:                                "",
+	} {
+		if got := kernelVersion(s); got != want {
+			t.Errorf("kernelVersion(%+v) = %q, want %q", s, got, want)
+		}
 	}
 	from, to, hourly := spanOf(rangeLastMonth, testNow, time.Time{}, time.Time{}, time.Time{})
 	if from.Format("2006-01-02") != "2026-11-01" || to.Format("2006-01-02") != "2026-12-01" || hourly {

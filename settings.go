@@ -19,7 +19,7 @@ func (a *app) settings(c *ui.Context) {
 		pageTitle(c, "来源与设置")
 	}, func() {
 		card(c).Children(func() {
-			group(c, "来源", "本机的 mihomo 内核会被自动发现，不需要改动任何客户端的配置。")
+			group(c, "来源", "本机的 mihomo 和 sing-box 内核会被自动发现，不需要改动任何客户端的配置。")
 			if len(d.status) == 0 {
 				ui.Text(c, "还没有发现内核。客户端启动后会自动连接。").FontSize(13).TextColor(l.mute)
 			}
@@ -29,8 +29,9 @@ func (a *app) settings(c *ui.Context) {
 		})
 
 		card(c).Children(func() {
-			group(c, "手动添加", "只开了端口的客户端、路由器或另一台电脑上的 mihomo：填它的外部控制地址和密钥。")
+			group(c, "手动添加", "只开了端口的客户端、设了密钥的本机 sing-box、路由器或另一台电脑上的内核：选择内核类型，填好外部控制地址和密钥。")
 			ui.Row(c).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+				segmented(c, "manual-kernel", &a.newKernel, rowHeight, manualKernels...).Label("内核类型")
 				field(c, ui.TextInput(c.Key("addr"), &a.newAddr).Placeholder("192.168.1.1:9090").Label("控制器地址"))
 				field(c, ui.TextInput(c.Key("secret"), &a.newSecret).Placeholder("密钥（没有就留空）").Label("密钥").Password())
 				if primaryButton(c, "添加", rowHeight).Disabled(strings.TrimSpace(a.newAddr) == "").Clicked() {
@@ -48,8 +49,9 @@ func (a *app) settings(c *ui.Context) {
 				"appearance", &a.appearance, appearanceNames)
 			a.process = a.col.ProcessTracking()
 			option(c, "按进程统计",
-				"开启后，FlowTrace 会在内核运行时把 find-process-mode 设为 always，只对之后新建的连接生效；"+
-					"内核重载配置后会自动再设一次，关闭时恢复原值。不会改动任何配置文件。",
+				"开启后，FlowTrace 会在 mihomo 内核运行时把 find-process-mode 设为 always，只对之后新建的连接生效；"+
+					"内核重载配置后会自动再设一次，关闭时恢复原值。不会改动任何配置文件。"+
+					"sing-box 不能在运行时切换：它自己的配置开启了 route.find_process 就会报告进程，不受这个开关影响。",
 				&a.process, func() { a.col.SetProcessTracking(a.process) })
 			if a.openAtLogin != nil {
 				a.login = a.openAtLogin()
@@ -172,8 +174,8 @@ func (a *app) sourceRow(c *ui.Context, s collector.Status) {
 		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).Children(func() {
 			ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, s.Name).FontSize(13).SingleLine()
-				if s.Version != "" {
-					note(c, "mihomo "+s.Version).FontSize(11).NoWrap()
+				if kernel := kernelVersion(s); kernel != "" {
+					note(c, kernel).FontSize(11).NoWrap()
 				}
 			})
 			detail := state
@@ -186,23 +188,42 @@ func (a *app) sourceRow(c *ui.Context, s collector.Status) {
 			note(c, detail).SingleLine()
 		})
 		if !s.Local {
-			if iconButton(c, iconTrash, "移除 "+s.Name, compact).Clicked() {
+			// By its label, which a sing-box's starts with: a mihomo at the
+			// same address is removed by another button.
+			if iconButton(c, iconTrash, "移除 "+sourceLabel(s.Key), compact).Clicked() {
 				a.removeManual(s.Key)
 			}
 		}
 	})
 }
 
+// manualKernels are the kernels a controller added by hand may be, as the
+// settings offer them.
+var manualKernels = []string{collector.KernelMihomo, collector.KernelSingBox}
+
 func (a *app) addManual() {
-	addr := strings.TrimSpace(a.newAddr)
+	m := collector.Manual{
+		Kernel: manualKernels[min(max(a.newKernel, 0), len(manualKernels)-1)],
+		Addr:   strings.TrimSpace(a.newAddr),
+		Secret: a.newSecret,
+	}
+	// A source is a kernel at an address: the other kernel at the same
+	// address is another, and the address written otherwise is not.
+	key := collector.ManualKey(m)
 	list := a.col.Manual()
-	for _, m := range list {
-		if strings.EqualFold(m.Addr, addr) {
+	for _, have := range list {
+		if strings.EqualFold(collector.ManualKey(have), key) {
 			a.settingsErr = "这个地址已经添加过了。"
 			return
 		}
 	}
-	a.col.SetManual(append(list, collector.Manual{Addr: addr, Secret: a.newSecret}))
+	for _, s := range a.col.Status() {
+		if s.Local && strings.EqualFold(s.Key, key) {
+			a.settingsErr = "这个内核已经在本机自动发现，不需要再添加。"
+			return
+		}
+	}
+	a.col.SetManual(append(list, m))
 	a.newAddr, a.newSecret, a.settingsErr = "", "", ""
 	a.refreshSoon()
 }
@@ -210,7 +231,7 @@ func (a *app) addManual() {
 func (a *app) removeManual(key string) {
 	var kept []collector.Manual
 	for _, m := range a.col.Manual() {
-		if manualKey(m) != key {
+		if collector.ManualKey(m) != key {
 			kept = append(kept, m)
 		}
 	}

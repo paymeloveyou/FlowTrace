@@ -3,6 +3,11 @@
 //
 //	go run ./cmd/flowtrace-collect -db test.db -for 3m
 //
+// It reads the kernels found on this computer, or with -addr the one at an
+// address, of the kind -kernel says, with the secret -secret:
+//
+//	go run ./cmd/flowtrace-collect -kernel sing-box -addr 127.0.0.1:29091 -secret s -for 3m
+//
 // It prints each source's state as it goes and, at the end, what the store
 // holds beside what the kernel's own totals grew by between the first and
 // the last snapshot the collector took: the two must be equal.
@@ -21,7 +26,6 @@ import (
 
 	"flowtrace/internal/collector"
 	"flowtrace/internal/kernel"
-	"flowtrace/internal/mihomo"
 	"flowtrace/internal/store"
 	"flowtrace/internal/tally"
 )
@@ -54,8 +58,18 @@ func (a *audited) Snapshot(ctx context.Context) (*kernel.Snapshot, error) {
 	return s, nil
 }
 
+// Kernel passes on what the source says it is.
+func (a *audited) Kernel() string {
+	if nk, ok := a.Source.(kernel.NamedKernel); ok {
+		return nk.Kernel()
+	}
+	return ""
+}
+
 // ProcessMode and SetProcessMode pass on to the source, so that wrapping it
-// does not hide from the collector that it can look up processes.
+// does not hide from the collector that it can look up processes. A source
+// that cannot, as sing-box, answers with an error, which the collector
+// takes for a kernel that has no mode.
 func (a *audited) ProcessMode(ctx context.Context) (string, error) {
 	pf, ok := a.Source.(kernel.ProcessFinder)
 	if !ok {
@@ -78,7 +92,13 @@ func main() {
 	interval := flag.Duration("interval", 0, "time between snapshots; the collector's own when zero")
 	quiet := flag.Bool("quiet", false, "print the result alone")
 	process := flag.Bool("process", false, "count by process while it runs")
+	addr := flag.String("addr", "", "read the controller at this address alone, instead of those found here")
+	secret := flag.String("secret", "", "the secret of the controller at -addr")
+	kind := flag.String("kernel", collector.KernelMihomo, "the kernel at -addr: mihomo or sing-box")
 	flag.Parse()
+	if *kind != collector.KernelMihomo && *kind != collector.KernelSingBox {
+		log.Fatalf("-kernel %s: want %s or %s", *kind, collector.KernelMihomo, collector.KernelSingBox)
+	}
 
 	st, err := store.Open(*db)
 	if err != nil {
@@ -92,10 +112,23 @@ func main() {
 	if *quiet {
 		logf = func(string, ...any) {}
 	}
+	local := collector.DiscoverLocal
+	open := collector.OpenLocal
+	if *addr != "" {
+		// The controller at the address is the one source. It is not added
+		// by hand, which would keep its secret in the database.
+		m := collector.Manual{Kernel: *kind, Addr: *addr, Secret: *secret}
+		local = func() []string { return []string{*addr} }
+		open = func(string) kernel.Source { return collector.DialManual(m) }
+	}
 	c, err := collector.New(collector.Options{
 		Store: st, Interval: *interval, Logf: logf,
+		Local: local,
 		Open: func(name string) kernel.Source {
-			src := mihomo.NewLocal(name)
+			src := open(name)
+			if src == nil {
+				return nil
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if a := sources[src.Key()]; a != nil {

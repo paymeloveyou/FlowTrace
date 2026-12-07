@@ -152,7 +152,9 @@ type app struct {
 	// The flow of this moment, from frame to frame.
 	live liveState
 
-	// What the settings page edits.
+	// What the settings page edits: the controller to add by hand, with
+	// its kernel as its place among manualKernels.
+	newKernel          int
 	newAddr, newSecret string
 	settingsErr        string
 	process            bool

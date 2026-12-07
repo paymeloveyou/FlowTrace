@@ -249,7 +249,7 @@ func (a *app) statusFoot(c *ui.Context) {
 				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
 					ui.Text(c, s.Name).FontSize(12).FontWeight(600).SingleLine()
 					if s.Version != "" {
-						ui.Text(c, "mihomo "+s.Version).FontSize(11).TextColor(l.mute).SingleLine()
+						ui.Text(c, kernelVersion(s)).FontSize(11).TextColor(l.mute).SingleLine()
 					}
 				})
 			})
