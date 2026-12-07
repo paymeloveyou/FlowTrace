@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"flowtrace/internal/collector"
+	"flowtrace/internal/sysproxy"
 )
 
 // ---- Sources and settings ----
@@ -19,7 +20,8 @@ func (a *app) settings(c *ui.Context) {
 		pageTitle(c, "来源与设置")
 	}, func() {
 		card(c).Children(func() {
-			group(c, "来源", "本机的 mihomo 和 sing-box 内核会被自动发现，不需要改动任何客户端的配置。")
+			group(c, "来源", "本机的 mihomo、sing-box 与 v2ray/xray 内核会被自动发现，不需要改动任何客户端的配置。")
+			proxyRow(c, d.proxy, d.status)
 			if len(d.status) == 0 {
 				ui.Text(c, "还没有发现内核。客户端启动后会自动连接。").FontSize(13).TextColor(l.mute)
 			}
@@ -29,11 +31,24 @@ func (a *app) settings(c *ui.Context) {
 		})
 
 		card(c).Children(func() {
-			group(c, "手动添加", "只开了端口的客户端、设了密钥的本机 sing-box、路由器或另一台电脑上的内核：选择内核类型，填好外部控制地址和密钥。")
+			group(c, "手动添加", "只开了端口的客户端、设了密钥的本机 sing-box、路由器或另一台电脑上的内核：选择内核类型，填好外部控制地址和密钥。"+
+				"v2ray / xray 填 API（gRPC 统计接口）的地址，不需要密钥。")
+			// The kernels have a row of their own: beside the fields, three of
+			// them leave too little of a narrow window to type an address in.
+			ui.Row(c).Children(func() {
+				segmented(c, "manual-kernel", &a.newKernel, compact, manualKernelNames...).Label("内核类型")
+			})
 			ui.Row(c).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).Children(func() {
-				segmented(c, "manual-kernel", &a.newKernel, rowHeight, manualKernels...).Label("内核类型")
-				field(c, ui.TextInput(c.Key("addr"), &a.newAddr).Placeholder("192.168.1.1:9090").Label("控制器地址"))
-				field(c, ui.TextInput(c.Key("secret"), &a.newSecret).Placeholder("密钥（没有就留空）").Label("密钥").Password())
+				if a.manualKernel() == collector.KernelV2Ray {
+					field(c, ui.TextInput(c.Key("addr"), &a.newAddr).Placeholder("127.0.0.1:10085").Label("控制器地址"))
+					// The API takes no secret: a field of its own, which holds
+					// nothing, and leaves a secret typed for another kernel
+					// where it is.
+					field(c, ui.TextInput(c.Key("no-secret"), &a.noSecret).Placeholder("gRPC 无需密钥").Label("密钥").Disabled(true))
+				} else {
+					field(c, ui.TextInput(c.Key("addr"), &a.newAddr).Placeholder("192.168.1.1:9090").Label("控制器地址"))
+					field(c, ui.TextInput(c.Key("secret"), &a.newSecret).Placeholder("密钥（没有就留空）").Label("密钥").Password())
+				}
 				if primaryButton(c, "添加", rowHeight).Disabled(strings.TrimSpace(a.newAddr) == "").Clicked() {
 					a.addManual()
 				}
@@ -51,7 +66,8 @@ func (a *app) settings(c *ui.Context) {
 			option(c, "按进程统计",
 				"开启后，FlowTrace 会在 mihomo 内核运行时把 find-process-mode 设为 always，只对之后新建的连接生效；"+
 					"内核重载配置后会自动再设一次，关闭时恢复原值。不会改动任何配置文件。"+
-					"sing-box 不能在运行时切换：它自己的配置开启了 route.find_process 就会报告进程，不受这个开关影响。",
+					"sing-box 不能在运行时切换：它自己的配置开启了 route.find_process 就会报告进程，不受这个开关影响。"+
+					"v2ray / xray 只报告各出站的总流量，没有进程。",
 				&a.process, func() { a.col.SetProcessTracking(a.process) })
 			if a.openAtLogin != nil {
 				a.login = a.openAtLogin()
@@ -165,6 +181,9 @@ func (a *app) sourceRow(c *ui.Context, s collector.Status) {
 	ui.Row(c.Key(s.Key)).Gap(gapRow).MinHeight(rowHeight).AlignItems(ui.Center).Children(func() {
 		color, state := l.mute, "未运行"
 		switch {
+		case s.Connected && s.Aggregate:
+			// A kernel that counts by outbound has no connections to count.
+			color, state = l.good, "已连接，按出站统计"
 		case s.Connected:
 			color, state = l.good, fmt.Sprintf("已连接，%d 条连接", s.Open)
 		case !s.Local && s.Err != "":
@@ -188,8 +207,8 @@ func (a *app) sourceRow(c *ui.Context, s collector.Status) {
 			note(c, detail).SingleLine()
 		})
 		if !s.Local {
-			// By its label, which a sing-box's starts with: a mihomo at the
-			// same address is removed by another button.
+			// By its label, which a sing-box's and a v2ray's start with: a
+			// mihomo at the same address is removed by another button.
 			if iconButton(c, iconTrash, "移除 "+sourceLabel(s.Key), compact).Clicked() {
 				a.removeManual(s.Key)
 			}
@@ -197,15 +216,52 @@ func (a *app) sourceRow(c *ui.Context, s collector.Status) {
 	})
 }
 
-// manualKernels are the kernels a controller added by hand may be, as the
-// settings offer them.
-var manualKernels = []string{collector.KernelMihomo, collector.KernelSingBox}
+// proxyRow says how this computer sends its traffic to a proxy: through
+// the system proxy, a virtual adapter, both or neither. With a system
+// proxy whose program no source reads, it says what to do about it.
+func proxyRow(c *ui.Context, p sysproxy.State, status []collector.Status) {
+	l := lookOf(c.Theme())
+	ui.Row(c.Key("proxy-mode")).Gap(gapRow).MinHeight(rowHeight).AlignItems(ui.Center).Children(func() {
+		color := l.mute
+		if p.Mode != sysproxy.ModeNone {
+			color = l.good
+		}
+		dot(c, color)
+		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).Children(func() {
+			ui.Text(c, "本机代理模式").FontSize(13).SingleLine()
+			note(c, p.Summary()).SingleLine()
+			connected := false
+			for _, s := range status {
+				connected = connected || s.Connected
+			}
+			if p.ProxyEnabled && p.OwnerProcess != "" && !connected {
+				note(c, "检测到系统代理但尚未连上内核：请确认客户端已开启外部控制或 gRPC 统计接口，或在下方手动添加。")
+			}
+		})
+	})
+}
+
+// manualKernels are the kernels a controller added by hand may be, and
+// manualKernelNames what the settings call them. A v2ray and an Xray are
+// one choice: which of the two answers at the address tells itself.
+var (
+	manualKernels     = []string{collector.KernelMihomo, collector.KernelSingBox, collector.KernelV2Ray}
+	manualKernelNames = []string{"mihomo", "sing-box", "v2ray / xray"}
+)
+
+// manualKernel is the kernel chosen for the controller to add.
+func (a *app) manualKernel() string {
+	return manualKernels[min(max(a.newKernel, 0), len(manualKernels)-1)]
+}
 
 func (a *app) addManual() {
 	m := collector.Manual{
-		Kernel: manualKernels[min(max(a.newKernel, 0), len(manualKernels)-1)],
+		Kernel: a.manualKernel(),
 		Addr:   strings.TrimSpace(a.newAddr),
 		Secret: a.newSecret,
+	}
+	if m.Kernel == collector.KernelV2Ray {
+		m.Secret = "" // its API takes none
 	}
 	// A source is a kernel at an address: the other kernel at the same
 	// address is another, and the address written otherwise is not.

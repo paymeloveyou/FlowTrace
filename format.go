@@ -161,8 +161,8 @@ func sum(a, b store.Amount) store.Amount {
 
 // sourceLabel is what the interface calls a source, from its key: the
 // client that owns a pipe (pipe:Sparkle\mihomo is Sparkle), or the address
-// of a controller, after its kernel when that is sing-box: a mihomo at the
-// same address is another source.
+// of a controller, after its kernel when that is sing-box, or a v2ray or
+// an Xray: a mihomo at the same address is another source.
 func sourceLabel(key string) string {
 	kind, rest, ok := strings.Cut(key, ":")
 	if !ok {
@@ -177,12 +177,16 @@ func sourceLabel(key string) string {
 		}
 	case "singbox":
 		return collector.KernelSingBox + " " + rest
+	case "v2ray":
+		// The key is one for a v2ray and an Xray, whichever answers there.
+		return collector.KernelV2Ray + " " + rest
 	}
 	return rest
 }
 
 // kernelVersion is the kernel of a source and its version: mihomo
-// v1.19.34, sing-box v1.14.8. Before the kernel has answered it is the
+// v1.19.34, sing-box v1.14.8, and for a kernel that tells no version what
+// it speaks, xray gRPC. Before the kernel has answered it is the
 // kernel alone, which tells the two at one address apart. A source that
 // names no kernel is a mihomo once it has answered, and nothing before.
 func kernelVersion(s collector.Status) string {

@@ -63,11 +63,19 @@ func (a *app) liveCard(c *ui.Context) {
 	down, up := rateNow(live)
 	var open int
 	var names []string
+	// listed is whether a kernel connected lists its connections: one that
+	// counts by outbound, as an Xray, has none to count.
+	listed := false
 	for _, s := range a.data.status {
 		if s.Connected {
 			open += s.Open
 			names = append(names, s.Name)
+			listed = listed || !s.Aggregate
 		}
+	}
+	connections := fmt.Sprintf("%d 条连接", open)
+	if !listed {
+		connections = "按出站统计"
 	}
 	var proxy, direct float64
 	for _, s := range live {
@@ -100,9 +108,9 @@ func (a *app) liveCard(c *ui.Context) {
 				case 0:
 					note(c, "等待内核运行…")
 				case 1:
-					note(c, fmt.Sprintf("%d 条连接，来自 %s", open, names[0])).SingleLine()
+					note(c, connections+"，来自 "+names[0]).SingleLine()
 				default:
-					note(c, fmt.Sprintf("%d 条连接，来自 %d 个内核", open, len(names))).SingleLine()
+					note(c, fmt.Sprintf("%s，来自 %d 个内核", connections, len(names))).SingleLine()
 				}
 				ui.Spacer(c)
 				// How the last five minutes left: proxied, or direct, each a
