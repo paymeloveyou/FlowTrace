@@ -16,7 +16,8 @@ import (
 	"flowtrace/internal/kernel"
 )
 
-// Client is a kernel.Source and a kernel.ProcessFinder.
+// Client is a kernel.Source, a kernel.NamedKernel and a
+// kernel.ProcessFinder.
 type Client struct {
 	key, name string
 	base      string // URL prefix of the controller
@@ -26,6 +27,7 @@ type Client struct {
 
 var (
 	_ kernel.Source        = (*Client)(nil)
+	_ kernel.NamedKernel   = (*Client)(nil)
 	_ kernel.ProcessFinder = (*Client)(nil)
 )
 
@@ -70,9 +72,10 @@ func newDialed(key, name string, dial func(ctx context.Context) (net.Conn, error
 	}
 }
 
-func (c *Client) Key() string  { return c.key }
-func (c *Client) Name() string { return c.name }
-func (c *Client) Close()       { c.http.CloseIdleConnections() }
+func (c *Client) Key() string    { return c.key }
+func (c *Client) Name() string   { return c.name }
+func (c *Client) Kernel() string { return "mihomo" }
+func (c *Client) Close()         { c.http.CloseIdleConnections() }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
 	var r io.Reader
@@ -122,6 +125,11 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 	}
 	if v.Version == "" {
 		return "", fmt.Errorf("not a mihomo controller")
+	}
+	// sing-box speaks the same API, with other connections and no
+	// find-process-mode: it is read by package singbox.
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(v.Version)), "sing-box") {
+		return "", fmt.Errorf("controller is sing-box (%s), not mihomo", v.Version)
 	}
 	return v.Version, nil
 }

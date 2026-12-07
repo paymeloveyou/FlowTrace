@@ -1,6 +1,6 @@
 // Package kernel describes what FlowTrace needs from a proxy kernel,
-// whichever kernel that is. A kernel adapter (package mihomo today,
-// sing-box later) turns its own API into these types.
+// whichever kernel that is. A kernel adapter (packages mihomo and singbox)
+// turns its own API into these types.
 package kernel
 
 import (
@@ -59,6 +59,12 @@ type ProcessFinder interface {
 	// SetProcessMode changes it until the kernel reloads its configuration.
 	// It touches no file.
 	SetProcessMode(ctx context.Context, mode string) error
+}
+
+// NamedKernel is optionally implemented by a Source to report its kernel
+// family name (for example "mihomo" or "sing-box").
+type NamedKernel interface {
+	Kernel() string
 }
 
 // ErrUnauthorized is returned when the kernel refuses the secret.
