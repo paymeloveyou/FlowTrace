@@ -9,19 +9,31 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"flowtrace/internal/kernel"
 	"flowtrace/internal/mihomo"
+	"flowtrace/internal/singbox"
 	"flowtrace/internal/store"
 	"flowtrace/internal/tally"
+)
+
+// The kernels FlowTrace reads, as their sources name themselves
+// (kernel.NamedKernel) and as a Manual names its own.
+const (
+	KernelMihomo  = "mihomo"
+	KernelSingBox = "sing-box"
 )
 
 // Manual is a controller the user added by its address, for a kernel that
 // listens on a port: another client, a router, another computer.
 type Manual struct {
+	// Kernel is KernelSingBox for a sing-box. It is mihomo otherwise: a
+	// controller added before FlowTrace read any other names none.
+	Kernel string `json:"kernel,omitempty"`
 	Addr   string `json:"addr"`
 	Secret string `json:"secret,omitempty"`
 }
@@ -29,6 +41,7 @@ type Manual struct {
 // Status is how a source is doing.
 type Status struct {
 	Key, Name string
+	Kernel    string // KernelMihomo or KernelSingBox; none when the source names none
 	Local     bool   // found on this computer, not added by hand
 	Version   string // of the kernel, once it answered
 	Connected bool
@@ -36,7 +49,7 @@ type Status struct {
 	Open      int    // connections open
 	// UpRate and DownRate are bytes a second, over the last interval.
 	UpRate, DownRate float64
-	ProcessMode      string // the kernel's find-process-mode
+	ProcessMode      string // the kernel's find-process-mode, when it has one
 }
 
 // Options sets a collector up.
@@ -45,12 +58,77 @@ type Options struct {
 	Interval time.Duration // between snapshots; half a second when zero
 	Flush    time.Duration // between writes to the store; a minute when zero
 	Logf     func(format string, args ...any)
-	// Local lists the local controllers, and Open opens one. They are
-	// mihomo's unless a test sets them.
+	// Local lists the local controllers, and Open opens one of them. They
+	// are DiscoverLocal and OpenLocal when neither is set. With Open alone,
+	// Local lists mihomo's pipes by their names, as it always did.
 	Local func() []string
 	Open  func(name string) kernel.Source
-	// Dial opens a controller added by hand.
+	// Dial opens a controller added by hand: DialManual when not set.
 	Dial func(m Manual) kernel.Source
+}
+
+// DiscoverLocal lists the controllers of every kernel found on this
+// computer, each as OpenLocal takes it: the kernel, a colon, and what the
+// kernel's package calls the controller.
+func DiscoverLocal() []string {
+	return listLocal(mihomo.Discover(), singbox.Discover())
+}
+
+// listLocal names what the two kernels' packages found for OpenLocal.
+func listLocal(pipes, singboxes []string) []string {
+	var found []string
+	theirs := map[string]bool{}
+	for _, desc := range singboxes {
+		theirs[desc] = true
+	}
+	for _, pipe := range pipes {
+		// A pipe named after both kernels (clash-sing-box) is sing-box's.
+		if !theirs["pipe:"+pipe] {
+			found = append(found, KernelMihomo+":"+pipe)
+		}
+	}
+	for _, desc := range singboxes {
+		found = append(found, KernelSingBox+":"+desc)
+	}
+	return found
+}
+
+// OpenLocal opens a controller DiscoverLocal listed. A name without a
+// kernel is a pipe of mihomo's.
+func OpenLocal(id string) kernel.Source {
+	if desc, ok := strings.CutPrefix(id, KernelSingBox+":"); ok {
+		if c := singbox.NewLocal(desc); c != nil {
+			return c
+		}
+		return nil
+	}
+	if c := mihomo.NewLocal(strings.TrimPrefix(id, KernelMihomo+":")); c != nil {
+		return c
+	}
+	return nil
+}
+
+// DialManual opens a controller added by hand, as the kernel it is.
+func DialManual(m Manual) kernel.Source {
+	if m.Kernel == KernelSingBox {
+		return singbox.NewTCP(m.Addr, m.Secret)
+	}
+	return mihomo.NewTCP(m.Addr, m.Secret)
+}
+
+// ManualKey is the key of the source a controller added by hand makes.
+func ManualKey(m Manual) string {
+	src := DialManual(m)
+	defer src.Close()
+	return src.Key()
+}
+
+// kernelOf is the kernel a source says it is.
+func kernelOf(src kernel.Source) string {
+	if nk, ok := src.(kernel.NamedKernel); ok {
+		return nk.Kernel()
+	}
+	return ""
 }
 
 // settings is what the collector keeps in the store between runs.
@@ -105,14 +183,17 @@ func New(opt Options) (*Collector, error) {
 	if opt.Logf == nil {
 		opt.Logf = func(string, ...any) {}
 	}
-	if opt.Local == nil {
+	switch {
+	case opt.Local == nil && opt.Open == nil:
+		opt.Local, opt.Open = DiscoverLocal, OpenLocal
+	case opt.Local == nil:
+		// Whoever opens them takes the names of mihomo's pipes.
 		opt.Local = mihomo.Discover
-	}
-	if opt.Open == nil {
-		opt.Open = func(name string) kernel.Source { return mihomo.NewLocal(name) }
+	case opt.Open == nil:
+		opt.Open = OpenLocal
 	}
 	if opt.Dial == nil {
-		opt.Dial = func(m Manual) kernel.Source { return mihomo.NewTCP(m.Addr, m.Secret) }
+		opt.Dial = DialManual
 	}
 	c := &Collector{
 		opt:     opt,
@@ -183,31 +264,52 @@ func (c *Collector) sync(ctx context.Context) {
 			continue
 		}
 		key := src.Key()
+		if want[key] {
+			src.Close() // listed twice
+			continue
+		}
 		want[key] = true
 		w := c.workers[key]
 		if w == nil {
 			// A controller that shows up after the first look started
 			// since: all it has carried is new.
-			w = &worker{src: src, local: true, tracker: newTracker(), fresh: c.scanned}
-			w.status = Status{Key: key, Name: src.Name(), Local: true}
+			w = &worker{src: src, tracker: newTracker(), fresh: c.scanned}
+			w.status = Status{Key: key, Name: src.Name(), Kernel: kernelOf(src)}
 			c.workers[key] = w
 		} else {
 			src.Close()
 		}
+		// Found here now, though it may have been added by hand before.
+		w.local, w.status.Local = true, true
 		c.start(ctx, w)
 	}
 	for _, m := range c.set.Manual {
 		src := c.opt.Dial(m)
 		key := src.Key()
+		// A controller added by hand that is also found here, or added
+		// twice, is one source: the one found, or the first added.
+		if want[key] {
+			src.Close()
+			continue
+		}
 		want[key] = true
 		w := c.workers[key]
 		if w == nil {
 			w = &worker{src: src, tracker: newTracker()}
-			w.status = Status{Key: key, Name: src.Name()}
+			w.status = Status{Key: key, Name: src.Name(), Kernel: kernelOf(src)}
 			c.workers[key] = w
+		} else if w.local {
+			// A controller once discovered without a secret may later require
+			// one: replace its client when a manual entry takes it over.
+			if w.cancel != nil {
+				w.cancel()
+				w.cancel = nil
+			}
+			w.src = src
 		} else {
 			src.Close()
 		}
+		w.local, w.status.Local = false, false
 		c.start(ctx, w)
 	}
 	for key, w := range c.workers {
@@ -237,14 +339,14 @@ func (c *Collector) start(ctx context.Context, w *worker) {
 	w.done = make(chan struct{})
 	w.kick = make(chan struct{}, 1)
 	c.wg.Add(1)
-	go c.read(ctx, w, w.done, w.kick)
+	go c.read(ctx, w, w.src, w.done, w.kick)
 }
 
 // read follows one source until ctx is done.
-func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kick chan struct{}) {
+func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done chan struct{}, kick chan struct{}) {
 	defer c.wg.Done()
 	defer close(done)
-	defer w.src.Close()
+	defer src.Close()
 
 	var (
 		connected bool
@@ -274,7 +376,7 @@ func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kic
 			sawDown = true
 		}
 		if connected || failures == 0 {
-			c.opt.Logf("%s: %v", w.src.Key(), err)
+			c.opt.Logf("%s: %v", src.Key(), err)
 		}
 		connected = false
 		failures++
@@ -283,13 +385,13 @@ func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kic
 		w.status.Err = err.Error()
 		w.pulses = nil
 		c.mu.Unlock()
-		w.src.Close()
+		src.Close()
 	}
 
 	for ctx.Err() == nil {
 		if !connected {
 			vctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			version, err := w.src.Version(vctx)
+			version, err := src.Version(vctx)
 			cancel()
 			if err != nil {
 				fail(err)
@@ -310,22 +412,22 @@ func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kic
 			w.fresh, sawDown = false, false
 			w.status.Version, w.status.Connected, w.status.Err = version, true, ""
 			c.mu.Unlock()
-			c.opt.Logf("%s: connected, %s", w.src.Key(), version)
+			c.opt.Logf("%s: connected, %s", src.Key(), version)
 		}
 
 		// The outbounds change when the user changes profile, and the mode
 		// goes back to the profile's when the kernel reloads.
 		if tick%1200 == 0 {
-			c.outbounds(ctx, w)
+			c.outbounds(ctx, w, src)
 		}
 		if tick%60 == 0 {
-			c.processMode(ctx, w)
+			c.processMode(ctx, w, src)
 		}
 		tick++
 
 		asked := time.Now()
 		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		snap, err := w.src.Snapshot(sctx)
+		snap, err := src.Snapshot(sctx)
 		cancel()
 		if err != nil {
 			fail(err)
@@ -336,7 +438,7 @@ func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kic
 		}
 		now := time.Now()
 		c.mu.Lock()
-		key := w.src.Key()
+		key := src.Key()
 		l := c.ledgers[key]
 		if l == nil {
 			l = tally.Ledger{}
@@ -379,15 +481,15 @@ func (c *Collector) read(ctx context.Context, w *worker, done chan struct{}, kic
 		case <-kick:
 			// Asked to look at the process mode now.
 			t.Stop()
-			c.processMode(ctx, w)
+			c.processMode(ctx, w, src)
 		}
 	}
 }
 
-func (c *Collector) outbounds(ctx context.Context, w *worker) {
+func (c *Collector) outbounds(ctx context.Context, w *worker, src kernel.Source) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	direct, reject, err := w.src.Outbounds(ctx)
+	direct, reject, err := src.Outbounds(ctx)
 	if err != nil {
 		return // the built-in names still tell
 	}
@@ -399,8 +501,8 @@ func (c *Collector) outbounds(ctx context.Context, w *worker) {
 // processMode makes the kernel look up every connection's process while
 // the user wants traffic by process, and puts its own mode back when they
 // no longer do. It changes the running kernel alone, never a file.
-func (c *Collector) processMode(ctx context.Context, w *worker) {
-	pf, ok := w.src.(kernel.ProcessFinder)
+func (c *Collector) processMode(ctx context.Context, w *worker, src kernel.Source) {
+	pf, ok := src.(kernel.ProcessFinder)
 	if !ok {
 		return
 	}
@@ -410,7 +512,7 @@ func (c *Collector) processMode(ctx context.Context, w *worker) {
 	if err != nil {
 		return
 	}
-	key := w.src.Key()
+	key := src.Key()
 	c.mu.Lock()
 	want := c.set.Process
 	restore, changed := c.set.Restore[key]
@@ -549,7 +651,11 @@ func (c *Collector) Status() []Status {
 		if out[i].Local != out[j].Local {
 			return out[i].Local
 		}
-		return out[i].Name < out[j].Name
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		// The two kernels at one address have one name.
+		return out[i].Key < out[j].Key
 	})
 	return out
 }

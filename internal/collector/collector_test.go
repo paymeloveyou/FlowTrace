@@ -3,7 +3,14 @@ package collector
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -109,15 +116,11 @@ func start(t *testing.T, local ...*fake) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	h := &harness{st: st, local: map[string]*fake{}, done: make(chan struct{})}
+	h := &harness{st: st, local: map[string]*fake{}}
 	for _, f := range local {
 		h.local[f.key] = f
 	}
-	h.c, err = New(Options{
-		Store:    st,
-		Interval: 2 * time.Millisecond,
-		Flush:    time.Hour,
-		Logf:     t.Logf,
+	h.run(t, Options{
 		Local: func() []string {
 			h.mu.Lock()
 			defer h.mu.Unlock()
@@ -133,14 +136,23 @@ func start(t *testing.T, local ...*fake) *harness {
 			return h.local[name]
 		},
 	})
+	return h
+}
+
+// run starts a collector over the harness's store, quick to read and slow
+// to write, with the sources opt says.
+func (h *harness) run(t *testing.T, opt Options) {
+	t.Helper()
+	opt.Store, opt.Interval, opt.Flush, opt.Logf = h.st, 2*time.Millisecond, time.Hour, t.Logf
+	c, err := New(opt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h.cancel = cancel
-	go func() { h.c.Run(ctx); close(h.done) }()
-	t.Cleanup(h.stop)
-	return h
+	done := make(chan struct{})
+	h.c, h.cancel, h.done = c, cancel, done
+	go func() { c.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
 }
 
 func (h *harness) stop() {
@@ -241,6 +253,348 @@ func TestQuittingPutsTheModeBack(t *testing.T) {
 	if f.mode != "off" {
 		t.Errorf("mode left at %q, want off", f.mode)
 	}
+}
+
+// plain is a kernel that says which it is and cannot be told to look
+// processes up, as sing-box: of the fake's methods, it has a source's
+// alone.
+type plain struct {
+	f      *fake
+	kernel string
+}
+
+func (p plain) Key() string                                           { return p.f.key }
+func (p plain) Name() string                                          { return p.f.key }
+func (p plain) Kernel() string                                        { return p.kernel }
+func (p plain) Close()                                                {}
+func (p plain) Version(ctx context.Context) (string, error)           { return p.f.Version(ctx) }
+func (p plain) Outbounds(context.Context) ([]string, []string, error) { return nil, nil, nil }
+func (p plain) Snapshot(ctx context.Context) (*kernel.Snapshot, error) {
+	return p.f.Snapshot(ctx)
+}
+
+// openStore is a harness with a store and no collector yet.
+func openStore(t *testing.T) *harness {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return &harness{st: st}
+}
+
+// A kernel that cannot be told to look processes up is read as any other,
+// and counting by process leaves it alone.
+func TestSourceThatCannotFindProcesses(t *testing.T) {
+	f := &fake{key: "singbox:127.0.0.1:9090", mode: "strict", up: 10, dn: 20, conns: []kernel.Conn{conn("a", 10, 20)}}
+	var src kernel.Source = plain{f, KernelSingBox}
+	if _, ok := src.(kernel.ProcessFinder); ok {
+		t.Fatal("the source of this test can look processes up")
+	}
+	h := openStore(t)
+	h.run(t, Options{
+		Local: func() []string { return []string{"it"} },
+		Open:  func(string) kernel.Source { return src },
+	})
+	f.await(t, func() bool { return f.reads > 0 })
+
+	h.c.SetProcessTracking(true)
+	f.set(t, func() { f.up, f.dn, f.conns = 110, 320, []kernel.Conn{conn("a", 110, 320)} })
+	f.set(t, func() {}) // and once more, after the collector looked at the mode
+	if got := h.total(t); got.Upload != 100 || got.Download != 300 {
+		t.Errorf("booked %+v, want 100 up 300 down", got)
+	}
+	if !h.c.ProcessTracking() {
+		t.Error("counting by process did not stay on")
+	}
+	st := h.c.Status()
+	if len(st) != 1 || st[0].Kernel != KernelSingBox || st[0].ProcessMode != "" || !st[0].Connected || !st[0].Local || st[0].Version != "v-test" {
+		t.Errorf("status %+v", st)
+	}
+	h.c.SetProcessTracking(false)
+	h.stop()
+	if f.mode != "strict" || len(f.modeSets) != 0 {
+		t.Errorf("mode touched: %q %q", f.mode, f.modeSets)
+	}
+	h.c.mu.Lock()
+	restore := h.c.set.Restore
+	h.c.mu.Unlock()
+	if len(restore) != 0 {
+		t.Errorf("a mode to put back: %v", restore)
+	}
+}
+
+// controller is a kernel's API over HTTP, answering as the kernel does.
+func controller(t *testing.T, version, secret string) (addr string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if secret != "" && r.Header.Get("Authorization") != "Bearer "+secret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/version":
+			fmt.Fprintf(w, `{"meta":true,"version":%q}`, version)
+		case "/connections":
+			io.WriteString(w, `{"downloadTotal":0,"uploadTotal":0,"connections":[]}`)
+		case "/proxies":
+			io.WriteString(w, `{"proxies":{"direct":{"type":"Direct"}}}`)
+		case "/configs":
+			if r.Method != http.MethodGet {
+				http.Error(w, `{"message":"Body invalid"}`, http.StatusBadRequest)
+				return
+			}
+			io.WriteString(w, `{"mode":"rule","find-process-mode":"strict"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://")
+}
+
+// Controllers added by hand are read as the kernels they are said to be,
+// and say so.
+func TestManualSourcesOfBothKernels(t *testing.T) {
+	mihomoAt := controller(t, "v1.19.34", "")
+	singboxAt := controller(t, "sing-box 1.14.8", "s3cret")
+	h := openStore(t)
+	// Dial and Open are the collector's own.
+	h.run(t, Options{Local: func() []string { return nil }})
+	h.c.SetManual([]Manual{
+		{Addr: mihomoAt},
+		{Kernel: KernelSingBox, Addr: singboxAt, Secret: "s3cret"},
+		// A sing-box read as a mihomo, and a mihomo read as a sing-box.
+		{Kernel: KernelMihomo, Addr: singboxAt, Secret: "s3cret"},
+		{Kernel: KernelSingBox, Addr: mihomoAt},
+	})
+	want := map[string]Status{
+		"tcp:" + mihomoAt:      {Kernel: KernelMihomo, Version: "v1.19.34", Connected: true, ProcessMode: "strict"},
+		"singbox:" + singboxAt: {Kernel: KernelSingBox, Version: "v1.14.8", Connected: true},
+		"tcp:" + singboxAt:     {Kernel: KernelMihomo, Err: "controller is sing-box (sing-box 1.14.8), not mihomo"},
+		"singbox:" + mihomoAt:  {Kernel: KernelSingBox, Err: `not a sing-box controller (version "v1.19.34")`},
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := map[string]Status{}
+		for _, s := range h.c.Status() {
+			if s.Local || s.Name != s.Key[strings.Index(s.Key, ":")+1:] {
+				t.Fatalf("status %+v", s)
+			}
+			got[s.Key] = Status{Kernel: s.Kernel, Version: s.Version, Connected: s.Connected, Err: s.Err, ProcessMode: s.ProcessMode}
+		}
+		if reflect.DeepEqual(got, want) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("statuses\n %+v\nwant\n %+v", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The two kernels at one address have one name: they are listed in
+	// one order every time, by their keys.
+	for range 50 {
+		st := h.c.Status()
+		for i := 1; i < len(st); i++ {
+			if a, b := st[i-1], st[i]; a.Name > b.Name || (a.Name == b.Name && a.Key >= b.Key) {
+				t.Fatalf("%s listed before %s", a.Key, b.Key)
+			}
+		}
+	}
+}
+
+func TestDialManualAndManualKey(t *testing.T) {
+	for _, tc := range []struct {
+		m           Manual
+		key, kernel string
+		finder      bool
+	}{
+		{Manual{Addr: "192.168.1.1:9090", Secret: "s"}, "tcp:192.168.1.1:9090", KernelMihomo, true},
+		{Manual{Kernel: KernelMihomo, Addr: " http://192.168.1.1:9090/ "}, "tcp:192.168.1.1:9090", KernelMihomo, true},
+		{Manual{Kernel: "clash", Addr: "router.lan:9090"}, "tcp:router.lan:9090", KernelMihomo, true},
+		{Manual{Kernel: KernelSingBox, Addr: "192.168.1.1:9090", Secret: "s"}, "singbox:192.168.1.1:9090", KernelSingBox, false},
+		{Manual{Kernel: KernelSingBox, Addr: "https://router.lan:9090/"}, "singbox:router.lan:9090", KernelSingBox, false},
+	} {
+		src := DialManual(tc.m)
+		_, finder := src.(kernel.ProcessFinder)
+		if src.Key() != tc.key || kernelOf(src) != tc.kernel || finder != tc.finder {
+			t.Errorf("DialManual(%+v): key %q, kernel %q, finds processes %v", tc.m, src.Key(), kernelOf(src), finder)
+		}
+		src.Close()
+		if got := ManualKey(tc.m); got != tc.key {
+			t.Errorf("ManualKey(%+v) = %q, want %q", tc.m, got, tc.key)
+		}
+	}
+	// The two kernels at one address are two sources.
+	at := Manual{Addr: "127.0.0.1:9090"}
+	if ManualKey(at) == ManualKey(Manual{Kernel: KernelSingBox, Addr: at.Addr}) {
+		t.Error("a mihomo and a sing-box at one address have one key")
+	}
+}
+
+func TestOpenLocal(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		if src := OpenLocal(`sing-box:pipe:sing-box`); src != nil {
+			t.Errorf("a local controller where none is searched for: %v", src)
+		}
+		return
+	}
+	for id, want := range map[string][3]string{
+		`mihomo:Sparkle\mihomo`:          {`pipe:Sparkle\mihomo`, "Sparkle", KernelMihomo},
+		`Sparkle\mihomo`:                 {`pipe:Sparkle\mihomo`, "Sparkle", KernelMihomo},
+		`verge-mihomo`:                   {`pipe:verge-mihomo`, "verge-mihomo", KernelMihomo},
+		`sing-box:pipe:Hiddify\sing-box`: {`pipe:Hiddify\sing-box`, "Hiddify", KernelSingBox},
+		`sing-box:tcp:127.0.0.1:9090`:    {"singbox:127.0.0.1:9090", "127.0.0.1:9090", KernelSingBox},
+	} {
+		src := OpenLocal(id)
+		if got := [3]string{src.Key(), src.Name(), kernelOf(src)}; got != want {
+			t.Errorf("OpenLocal(%q): %q, want %q", id, got, want)
+		}
+		src.Close()
+	}
+}
+
+// What the kernels' packages find is listed for OpenLocal, a pipe both
+// take for theirs once, as sing-box's.
+func TestListLocal(t *testing.T) {
+	got := listLocal(
+		[]string{`Sparkle\mihomo`, "clash-sing-box", "verge-mihomo"},
+		[]string{`pipe:Hiddify\sing-box`, "pipe:clash-sing-box", "tcp:127.0.0.1:9090"})
+	want := []string{`mihomo:Sparkle\mihomo`, "mihomo:verge-mihomo",
+		`sing-box:pipe:Hiddify\sing-box`, "sing-box:pipe:clash-sing-box", "sing-box:tcp:127.0.0.1:9090"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("listed %q, want %q", got, want)
+	}
+	if got := listLocal(nil, nil); len(got) != 0 {
+		t.Errorf("listed %q of nothing", got)
+	}
+}
+
+// The kernel of a controller added by hand is kept with it, and one kept
+// before there was a choice is a mihomo.
+func TestManualKernelIsKept(t *testing.T) {
+	h := openStore(t)
+	none := Options{Store: h.st, Local: func() []string { return nil }}
+	if err := h.st.SetSetting(settingsKey, `{"manual":[{"addr":"192.168.1.1:9090","secret":"old"}],"process":true}`); err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := c.Manual()
+	if len(old) != 1 || old[0] != (Manual{Addr: "192.168.1.1:9090", Secret: "old"}) || ManualKey(old[0]) != "tcp:192.168.1.1:9090" || !c.ProcessTracking() {
+		t.Fatalf("what was kept before: %+v", old)
+	}
+
+	added := Manual{Kernel: KernelSingBox, Addr: "192.168.1.2:9090", Secret: "new"}
+	c.SetManual(append(old, added))
+	raw, err := h.st.Setting(settingsKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"manual":[{"addr":"192.168.1.1:9090","secret":"old"},{"kernel":"sing-box","addr":"192.168.1.2:9090","secret":"new"}],"process":true}`; raw != want {
+		t.Errorf("kept as\n %s\nwant\n %s", raw, want)
+	}
+	again, err := New(none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := again.Manual(); !reflect.DeepEqual(got, []Manual{old[0], added}) || ManualKey(got[1]) != "singbox:192.168.1.2:9090" {
+		t.Errorf("read back as %+v", got)
+	}
+}
+
+// A controller found here that is also added by hand, or listed twice, is
+// one source: found here while it is, and added by hand when it no longer
+// is.
+func TestSameKeyIsOneSource(t *testing.T) {
+	f := &fake{key: "singbox:127.0.0.1:9090"}
+	var mu sync.Mutex
+	found := []string{"a", "b"}
+	h := openStore(t)
+	h.run(t, Options{
+		Local: func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return found
+		},
+		Open: func(string) kernel.Source { return plain{f, KernelSingBox} },
+		Dial: func(Manual) kernel.Source { return plain{f, KernelSingBox} },
+	})
+	h.c.SetManual([]Manual{{Kernel: KernelSingBox, Addr: "127.0.0.1:9090"}, {Kernel: KernelSingBox, Addr: "http://127.0.0.1:9090"}})
+	f.await(t, func() bool { return f.reads > 0 })
+	one := func(local bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			st := h.c.Status()
+			h.c.mu.Lock()
+			workers := len(h.c.workers)
+			h.c.mu.Unlock()
+			if workers == 1 && len(st) == 1 && st[0].Local == local && st[0].Connected {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d workers, status %+v; want one source, found here: %v", workers, st, local)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	one(true)
+
+	mu.Lock()
+	found = nil
+	mu.Unlock()
+	h.c.rescan <- struct{}{}
+	one(false)
+
+	// Taken off the list, it is gone.
+	h.c.SetManual(nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(h.c.Status()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("still there: %+v", h.c.Status())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestLocalToManualReplacesSource(t *testing.T) {
+	// A controller discovered without a secret later gains one: local
+	// discovery stops listing it, and adding a manual entry with the
+	// secret must switch the worker to the new client.
+	const key = "singbox:127.0.0.1:9090"
+	localSrc := &fake{key: key}
+	manualSrc := &fake{key: key}
+	var mu sync.Mutex
+	found := []string{"sing-box:tcp:127.0.0.1:9090"}
+
+	h := openStore(t)
+	h.run(t, Options{
+		Local: func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return found
+		},
+		Open: func(string) kernel.Source { return plain{localSrc, KernelSingBox} },
+		Dial: func(Manual) kernel.Source { return plain{manualSrc, KernelSingBox} },
+	})
+	localSrc.await(t, func() bool { return localSrc.reads > 0 })
+
+	// Simulate controller gaining a secret: local discovery drops it and
+	// the old secret-less client fails.
+	localSrc.mu.Lock()
+	localSrc.down = true
+	localSrc.mu.Unlock()
+	mu.Lock()
+	found = nil
+	mu.Unlock()
+	h.c.SetManual([]Manual{{Kernel: KernelSingBox, Addr: "127.0.0.1:9090", Secret: "new-secret"}})
+
+	manualSrc.await(t, func() bool { return manualSrc.reads > 0 })
+	waitStatus(t, h.c, func(s Status) bool { return s.Key == key && !s.Local && s.Connected })
 }
 
 func waitStatus(t *testing.T, c *Collector, ok func(Status) bool) {
