@@ -11,6 +11,7 @@ import (
 
 	"flowtrace/internal/collector"
 	"flowtrace/internal/store"
+	"flowtrace/internal/sysproxy"
 	"flowtrace/internal/tally"
 )
 
@@ -80,6 +81,7 @@ type step struct {
 type backend interface {
 	Flush() error
 	Status() []collector.Status
+	Proxy() sysproxy.State
 	Live(now time.Time) []collector.Rate
 	Flows(now time.Time) []collector.Flow
 	Manual() []collector.Manual
@@ -153,9 +155,11 @@ type app struct {
 	live liveState
 
 	// What the settings page edits: the controller to add by hand, with
-	// its kernel as its place among manualKernels.
+	// its kernel as its place among manualKernels. noSecret is what the
+	// field for a secret holds for a kernel that takes none: nothing.
 	newKernel          int
 	newAddr, newSecret string
+	noSecret           string
 	settingsErr        string
 	process            bool
 	login              bool
@@ -210,7 +214,8 @@ type data struct {
 	key      string
 	at       time.Time
 	status   []collector.Status
-	sources  []string // the keys of the sources with traffic or a status
+	proxy    sysproxy.State // how this computer sends its traffic to a proxy
+	sources  []string       // the keys of the sources with traffic or a status
 	first    time.Time
 	hasFirst bool
 	// active is the proxy nodes with traffic lately, the most first, when
@@ -500,6 +505,7 @@ func (r request) run() data {
 	// The last seconds are still in the collector.
 	note(r.col.Flush())
 	d.status = r.col.Status()
+	d.proxy = r.col.Proxy()
 
 	known, err := r.st.Sources()
 	note(err)

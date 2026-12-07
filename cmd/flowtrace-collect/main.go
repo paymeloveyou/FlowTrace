@@ -7,6 +7,11 @@
 // address, of the kind -kernel says, with the secret -secret:
 //
 //	go run ./cmd/flowtrace-collect -kernel sing-box -addr 127.0.0.1:29091 -secret s -for 3m
+//	go run ./cmd/flowtrace-collect -kernel xray -addr 127.0.0.1:10085 -for 3m
+//
+// A v2ray and an Xray are read through the gRPC API of either, which takes
+// no secret. It says first how this computer sends its traffic to a proxy:
+// through the system proxy, a virtual adapter, both or neither.
 //
 // It prints each source's state as it goes and, at the end, what the store
 // holds beside what the kernel's own totals grew by between the first and
@@ -21,12 +26,15 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"flowtrace/internal/collector"
 	"flowtrace/internal/kernel"
 	"flowtrace/internal/store"
+	"flowtrace/internal/sysproxy"
 	"flowtrace/internal/tally"
 )
 
@@ -94,10 +102,11 @@ func main() {
 	process := flag.Bool("process", false, "count by process while it runs")
 	addr := flag.String("addr", "", "read the controller at this address alone, instead of those found here")
 	secret := flag.String("secret", "", "the secret of the controller at -addr")
-	kind := flag.String("kernel", collector.KernelMihomo, "the kernel at -addr: mihomo or sing-box")
+	kind := flag.String("kernel", collector.KernelMihomo, "the kernel at -addr: mihomo, sing-box, v2ray or xray")
 	flag.Parse()
-	if *kind != collector.KernelMihomo && *kind != collector.KernelSingBox {
-		log.Fatalf("-kernel %s: want %s or %s", *kind, collector.KernelMihomo, collector.KernelSingBox)
+	kinds := []string{collector.KernelMihomo, collector.KernelSingBox, collector.KernelV2Ray, collector.KernelXray}
+	if !slices.Contains(kinds, *kind) {
+		log.Fatalf("-kernel %s: want one of %s", *kind, strings.Join(kinds, ", "))
 	}
 
 	st, err := store.Open(*db)
@@ -112,6 +121,8 @@ func main() {
 	if *quiet {
 		logf = func(string, ...any) {}
 	}
+	proxy := sysproxy.Detect()
+	logf("proxy mode %s: %s", proxy.Mode, proxy.Summary())
 	local := collector.DiscoverLocal
 	open := collector.OpenLocal
 	if *addr != "" {
@@ -166,8 +177,8 @@ loop:
 			break loop
 		case <-tick.C:
 			for _, s := range c.Status() {
-				logf("%-24s connected=%v open=%d up=%.0f B/s down=%.0f B/s mode=%s %s",
-					s.Name, s.Connected, s.Open, s.UpRate, s.DownRate, s.ProcessMode, s.Err)
+				logf("%-24s %s connected=%v open=%d aggregate=%v up=%.0f B/s down=%.0f B/s mode=%s %s",
+					s.Name, s.Kernel, s.Connected, s.Open, s.Aggregate, s.UpRate, s.DownRate, s.ProcessMode, s.Err)
 			}
 		}
 	}

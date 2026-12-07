@@ -13,6 +13,7 @@ import (
 
 	"flowtrace/internal/collector"
 	"flowtrace/internal/store"
+	"flowtrace/internal/sysproxy"
 	"flowtrace/internal/tally"
 )
 
@@ -22,7 +23,11 @@ type fakeBackend struct {
 	manual  []collector.Manual
 	process bool
 	flows   []collector.Flow
+	proxy   sysproxy.State
 }
+
+// Proxy is how the test says this computer sends its traffic to a proxy.
+func (f *fakeBackend) Proxy() sysproxy.State { return f.proxy }
 
 // Flows is what the test says moves now, while a kernel runs.
 func (f *fakeBackend) Flows(time.Time) []collector.Flow {
@@ -60,8 +65,12 @@ func (f *fakeBackend) Status() []collector.Status {
 	out := append([]collector.Status(nil), f.status...)
 	for _, m := range f.manual {
 		s := collector.Status{Key: collector.ManualKey(m), Kernel: collector.KernelMihomo, Version: "v1.19.34", Connected: true}
-		if m.Kernel == collector.KernelSingBox {
+		switch m.Kernel {
+		case collector.KernelSingBox:
 			s.Kernel, s.Version = collector.KernelSingBox, "v1.14.8"
+		case collector.KernelV2Ray, collector.KernelXray:
+			// What answers there is an Xray, which counts by outbound.
+			s.Kernel, s.Version, s.Aggregate = collector.KernelXray, "gRPC", true
 		}
 		_, s.Name, _ = strings.Cut(s.Key, ":")
 		out = append(out, s)
@@ -436,15 +445,24 @@ func TestSourcesOfBothKernels(t *testing.T) {
 	}
 	snapshot(t, tt, "settings-kernels")
 
-	// At the window's least size, the kernels, the two fields and the button
-	// still stand in one row, the fields wide enough to type an address in.
+	// At the window's least size, the two fields and the button still stand
+	// in one row, the fields wide enough to type an address in, and the
+	// three kernels in a row of their own above it.
 	tt.SetSize(860, 600)
 	tt.Frame()
-	row, _ := tt.Find("内核类型")
-	for name, least := range map[string]float32{"内核类型": 100, "控制器地址": 150, "密钥": 150, "添加": 1} {
+	row, _ := tt.Find("控制器地址")
+	for name, least := range map[string]float32{"控制器地址": 150, "密钥": 150, "添加": 1} {
 		r, ok := tt.Find(name)
 		if !ok || r.W < least || r.X < 0 || r.X+r.W > 860 || r.Y < row.Y || r.Y+r.H > row.Y+row.H {
 			t.Errorf("%s at %+v in a window 860 wide, the row at %+v", name, r, row)
+		}
+	}
+	if r, ok := tt.Find("内核类型"); !ok || r.W < 150 || r.X < 0 || r.X+r.W > 860 || r.Y+r.H > row.Y {
+		t.Errorf("the kernels at %+v in a window 860 wide, the fields at %+v", r, row)
+	}
+	for _, name := range manualKernelNames {
+		if !tt.HasText(name) {
+			t.Errorf("no kernel %q to choose: %q", name, tt.Texts())
 		}
 	}
 	capture(t, tt, "settings-kernels-narrow")
@@ -532,6 +550,249 @@ func TestSourcesOfBothKernels(t *testing.T) {
 	}
 	if !tt.HasText("mihomo v1.19.34") || !tt.HasText("sing-box v1.14.8") {
 		t.Errorf("the sources found here are gone: %q", tt.Texts())
+	}
+}
+
+// TestProxyModeAndCountingKernel is the settings saying how this computer
+// sends its traffic to a proxy, and an Xray among the sources: a kernel
+// that counts by outbound has no connections to count.
+func TestProxyModeAndCountingKernel(t *testing.T) {
+	a, back := newTestApp(t)
+	back.status[0].Kernel = collector.KernelMihomo
+	back.proxy = sysproxy.State{Mode: sysproxy.ModeSystemProxy, ProxyEnabled: true, ProxyServer: "127.0.0.1:7890",
+		Loopback: true, Port: 7890, OwnerPID: 4242, OwnerProcess: "mihomo.exe"}
+	a.page = pageSettings
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	const hint = "检测到系统代理但尚未连上内核"
+	shows := func(when string, want ...string) {
+		t.Helper()
+		a.ask(true)
+		tt.Frame()
+		tt.Frame()
+		for _, s := range want {
+			if _, ok := tt.Find(s); !ok {
+				t.Errorf("%s: no %q among %q", when, s, tt.Texts())
+			}
+		}
+	}
+	// The system proxy, and the program it points to. Its kernel is read:
+	// there is nothing to do about it.
+	shows("a system proxy", "本机代理模式", "系统代理 · 127.0.0.1:7890 (mihomo.exe)")
+	if hasTextContaining(tt, hint) {
+		t.Errorf("a hint with a kernel connected: %q", tt.Texts())
+	}
+	if !hasTextContaining(tt, "mihomo、sing-box 与 v2ray/xray") {
+		t.Errorf("the kernels that are found: %q", tt.Texts())
+	}
+	snapshot(t, tt, "settings-proxy")
+
+	// No kernel is read, though a program serves the system proxy.
+	back.status[0].Connected = false
+	shows("a system proxy and no kernel", "系统代理 · 127.0.0.1:7890 (mihomo.exe)")
+	if !hasTextContaining(tt, hint) {
+		t.Errorf("no hint with a system proxy and no kernel: %q", tt.Texts())
+	}
+	snapshot(t, tt, "settings-proxy-hint")
+	// The hint is whole in the window at its least size.
+	tt.SetSize(860, 600)
+	tt.Frame()
+	for _, s := range tt.Texts() {
+		if !strings.Contains(s, hint) {
+			continue
+		}
+		if r, _ := tt.Find(s); r.X < 0 || r.X+r.W > 860 || r.W < 200 {
+			t.Errorf("the hint at %+v in a window 860 wide", r)
+		}
+	}
+	capture(t, tt, "settings-proxy-hint-narrow")
+	tt.SetSize(1060, 740)
+	tt.Frame()
+	// On another computer there is no program to look into.
+	back.proxy = sysproxy.State{Mode: sysproxy.ModeSystemProxy, ProxyEnabled: true, ProxyServer: "10.0.0.2:8080", Port: 8080}
+	shows("a proxy elsewhere", "系统代理 · 10.0.0.2:8080")
+	if hasTextContaining(tt, hint) {
+		t.Errorf("a hint for a proxy on another computer: %q", tt.Texts())
+	}
+
+	// A virtual adapter, both, and neither.
+	back.status[0].Connected = true
+	back.proxy = sysproxy.State{Mode: sysproxy.ModeTUN, TUNs: []string{"mihomo"}}
+	shows("a virtual adapter", "虚拟网卡 (TUN) · mihomo")
+	snapshot(t, tt, "settings-tun")
+	back.proxy = sysproxy.State{Mode: sysproxy.ModeBoth, ProxyEnabled: true, ProxyServer: "127.0.0.1:7890",
+		OwnerProcess: "mihomo.exe", TUNs: []string{"mihomo"}}
+	shows("both", "系统代理 (127.0.0.1:7890) + 虚拟网卡 (mihomo)")
+	back.proxy = sysproxy.State{}
+	shows("neither", "本机代理模式", "未检测到系统代理或虚拟网卡")
+	if hasTextContaining(tt, hint) || hasTextContaining(tt, "系统代理 ·") || hasTextContaining(tt, "虚拟网卡 (") {
+		t.Errorf("with neither: %q", tt.Texts())
+	}
+
+	// An Xray found here, beside the mihomo.
+	back.proxy = sysproxy.State{Mode: sysproxy.ModeSystemProxy, ProxyEnabled: true, ProxyServer: "127.0.0.1:10809",
+		Loopback: true, Port: 10809, OwnerPID: 77, OwnerProcess: "xray.exe"}
+	back.status = append(back.status, collector.Status{
+		Key: "v2ray:127.0.0.1:10085", Name: "127.0.0.1:10085", Kernel: collector.KernelXray, Local: true,
+		Version: "gRPC", Connected: true, Aggregate: true,
+	})
+	shows("an Xray", "系统代理 · 127.0.0.1:10809 (xray.exe)", "127.0.0.1:10085", "xray gRPC",
+		"本机自动发现，已连接，按出站统计", "mihomo v1.19.34", "本机自动发现，已连接，44 条连接，find-process-mode: strict")
+	for _, wrong := range []string{"0 条连接", "v2ray gRPC", "xray v1", "mihomo gRPC"} {
+		if hasTextContaining(tt, wrong) {
+			t.Errorf("%q among %q", wrong, tt.Texts())
+		}
+	}
+	if hasTextContaining(tt, "移除 ") || hasTextContaining(tt, hint) {
+		t.Errorf("a source found here can be removed, or a hint with kernels connected: %q", tt.Texts())
+	}
+	snapshot(t, tt, "settings-xray")
+	tt.SetDark(true)
+	tt.Frame()
+	snapshot(t, tt, "settings-xray-dark")
+
+	// Before it has answered it is the kernel it was added as, and when it
+	// is gone it is not running: neither is counted by outbound.
+	back.status[1] = collector.Status{Key: "v2ray:127.0.0.1:10085", Name: "127.0.0.1:10085", Kernel: collector.KernelXray,
+		Local: true, Version: "gRPC", Aggregate: true}
+	shows("an Xray that stopped", "xray gRPC", "本机自动发现，未运行")
+	if hasTextContaining(tt, "按出站统计") {
+		t.Errorf("a kernel that is gone is counted: %q", tt.Texts())
+	}
+}
+
+// The overview counts the connections of the kernels that list theirs, and
+// says of a kernel that counts by outbound alone that it does.
+func TestOverviewOfACountingKernel(t *testing.T) {
+	a, back := newTestApp(t)
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	if _, ok := tt.Find("44 条连接，来自 Sparkle"); !ok {
+		t.Errorf("the connections of a mihomo: %q", tt.Texts())
+	}
+	xray := collector.Status{Key: "v2ray:127.0.0.1:10085", Name: "127.0.0.1:10085", Kernel: collector.KernelXray,
+		Local: true, Version: "gRPC", Connected: true, Aggregate: true}
+	back.status = append(back.status, xray)
+	a.ask(true)
+	tt.Frame()
+	if _, ok := tt.Find("44 条连接，来自 2 个内核"); !ok {
+		t.Errorf("the connections of a mihomo beside an Xray: %q", tt.Texts())
+	}
+	back.status = []collector.Status{xray}
+	a.ask(true)
+	tt.Frame()
+	if _, ok := tt.Find("按出站统计，来自 127.0.0.1:10085"); !ok || hasTextContaining(tt, "0 条连接") {
+		t.Errorf("an Xray alone: %q", tt.Texts())
+	}
+}
+
+// TestAddingAV2Ray adds the API of a v2ray or an Xray by hand: one choice
+// for both, at an address without a secret, told from the other kernels
+// at that address, and removed.
+func TestAddingAV2Ray(t *testing.T) {
+	a, back := newTestApp(t)
+	a.page = pageSettings
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	click := func(s string) {
+		t.Helper()
+		if err := tt.Click(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A secret typed for another kernel.
+	click("密钥")
+	tt.Type("left-over")
+	if a.newSecret != "left-over" {
+		t.Fatalf("the secret typed: %q", a.newSecret)
+	}
+	click("v2ray / xray")
+	tt.Frame()
+	if a.newKernel != 2 || a.manualKernel() != collector.KernelV2Ray {
+		t.Fatalf("the kernel chosen: %d, %s", a.newKernel, a.manualKernel())
+	}
+	// The field for a secret takes none, and the one typed before is
+	// neither shown nor lost.
+	tt.Click("密钥")
+	tt.Type("typed-into-nothing")
+	tt.Frame()
+	if a.noSecret != "" || a.newSecret != "left-over" || a.newAddr != "" {
+		t.Errorf("after typing a secret a v2ray takes none of: %q, %q, address %q", a.noSecret, a.newSecret, a.newAddr)
+	}
+	snapshot(t, tt, "settings-v2ray-form")
+	// Nothing to add without an address.
+	tt.Click("添加")
+	tt.Frame()
+	if len(back.manual) != 0 {
+		t.Fatalf("added without an address: %+v", back.manual)
+	}
+
+	add := func(kernel, addr string) {
+		t.Helper()
+		click(kernel)
+		click("控制器地址")
+		tt.Type(addr)
+		click("添加")
+		tt.Frame()
+	}
+	want := collector.Manual{Kernel: collector.KernelV2Ray, Addr: "127.0.0.1:10085"}
+	add("v2ray / xray", want.Addr)
+	if len(back.manual) != 1 || back.manual[0] != want {
+		t.Fatalf("manual %+v, want %+v", back.manual, want)
+	}
+	if got := collector.ManualKey(back.manual[0]); got != "v2ray:127.0.0.1:10085" {
+		t.Errorf("added as %q", got)
+	}
+	// The fields are empty for the next, of the same kernel.
+	if a.newAddr != "" || a.newSecret != "" || a.noSecret != "" || a.newKernel != 2 || a.settingsErr != "" {
+		t.Errorf("after adding: address %q, secrets %q %q, kernel %d, error %q", a.newAddr, a.newSecret, a.noSecret, a.newKernel, a.settingsErr)
+	}
+	// What answers there is an Xray, which counts by outbound.
+	for _, s := range []string{"移除 v2ray 127.0.0.1:10085", "xray gRPC", "已连接，按出站统计"} {
+		if _, ok := tt.Find(s); !ok {
+			t.Errorf("no %q among %q", s, tt.Texts())
+		}
+	}
+	snapshot(t, tt, "settings-v2ray-added")
+
+	// The same API, however its address is written, is the same source.
+	add("v2ray / xray", "grpc://127.0.0.1:10085/")
+	if len(back.manual) != 1 || !tt.HasText("这个地址已经添加过了。") {
+		t.Errorf("added twice: %+v, %q", back.manual, tt.Texts())
+	}
+	a.newAddr = ""
+	// A mihomo and a sing-box at that address are others.
+	mihomo := collector.Manual{Kernel: collector.KernelMihomo, Addr: want.Addr}
+	add("mihomo", mihomo.Addr)
+	singbox := collector.Manual{Kernel: collector.KernelSingBox, Addr: want.Addr}
+	add("sing-box", singbox.Addr)
+	if len(back.manual) != 3 || back.manual[1] != mihomo || back.manual[2] != singbox || a.settingsErr != "" {
+		t.Fatalf("manual %+v, error %q", back.manual, a.settingsErr)
+	}
+
+	// Each row of that address has a button of its own.
+	for _, step := range []struct {
+		click string
+		left  []collector.Manual
+	}{
+		{"移除 v2ray 127.0.0.1:10085", []collector.Manual{mihomo, singbox}},
+		{"移除 sing-box 127.0.0.1:10085", []collector.Manual{mihomo}},
+		{"移除 127.0.0.1:10085", nil},
+	} {
+		click(step.click)
+		tt.Frame()
+		tt.Frame()
+		if len(back.manual) != len(step.left) {
+			t.Fatalf("after %s: manual %+v, want %+v", step.click, back.manual, step.left)
+		}
+		for i, m := range step.left {
+			if back.manual[i] != m {
+				t.Fatalf("after %s: manual %+v, want %+v", step.click, back.manual, step.left)
+			}
+		}
+	}
+	if hasTextContaining(tt, "移除 ") || tt.HasText("127.0.0.1:10085") || tt.HasText("xray gRPC") || tt.HasText("按出站统计") {
+		t.Errorf("the sources removed still show: %q", tt.Texts())
 	}
 }
 
@@ -701,6 +962,7 @@ func TestFormat(t *testing.T) {
 		"pipe:sing-box":           "sing-box",
 		"tcp:192.168.1.1:9090":    "192.168.1.1:9090",
 		"singbox:127.0.0.1:29091": "sing-box 127.0.0.1:29091",
+		"v2ray:127.0.0.1:10085":   "v2ray 127.0.0.1:10085",
 		"elsewhere":               "elsewhere",
 	} {
 		if got := sourceLabel(key); got != want {
@@ -712,10 +974,17 @@ func TestFormat(t *testing.T) {
 	if sourceLabel("tcp:127.0.0.1:9090") == sourceLabel("singbox:127.0.0.1:9090") {
 		t.Error("the two kernels at one address have one label")
 	}
+	if v2 := sourceLabel("v2ray:127.0.0.1:9090"); v2 == sourceLabel("tcp:127.0.0.1:9090") || v2 == sourceLabel("singbox:127.0.0.1:9090") {
+		t.Error("a v2ray and another kernel at one address have one label")
+	}
 	for s, want := range map[collector.Status]string{
 		{Version: "v1.19.34"}: "mihomo v1.19.34",
 		{Kernel: collector.KernelMihomo, Version: "v1.19.34"}: "mihomo v1.19.34",
 		{Kernel: collector.KernelSingBox, Version: "v1.14.8"}: "sing-box v1.14.8",
+		// These tell no version: what is known is what they speak.
+		{Kernel: collector.KernelXray, Version: "gRPC", Aggregate: true}:  "xray gRPC",
+		{Kernel: collector.KernelV2Ray, Version: "gRPC", Aggregate: true}: "v2ray gRPC",
+		{Kernel: collector.KernelV2Ray}:                                   "v2ray",
 		// Before it has answered.
 		{Kernel: collector.KernelSingBox}: "sing-box",
 		{}:                                "",
