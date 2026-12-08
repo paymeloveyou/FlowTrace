@@ -304,7 +304,7 @@ func (a *app) todayCard(c *ui.Context) {
 	l := lookOf(c.Theme())
 	ov := &a.data.ov
 	today := ov.today.All().Bytes()
-	card(c).Grow(3).Basis(0).MinWidth(0).Label("今天").Children(func() {
+	card(c).Grow(1).Basis(0).MinWidth(0).Label("今天").Children(func() {
 		kicker(c, "今天")
 		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Children(func() {
 			v, u := splitBytes(today)
@@ -364,7 +364,7 @@ func (a *app) monthCard(c *ui.Context) {
 	month := ov.month.All().Bytes()
 	now := a.now()
 	end := ov.monthStart.AddDate(0, 1, 0)
-	card(c).Grow(3).Basis(0).MinWidth(0).Label("本月").Children(func() {
+	card(c).Grow(1).Basis(0).MinWidth(0).Label("本月").Children(func() {
 		kicker(c, "本月")
 		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Children(func() {
 			v, u := splitBytes(month)
@@ -555,7 +555,7 @@ func (a *app) ringCard(c *ui.Context) {
 	for _, part := range parts {
 		whole += part.bytes
 	}
-	card(c).Grow(2).Basis(0).MinWidth(0).Label("代理与直连").Children(func() {
+	card(c).Grow(1).Basis(0).MinWidth(0).Label("代理与直连").Children(func() {
 		kicker(c, "代理与直连 · "+periodLabels[a.period]).SingleLine()
 		t := float64(a.drawn)
 		ui.Box(c).Height(116).Label("各出口节点的份额").Draw(func(p *ui.Painter, r ui.Rect) {
@@ -668,7 +668,9 @@ func (a *app) clockCard(c *ui.Context) {
 	if a.period > 0 {
 		day = "平均每天"
 	}
-	card(c).Grow(5).Basis(0).MinWidth(0).Label("一天里的流量").Children(func() {
+	// 4/12 of the grid: matches todayCard's width so the vertical seam aligns
+	// cleanly down the overview page.
+	card(c).Grow(1).Basis(0).MinWidth(0).Label("一天里的流量").Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
 			cardTop(c, "一天里的流量 · "+periodLabels[a.period], func() {
 				segmented(c, "clockForm", &a.form.Clock, 26, clockFormNames...).Label("一天里的流量：显示方式")
@@ -891,7 +893,10 @@ func (a *app) domainsCard(c *ui.Context) {
 		}
 		a.rank(store.DimHost, periodRanges[a.period], step{store.DimDomain, name})
 	}
-	card(c).Grow(7).Basis(0).MinWidth(0).Label("流量去向").Children(func() {
+	// 8/12 of the grid: each card's zero flex basis floors to its horizontal
+	// padding (2*cardPad), so giving the 2-track card a basis of 4*cardPad+inset
+	// makes clockCard's width equal to todayCard's width at every window size.
+	card(c).Grow(2).Basis(4*cardPad + inset).MinWidth(0).Label("流量去向").Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
 			cardTop(c, "流量去向 · "+periodLabels[a.period], func() {
 				segmented(c, "domainsForm", &a.form.Domains, 26, domainsFormNames...).Label("流量去向：显示方式")

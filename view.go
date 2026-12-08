@@ -41,12 +41,8 @@ func (a *app) view(c *ui.Context) {
 		if tb := c.TitleBar(); tb.Height > 0 {
 			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(tb.Height).DragWindow()
 		}
-		// The page, right of the sidebar's pane; the pane floats over the
-		// window, and is built after the page so that it is painted over
-		// it.
-		// The page's own inset then sets its cards as far from the pane as
-		// from one another.
-		page := ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Left(inset + sidebarWidth)
+		// The page fills the area right of the flush docked sidebar.
+		page := ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Left(sidebarWidth)
 		a.drawn = a.drawIn(c, page)
 		page.Children(func() {
 			switch a.page {
@@ -157,26 +153,43 @@ func (a *app) turn() bool {
 
 // ---- The sidebar ----
 
-// sidebar is the pages and, under them, the kernels being read and the
-// last minute of their traffic: a pane of liquid glass floating over the
-// window, an island with a deep shadow under it, inset from the window's
-// edges as the page's cards are, so that its top and bottom are level
-// with theirs. What is in it is sidebarPad in, its corners concentric
-// with the pane's.
+// sidebar is the navigation rail docked flush against the window's left,
+// top and bottom edges, separated from the page by a crisp hairline. At its
+// foot sits a slim status strip for connected kernels and live rates.
 func (a *app) sidebar(c *ui.Context) {
 	l := lookOf(c.Theme())
-	side := applyGlass(ui.Column(c).Absolute().Top(inset).Left(inset).Bottom(inset).Width(sidebarWidth).
-		Padding(sidebarPad).Radius(paneRadius), l, glassKindSidebar)
-	if c.TitleBar().Height > 0 {
+	tb := c.TitleBar()
+	topPad := float32(12)
+	if tb.Left > 0 && tb.Height > topPad {
+		topPad = tb.Height
+	}
+	var bg ui.Color
+	switch {
+	case c.Preferences().ReduceTransparency:
+		bg = specOf(glassKindSidebar, l.dark).solid
+	case l.dark:
+		bg = ui.RGBA(18, 21, 28, 0.72)
+	default:
+		bg = ui.RGBA(236, 234, 228, 0.72)
+	}
+	divider := l.line
+	if c.Preferences().HighContrast {
+		divider = specOf(glassKindSidebar, l.dark).solidEdge
+	}
+	side := ui.Column(c).Absolute().Top(0).Left(0).Bottom(0).Width(sidebarWidth).
+		Padding(topPad, sidebarPad, sidebarPad, sidebarPad).Background(bg)
+	if tb.Height > 0 {
 		side.DragWindow()
 	}
 	side.Children(func() {
-		ui.Row(c).Height(rowHeight+4).Padding(0, 8).Gap(10).AlignItems(ui.Center).Children(func() {
+		// Crisp 1px right divider separating the flush rail from the page.
+		ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Width(1).PassThrough().Background(divider)
+		ui.Row(c).Height(rowHeight).Padding(0, 6).Gap(10).AlignItems(ui.Center).Children(func() {
 			// The mark: a crystal in the colors of traffic, from a light indigo
 			// through the indigo of the proxies to the sand of what goes direct,
 			// light along its upper left and over its top, glowing a little.
 			white := ui.RGB(255, 255, 255)
-			ui.Box(c).Size(30, 30).Radius(concentric(paneRadius, sidebarPad)-3).Shrink(0).Center().
+			ui.Box(c).Size(28, 28).Radius(sidebarItemRadius).Shrink(0).Center().
 				LinearGradient(ui.LinearGradient{Angle: 135, Oklab: true, Stops: []ui.GradientStop{
 					{Color: ui.Hex("#8397e8"), At: 0}, {Color: ui.Hex("#4b64cf"), At: 0.52}, {Color: ui.Hex("#c29b62"), At: 1},
 				}}).
@@ -186,9 +199,9 @@ func (a *app) sidebar(c *ui.Context) {
 				Draw(func(p *ui.Painter, r ui.Rect) {
 					// The light over its top, within its border.
 					p.FillGradient(ui.Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H * 0.5},
-						ui.LinearGradient{Angle: 180, From: white.Alpha(0.38), To: white.Alpha(0)}, 8)
+						ui.LinearGradient{Angle: 180, From: white.Alpha(0.38), To: white.Alpha(0)}, 6)
 				}).Children(func() {
-				ui.Icon(c, iconLive).Size(18, 18).TextColor(white)
+				ui.Icon(c, iconLive).Size(16, 16).TextColor(white)
 			})
 			ui.Text(c, "FlowTrace").FontSize(15).FontWeight(600).NoWrap()
 		})
@@ -206,13 +219,12 @@ func (a *app) sidebar(c *ui.Context) {
 
 func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 	l := lookOf(c.Theme())
-	// The items' corners follow the pane's, sidebarPad in.
-	radius := concentric(paneRadius, sidebarPad)
-	item := ui.RadioBase(c.Key(id), &a.page, id).Height(38).Padding(0, 12).Gap(10).Radius(radius).AlignItems(ui.Center)
+	radius := float32(sidebarItemRadius)
+	item := ui.RadioBase(c.Key(id), &a.page, id).Height(36).Padding(0, 10).Gap(10).Radius(radius).AlignItems(ui.Center)
 	chosen := a.page == id
 	switch {
 	case chosen:
-		// The page chosen is a raised lens of bright glass on the pane.
+		// The page chosen is a raised lens of bright glass on the rail.
 		applyLiquidDrop(item, l, radius)
 	case item.Hovered():
 		// Under the pointer, a sheet of light.
@@ -223,7 +235,7 @@ func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 		item.Background(sheet)
 	}
 	item.Children(func() {
-		mark := ui.Icon(c, icon).Size(18, 18)
+		mark := ui.Icon(c, icon).Size(17, 17)
 		name := ui.Text(c, label).FontSize(13).SingleLine()
 		if chosen {
 			name.FontWeight(600)
@@ -236,27 +248,32 @@ func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 	})
 }
 
-// statusFoot shows, under the pages, the kernels read, a line of the last
-// minute of traffic and the rates now.
+// statusFoot shows a quiet, slim status strip at the foot of the sidebar:
+// connected kernels and live download/upload rates, without nested recessed
+// chrome or a duplicate sparkline.
 func (a *app) statusFoot(c *ui.Context) {
 	l := lookOf(c.Theme())
 	live := a.col.Live(a.now())
-	// A well sunk into the pane, its corners following the pane's.
-	applyRecessedWell(ui.Column(c).Padding(12).Gap(10), l, concentric(paneRadius, sidebarPad)).Children(func() {
+	bg := ui.RGBA(255, 255, 255, 0.56)
+	if l.dark {
+		bg = ui.RGBA(255, 255, 255, 0.045)
+	}
+	if c.Preferences().ReduceTransparency {
+		bg = specOf(glassKindSurface, l.dark).solid
+	}
+	ui.Column(c).Padding(8, 10).Gap(6).Radius(sidebarItemRadius).Background(bg).Border(1, l.line).Children(func() {
 		connected := 0
 		for _, s := range a.data.status {
 			if !s.Connected {
 				continue
 			}
 			connected++
-			ui.Row(c.Key(s.Key)).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key(s.Key)).Gap(6).AlignItems(ui.Center).Children(func() {
 				glowDot(c, l.good)
-				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-					ui.Text(c, s.Name).FontSize(12).FontWeight(600).SingleLine()
-					if s.Version != "" {
-						ui.Text(c, kernelVersion(s)).FontSize(11).TextColor(l.mute).SingleLine()
-					}
-				})
+				ui.Text(c, s.Name).FontSize(12).FontWeight(600).SingleLine().Grow(1).Basis(0).MinWidth(0)
+				if s.Version != "" {
+					ui.Text(c, s.Version).FontSize(10.5).TextColor(l.mute).NoWrap()
+				}
 			})
 		}
 		if connected == 0 {
@@ -266,28 +283,10 @@ func (a *app) statusFoot(c *ui.Context) {
 			})
 			return
 		}
-		// The last minute, downloads, as a quiet line.
-		minute := live[len(live)-60:]
-		ui.Box(c).Height(26).Label("最近一分钟的下载速度").Draw(func(p *ui.Painter, r ui.Rect) {
-			var top float64
-			for _, s := range minute {
-				top = max(top, s.Down)
-			}
-			pts := make([]ui.Point, len(minute))
-			for i, s := range minute {
-				v := float32(0)
-				if top > 0 {
-					v = float32(s.Down / top)
-				}
-				pts[i] = ui.Point{X: r.X + r.W*float32(i)/float32(len(minute)-1), Y: r.Y + r.H - 2 - (r.H-4)*v}
-			}
-			// In the indigo of the proxies, lighter towards now.
-			fadeArea(p, pts, r.Y+r.H, l.proxy, 0.26)
-			p.StrokePathGradient(curve(pts), 1.4, ui.LinearGradient{Angle: 90, From: l.proxy.Alpha(0.55), To: l.proxyHi, Oklab: true})
-		})
 		down, up := rateNow(live)
-		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 			rate(c, iconDown, formatRate(down), "下载速度")
+			ui.Spacer(c)
 			rate(c, iconUp, formatRate(up), "上传速度")
 		})
 	})
@@ -310,38 +309,49 @@ func rate(c *ui.Context, icon *ui.SVG, value, label string) {
 
 // ---- A page ----
 
-// frame is a page: its body, and over the top of it a row with the page's
-// title at one end and its controls of glass at the other. A body that
-// scrolls goes under the row, blurring the more the nearer the top, and
-// the controls bend it as it passes under them.
+// frame is a page: a dedicated top window drag strip clear of caption
+// buttons, a page header row aligned 100% left-to-right with the content
+// column below it, and a centered body bounded to contentMaxWidth on wide
+// and fullscreen displays. Scrollable pages scroll cleanly beneath the
+// header with a soft progressive blur.
 func (a *app) frame(c *ui.Context, scrolls bool, bar, body func()) {
-	// The row stands in the title bar, clear of the window's buttons.
 	tb := c.TitleBar()
-	top, right := float32(inset), float32(inset)
+	top := float32(pagePad)
 	if tb.Height > 0 {
-		right += tb.Right
+		top = tb.Height + 4
 	}
 	under := top + rowHeight + gapRow
 	if scrolls {
-		ui.Scroll(c.Key(a.page)).Fill().Padding(under, inset, inset, inset).ScrollbarInsets(under, 0, 0).Gap(inset).Children(body)
+		ui.Scroll(c.Key(a.page)).Fill().Padding(under, pagePad, pagePad, pagePad).ScrollbarInsets(under, 0, 0).Children(func() {
+			ui.Row(c).Justify(ui.Center).Children(func() {
+				ui.Column(c).Grow(1).Basis(0).MaxWidth(contentMaxWidth).MinWidth(0).Gap(inset).Children(body)
+			})
+		})
 		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(top + rowHeight + 10).PassThrough().
 			Material(glass.Blur{Radius: 10, Mask: &ui.LinearGradient{
 				From: ui.RGB(0, 0, 0), To: ui.Transparent, Angle: 180, Start: 0.4, End: 1,
 			}})
 	} else {
-		ui.Column(c).Fill().Padding(under, inset, inset, inset).Gap(inset).Children(body)
+		ui.Row(c).Fill().Padding(under, pagePad, pagePad, pagePad).Justify(ui.Center).AlignItems(ui.Stretch).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).MaxWidth(contentMaxWidth).MinWidth(0).MinHeight(0).Gap(inset).Children(body)
+		})
 	}
-	// The band the row stands in moves the window, as a title bar does: it
-	// takes the press wherever no control of the row does. The row itself
-	// lets the pointer through, so a handle of its own would take nothing.
+	// The band above the body moves the window, as a title bar does: it takes
+	// the press wherever no control of the header row does.
 	if tb.Height > 0 {
 		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(under).DragWindow()
 	}
-	row := ui.Row(c).Absolute().Top(top).Left(inset).Right(right).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).PassThrough()
+	barWrap := ui.Row(c).Absolute().Top(top).Left(0).Right(0).Padding(0, pagePad).Height(rowHeight).Justify(ui.Center).PassThrough()
 	if tb.Height > 0 {
-		row.DragWindow()
+		barWrap.DragWindow()
 	}
-	row.Children(bar)
+	barWrap.Children(func() {
+		row := ui.Row(c).Grow(1).Basis(0).MaxWidth(contentMaxWidth).MinWidth(0).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).PassThrough()
+		if tb.Height > 0 {
+			row.DragWindow()
+		}
+		row.Children(bar)
+	})
 }
 
 func pageTitle(c *ui.Context, title string) ui.Element {
