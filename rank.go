@@ -76,7 +76,7 @@ func (a *app) ranking(c *ui.Context) {
 				a.processHint(c, msg, canEnable)
 			}
 		}
-		if a.form.Rank != rankMap && a.mapExp.active {
+		if a.form.Rank != rankMap && a.mapExp.active() {
 			a.mapExp.clear()
 		}
 		// The treemap's zoom is of the treemap alone, in one range, source
@@ -513,7 +513,10 @@ func emptyText(li *listing) string {
 // rankMap shows the names as a treemap: how the whole is shared between
 // what was proxied and what was not, and among the names of each. A click
 // expands a name in place to show its next dimension while keeping siblings
-// visible around it; clicking the rest of a kind lists them.
+// visible around it, and a click on a name inside it expands that one in
+// its turn, in place as well, as deep as there are dimensions; only a
+// container's "明细" leaves for the page of its name. Clicking the rest of a
+// kind lists them.
 func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 	l := lookOf(c.Theme())
 	d := &a.data
@@ -523,18 +526,20 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 	m := li.tiles
 	whole := m.whole()
 	canOpen := a.canOpen(fresh)
-	a.mapExp.syncContext(d.key + "\x00" + li.query)
-	if a.mapExp.active && !canOpen {
-		a.mapExp.clear()
+	exp := &a.mapExp
+	exp.syncContext(d.key + "\x00" + li.query)
+	if exp.active() && !canOpen {
+		exp.clear()
 	}
-	// Escape goes one way out at a time: it collapses the tile expanded in
-	// place, and with none expanded steps back up a level, zooming out. In
-	// the search it is the field's own.
+	// Escape goes one way out at a time: it collapses the deepest tile
+	// expanded in place, one level each time, and with none expanded steps
+	// back up a level of the page, zooming out. In the search it is the
+	// field's own.
 	escBack := false
 	switch {
-	case a.mapExp.active:
+	case exp.active():
 		if c.Shortcut(0, ui.KeyEscape) {
-			a.mapExp.collapse()
+			exp.pop()
 			c.Invalidate()
 		}
 	case len(a.steps) > 0 && !a.search.Focused(c):
@@ -544,21 +549,22 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 		// Nothing to zoom into, or back out to.
 		a.mapZoom.settle()
 	}
-	if a.mapExp.active && !a.search.Focused(c) {
+	// The arrows step the deepest tile expanded among its siblings.
+	if exp.active() && !a.search.Focused(c) {
 		switch {
 		case c.Shortcut(0, ui.KeyLeft):
-			if a.mapExp.step(-1) {
+			if exp.step(-1) {
 				a.loadMapSub()
 				c.Invalidate()
 			}
 		case c.Shortcut(0, ui.KeyRight):
-			if a.mapExp.step(1) {
+			if exp.step(1) {
 				a.loadMapSub()
 				c.Invalidate()
 			}
 		}
 	}
-	if a.mapExp.active && fresh {
+	if exp.active() && fresh {
 		a.loadMapSub()
 	}
 	var res rankMapResult
@@ -585,7 +591,7 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 				})
 			}
 			ui.Spacer(c).MinWidth(0)
-			if a.mapExp.active {
+			if exp.active() {
 				reset := ui.ButtonBase(c.Key("reset-expand")).Height(24).Padding(0, 8, 0, 10).Radius(12).
 					Row().Gap(4).AlignItems(ui.Center).Shrink(0).
 					Background(l.faint).
@@ -620,47 +626,98 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 		}
 		a.lines(res.lined, missing)
 	})
+	// What was clicked, the nearest way out first. The levels are as they
+	// were built: a click is on what a frame showed.
+	depth := exp.depth()
 	switch {
 	case escBack:
 		a.zoomBack(len(a.steps) - 1)
 		c.Invalidate()
 	case resetClicked || res.collapsed:
-		a.mapExp.collapse()
+		exp.collapseAll()
 		c.Invalidate()
-	case res.stepDelta != 0 && a.mapExp.active:
-		if a.mapExp.step(res.stepDelta) {
+	case res.popped && depth > 0:
+		exp.pop()
+		c.Invalidate()
+	case res.popTo > 0 && depth > 0:
+		// A level of the outer container's trail: back to it.
+		exp.popTo(res.popTo)
+		c.Invalidate()
+	case res.innerStep != 0 && depth >= 2:
+		if exp.stepDeepest(res.innerStep) {
 			a.loadMapSub()
 			c.Invalidate()
 		}
-	case res.openFull && a.mapExp.active:
-		// The level below unfolds out of the expanded container.
-		parent := a.mapExp.key
-		a.zoomInto(res.focusRect, res.focusColor, func() { a.open(parent) })
+	case res.stepDelta != 0 && depth > 0:
+		if exp.stepTop(res.stepDelta) {
+			a.loadMapSub()
+			c.Invalidate()
+		}
+	case res.innerOpenFull && depth >= 2:
+		// The page of the deepest name unfolds out of the nested container:
+		// every level expanded is a choice made on the way to it.
+		path := exp.frames
+		a.zoomInto(res.innerFocusRect, res.innerFocusColor, func() { a.openPath(path) })
 		c.Invalidate()
-	case res.subClick != nil && a.mapExp.active:
-		parent, subDim, child := a.mapExp.key, a.mapExp.subDim, res.subClick.Key
-		switch {
-		case res.subClick.Rest > 0:
+	case res.openFull && depth > 0:
+		// The page of the name the outer container shows the inside of
+		// unfolds out of it: the tile of the treemap, or, deeper, the level
+		// above the deepest.
+		path := exp.frames[:max(depth-1, 1)]
+		a.zoomInto(res.focusRect, res.focusColor, func() { a.openPath(path) })
+		c.Invalidate()
+	case res.leafClick != nil && depth >= 2:
+		// A name inside the nested container.
+		it := res.leafClick
+		if it.Rest > 0 {
 			// The rest are in the list, which has no zoom.
 			a.mapZoom.clear()
-			a.open(parent)
+			a.openPath(exp.frames)
 			a.form.Rank = rankList
-		case len(a.steps) < len(drillDims)-2:
-			// The level below unfolds out of the child tile clicked.
-			a.zoomInto(res.subRect, res.subColor, func() { a.openSub(parent, subDim, child) })
+		} else if subDim, ok := a.nextExpandDim(exp.frames); ok {
+			// It expands in place in its turn, a level deeper. With no
+			// dimension left to show inside it, it stays as it is.
+			exp.focusChild(exp.frames[depth-1].subDim, it.Key, it.Proxied, subDim)
+			a.loadMapSub()
+		}
+		c.Invalidate()
+	case res.bodyClick != nil && depth > 0:
+		// A name in the outer container's body: one inside the tile of the
+		// treemap, or, with a tile expanded there, one of that tile's
+		// siblings.
+		it := res.bodyClick
+		switch {
+		case it.Rest > 0:
+			// The rest are in the list, which has no zoom: those of the
+			// level the body shows the names of.
+			a.mapZoom.clear()
+			a.openPath(exp.frames[:max(depth-1, 1)])
+			a.form.Rank = rankList
+		case depth >= 2:
+			// A sibling takes the deepest level's place.
+			deepest := exp.frames[depth-1]
+			exp.focusChild(deepest.dim, it.Key, it.Proxied, deepest.subDim)
+			a.loadMapSub()
 		default:
-			a.zoomInto(res.focusRect, res.focusColor, func() { a.open(parent) })
+			// It expands in place inside the tile of the treemap. With no
+			// dimension left to show inside it, it stays as it is.
+			if subDim, ok := a.nextExpandDim(exp.frames); ok {
+				exp.focusChild(exp.frames[0].subDim, it.Key, it.Proxied, subDim)
+				a.loadMapSub()
+			}
 		}
 		c.Invalidate()
 	case res.clicked != nil:
 		if res.clicked.Rest > 0 {
 			// The rest are in the list, past the first.
-			a.mapExp.clear()
+			exp.clear()
 			a.form.Rank = rankList
 			c.Invalidate()
 		} else if canOpen {
-			if subDim, ok := a.nextDrillDim(); ok {
-				a.mapExp.focus(res.clicked.Key, res.clicked.Proxied, subDim)
+			// A tile of the treemap itself: it expands in place, in the
+			// place of another that was, with what was expanded inside that.
+			if subDim, ok := a.nextExpandDim(nil); ok {
+				exp.focusTop(d.by, res.clicked.Key, res.clicked.Proxied, subDim)
 				a.loadMapSub()
 				c.Invalidate()
 			} else {

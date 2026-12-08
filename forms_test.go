@@ -166,8 +166,8 @@ func TestRankingForms(t *testing.T) {
 	tt.Frame()
 	tt.Advance(expandOpenSettle + 50*time.Millisecond)
 	tt.Frame()
-	if !a.mapExp.active || len(a.steps) != 0 || !tt.HasText("rr3---sn-abc.googlevideo.com") {
-		t.Errorf("expanded: active=%v steps=%+v texts=%q", a.mapExp.active, a.steps, tt.Texts())
+	if a.mapExp.depth() != 1 || len(a.steps) != 0 || !tt.HasText("rr3---sn-abc.googlevideo.com") {
+		t.Errorf("expanded: depth=%d steps=%+v texts=%q", a.mapExp.depth(), a.steps, tt.Texts())
 	}
 	// Clicking "明细" in the expanded header enters the full drill-down page.
 	if err := tt.Click("查看 googlevideo.com 的明细"); err != nil {

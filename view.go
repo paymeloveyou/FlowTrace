@@ -143,6 +143,8 @@ func (a *app) turn() bool {
 	// The treemap's zoom is of the ranking as it was left: another page, or
 	// the ranking opened anew, starts without one.
 	a.mapZoom.clear()
+	// So are the tiles expanded in place in it.
+	a.mapExp.clear()
 	// The ranking opened from a chart starts where the chart pointed.
 	if !a.arrived {
 		a.steps, a.byIndex, a.query = nil, 0, ""

@@ -970,24 +970,38 @@ func (a *app) open(name string) {
 	a.byIndex, a.selected, a.query = 0, -1, ""
 }
 
-// openSub looks into a child inside an expanded treemap tile: first the
-// parent of the current dimension, then the child of subDim.
-func (a *app) openSub(parent string, subDim store.Dim, child string) {
+// openPath looks into the names expanded in place in the treemap, the
+// outermost first: each is a choice made on the way in, as far as a
+// dimension is left to list by after it. The page it shows is the names'
+// own, with nothing expanded in it.
+func (a *app) openPath(path []expandLevel) {
+	for i := range path {
+		if len(a.steps) >= len(drillDims)-1 {
+			break
+		}
+		a.steps = append(a.steps, step{Dim: path[i].dim, Name: path[i].key})
+	}
 	a.mapExp.clear()
-	a.steps = append(a.steps, step{Dim: a.by(), Name: parent}, step{Dim: subDim, Name: child})
 	a.byIndex, a.selected, a.query = 0, -1, ""
 }
 
-// nextDrillDim is the first dimension available once a name of the current
-// dimension is chosen.
-func (a *app) nextDrillDim() (store.Dim, bool) {
-	cur := a.by()
+// nextExpandDim is the first dimension left to look into below the names
+// expanded in place in the treemap: the one after those chosen on the way
+// in (a.steps), the one listed (a.by()), and those of frames, each the
+// dimension of a tile expanded and the one that shows inside it. With no
+// frames it is what shows inside a tile of the treemap itself; with frames,
+// what shows inside a tile of the deepest of them. A host is of one domain:
+// no domains to tell apart in it.
+func (a *app) nextExpandDim(frames []expandLevel) (store.Dim, bool) {
+	by := a.by()
 	for _, d := range drillDims {
-		taken := d == cur || (cur == store.DimHost && d == store.DimDomain)
+		takes := func(x store.Dim) bool { return x == d || (x == store.DimHost && d == store.DimDomain) }
+		taken := takes(by)
 		for _, s := range a.steps {
-			if s.Dim == d || (s.Dim == store.DimHost && d == store.DimDomain) {
-				taken = true
-			}
+			taken = taken || takes(s.Dim)
+		}
+		for i := range frames {
+			taken = taken || takes(frames[i].dim) || takes(frames[i].subDim)
 		}
 		if !taken {
 			return d, true

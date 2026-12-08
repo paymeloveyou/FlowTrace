@@ -436,6 +436,10 @@ type mapTileOpts struct {
 	tierW      float32 // optional destination width/height to lock typography tier during motion
 	tierH      float32
 	slideY     float32 // optional vertical entrance offset in DIPs
+	// keyPrefix sets the tile's key apart from those of the other layers of
+	// the treemap: a name may be a tile of several at once, as a domain and
+	// the host of its own name.
+	keyPrefix string
 }
 
 func (a *app) mapTileEx(c *ui.Context, it *mapItem, r ui.Rect, rank, of int, whole int64, lines map[string][]int64, w, h, shown float32, opts mapTileOpts) (clicked, rightClicked, lined bool) {
@@ -463,7 +467,7 @@ func (a *app) mapTileEx(c *ui.Context, it *mapItem, r ui.Rect, rank, of int, who
 	if opts.parentName != "" {
 		shareText = "占 " + opts.parentName + " " + share
 	}
-	cell := ui.Box(c.Key(key)).Absolute().LeftPercent(100 * r.X / w).TopPercent(100 * r.Y / h).
+	cell := ui.Box(c.Key(opts.keyPrefix + key)).Absolute().LeftPercent(100 * r.X / w).TopPercent(100 * r.Y / h).
 		WidthPercent(100 * r.W / w).HeightPercent(100 * r.H / h).Padding(mapGap / 2)
 	tw, th := r.W-mapGap, r.H-mapGap
 	cw, ch := tw, th
