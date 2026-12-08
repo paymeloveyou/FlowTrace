@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -141,6 +142,342 @@ func (e *mapExpand) wantKey() string {
 		return ""
 	}
 	return fmt.Sprintf("%s\x00%t\x00%d\x00%s", e.contextKey, e.proxied, e.subDim, e.key)
+}
+
+// The treemap zooms between the levels of a drill-down (Zoomable Treemap):
+//
+//   - Looking into a name from the expanded container, by one of its child
+//     tiles or by its "明细" button, keeps where the tile clicked stood in the
+//     treemap, as shares of its box. Once the answer of the level below is in,
+//     that level unfolds out of the rectangle until it fills the box: a clip
+//     that opens from it, a short ride and scale of what is inside, a blur
+//     that clears, and a band of light in the tile's color across it.
+//   - Going back up, by the breadcrumbs or by Escape, the level above settles
+//     back from a little nearer, about the tile that was looked into from it.
+//
+// Both run on springs of their own, crisper than the expansion's, and both
+// show at once where less motion is asked for.
+
+var (
+	// zoomInSpring overshoots by a percent or two; zoomOutSpring returns
+	// without overshooting.
+	zoomInSpring  = ui.SpringOptions{Stiffness: 270, Damping: 26}
+	zoomOutSpring = ui.SpringOptions{Stiffness: 320, Damping: 32}
+	zoomInSettle  = zoomInSpring.SettleTime()
+	zoomOutSettle = zoomOutSpring.SettleTime()
+
+	// zoomCenter is what a level zooms about where no tile is kept for it,
+	// as one looked into from the list: the middle of the treemap.
+	zoomCenter = ui.Rect{X: 0.2, Y: 0.2, W: 0.6, H: 0.6}
+)
+
+// zoomOrigin remembers where a drilled-down treemap level came from so that
+// navigating back via breadcrumbs can zoom out toward the same tile.
+type zoomOrigin struct {
+	steps int      // len(a.steps) before drilling down
+	norm  ui.Rect  // normalized 0..1 rect of the clicked tile in the treemap area
+	color ui.Color // node accent color of the clicked tile
+}
+
+// mapZoomState drives fluid zoom-in / zoom-out transitions across treemap
+// drill-down levels.
+type mapZoomState struct {
+	// pending is armed when a treemap click / breadcrumb back triggers a
+	// level change, and starts animating once the new level's fresh data lands.
+	pending     bool
+	active      bool
+	zoomIn      bool
+	targetSteps int      // len(a.steps) we are transitioning into
+	targetKey   string   // a.question() we are transitioning into
+	origin      ui.Rect  // normalized 0..1 rect in treemap area
+	color       ui.Color // accent color for sweep/rim
+	startedAt   time.Time
+
+	// stack stores zoom origins for each drill-down hop so back/breadcrumb
+	// can zoom out toward the matching tile, the shallowest hop first.
+	stack []zoomOrigin
+
+	// contextKey is the range, source and search the origins were kept in:
+	// another lays the levels out anew, and the tiles are elsewhere.
+	contextKey string
+	// drawKey is the answer whose tiles a zoom brought in: they do not fade
+	// in one after another as well while the page draws itself in.
+	drawKey string
+}
+
+// clear forgets the zoom altogether: the transition under way and the
+// origins of every level looked into.
+func (z *mapZoomState) clear() {
+	*z = mapZoomState{}
+}
+
+// clearContext clears the zoom once the ranking shows another range, source
+// or search than ctx, the one it was armed in.
+func (z *mapZoomState) clearContext(ctx string) {
+	if z.contextKey != ctx {
+		z.clear()
+		z.contextKey = ctx
+	}
+}
+
+// settle ends the transition under way where it goes to, and keeps the
+// origins for the way back.
+func (z *mapZoomState) settle() {
+	z.pending, z.active = false, false
+}
+
+// arm starts a transition that waits for its level: setTarget says which.
+func (z *mapZoomState) arm(in bool, origin ui.Rect, color ui.Color) {
+	if origin.W <= 0 || origin.H <= 0 {
+		origin = zoomCenter
+	}
+	z.pending, z.active, z.zoomIn = true, false, in
+	z.origin, z.color = origin, color
+	z.targetSteps, z.targetKey, z.drawKey = -1, "", ""
+}
+
+// armIn arms a zoom out of the tile at origin into the level below it, from
+// a level of steps choices, and keeps the origin for the way back.
+func (z *mapZoomState) armIn(steps int, origin ui.Rect, color ui.Color) {
+	z.dropFrom(steps)
+	z.arm(true, origin, color)
+	z.stack = append(z.stack, zoomOrigin{steps: steps, norm: z.origin, color: color})
+}
+
+// armOut arms a zoom back out to the level above, about the tile at origin.
+func (z *mapZoomState) armOut(origin ui.Rect, color ui.Color) {
+	z.arm(false, origin, color)
+}
+
+// setTarget binds the transition armed to the level it goes to: steps
+// choices and the question key, in the range, source and search ctx.
+func (z *mapZoomState) setTarget(steps int, key, ctx string) {
+	z.targetSteps, z.targetKey, z.contextKey = steps, key, ctx
+}
+
+// dropFrom forgets the origins kept at n choices and deeper: the levels they
+// lead to are left.
+func (z *mapZoomState) dropFrom(n int) {
+	i := len(z.stack)
+	for i > 0 && z.stack[i-1].steps >= n {
+		i--
+	}
+	z.stack = z.stack[:i]
+}
+
+// take is the origin to zoom back out about on returning to n choices: the
+// one kept at that level, or, where a hop went past it, the deepest kept
+// below it. It forgets those of the levels left.
+func (z *mapZoomState) take(n int) (o zoomOrigin, ok bool) {
+	for i := len(z.stack) - 1; i >= 0 && z.stack[i].steps >= n; i-- {
+		if !ok || z.stack[i].steps == n {
+			o, ok = z.stack[i], true
+		}
+	}
+	z.dropFrom(n)
+	return o, ok
+}
+
+// zoomContext is what the origins of the zoom hold in: the range, the source
+// and what is searched for.
+func (a *app) zoomContext() string {
+	ctx := a.rangeName + "\x00" + a.source + "\x00" + strings.ToLower(strings.TrimSpace(a.query))
+	if a.rangeIndex() == rangeCustom {
+		ctx += fmt.Sprintf("\x00%d\x00%d", a.customFrom.Unix(), a.customTo.Unix())
+	}
+	return ctx
+}
+
+// zoomInto looks into a name from the treemap, as open says, and arms the
+// zoom out of the tile at origin into the level that shows then.
+func (a *app) zoomInto(origin ui.Rect, color ui.Color, open func()) {
+	a.mapZoom.armIn(len(a.steps), origin, color)
+	open()
+	a.mapZoom.setTarget(len(a.steps), a.question(), a.zoomContext())
+}
+
+// zoomBack returns to the n first choices, as back does. In the treemap the
+// level above zooms back out about the tile that was looked into from it,
+// and about its middle where none is kept.
+func (a *app) zoomBack(n int) {
+	if n < 0 || n >= len(a.steps) {
+		return
+	}
+	if a.page != pageRank || a.form.Rank != rankMap {
+		a.back(n)
+		return
+	}
+	o, ok := a.mapZoom.take(n)
+	if !ok {
+		o = zoomOrigin{norm: zoomCenter}
+	}
+	a.mapZoom.armOut(o.norm, o.color)
+	a.back(n)
+	a.mapZoom.setTarget(len(a.steps), a.question(), a.zoomContext())
+}
+
+// normRect is r, of a box w by h, as shares of the box: the part of it in
+// the box, a DIP across at the least.
+func normRect(r ui.Rect, w, h float32) ui.Rect {
+	if w <= 0 || h <= 0 {
+		return ui.Rect{}
+	}
+	x0, y0 := clampRange(r.X, 0, w), clampRange(r.Y, 0, h)
+	x1, y1 := clampRange(r.X+r.W, x0, w), clampRange(r.Y+r.H, y0, h)
+	rw, rh := max(x1-x0, min(1, w-x0)), max(y1-y0, min(1, h-y0))
+	return ui.Rect{X: x0 / w, Y: y0 / h, W: rw / w, H: rh / h}
+}
+
+// zoomInsets is how far in from the edges of a layer w by h a clip stands,
+// top, right, bottom and left, that shows as win once the layer is scaled by
+// s about its middle and then moved by dx and dy: a clip is set in the
+// layer's own box, before its transform.
+func zoomInsets(win ui.Rect, w, h, s, dx, dy float32) (top, right, bottom, left float32) {
+	x0 := w/2 + (win.X-dx-w/2)/s
+	x1 := w/2 + (win.X+win.W-dx-w/2)/s
+	y0 := h/2 + (win.Y-dy-h/2)/s
+	y1 := h/2 + (win.Y+win.H-dy-h/2)/s
+	return y0, w - x1, h - y1, x0
+}
+
+// zoomFrame is the zoom of one frame of the treemap.
+type zoomFrame struct {
+	flying bool    // the layer of the tiles is on its way this frame
+	in     bool    // into a level, not back out of one
+	covers bool    // the tiles show whole: the zoom brings them in, not the page's draw-in
+	p      float32 // the spring: from 0, a little past 1 on the way in, to 1
+	sweepT float32 // the band of light across a level zoomed into, 0 to 1
+	origin ui.Rect // the tile zoomed out of, or about, as shares of the box
+	color  ui.Color
+}
+
+// zoomStep moves the zoom on by a frame of the treemap in area: a transition
+// armed starts once the answer of its level is the one shown, at once where
+// changes show at once (still), and is dropped when another level is asked
+// for meanwhile.
+func (a *app) zoomStep(c *ui.Context, area ui.Element, still bool) zoomFrame {
+	z := &a.mapZoom
+	asked := a.question()
+	if (z.pending || z.active) && (asked != z.targetKey || len(a.steps) != z.targetSteps) {
+		z.settle()
+	}
+	if z.pending && a.data.key == z.targetKey {
+		z.pending = false
+		if !still {
+			z.active, z.startedAt, z.drawKey = true, c.Now(), z.targetKey
+			area.Jump("zoom", 0)
+			area.Jump("zoom-sweep", 0)
+		}
+	}
+	if z.active && still {
+		z.settle()
+	}
+	f := zoomFrame{in: z.zoomIn, p: 1, sweepT: 1, origin: z.origin, color: z.color}
+	if z.active {
+		opts, settle := zoomOutSpring, zoomOutSettle
+		if z.zoomIn {
+			opts, settle = zoomInSpring, zoomInSettle
+			f.sweepT = area.AnimateTo("zoom-sweep", 1, ui.Animation{Duration: expandSweepTime, Ease: expandSweepEase})
+		}
+		f.p = area.Spring("zoom", 1, opts)
+		// Done once the spring is as good as there after its time, or rests
+		// sooner: a spring at rest asks for no frame to end it in.
+		if (c.Now().Sub(z.startedAt) >= settle && math.Abs(float64(f.p-1)) < 0.002) || area.Settled("zoom") {
+			f.p = 1
+			z.active = false
+		}
+		f.flying = z.active
+	}
+	// The tiles a zoom brought in stay whole until the page has drawn itself
+	// in, so that they do not fade back to where its wave across them is.
+	if z.drawKey != "" && !z.active && !z.pending && (a.drawn >= 1 || z.drawKey != a.data.key) {
+		z.drawKey = ""
+	}
+	f.covers = z.drawKey != "" && z.drawKey == a.data.key && a.data.key == asked
+	return f
+}
+
+// place sets the layer of the tiles, w by h, where the zoom has it in this
+// frame. Into a level, a clip opens from the tile clicked to the whole box
+// while what is inside rides in from the tile's side, grows the last of the
+// way and clears. Back out of one, the level starts a little nearer, about
+// the tile it was entered by, and a little faint: nothing of it is clipped
+// but what the scale carries past the box.
+func (f zoomFrame) place(layer ui.Element, w, h float32) {
+	if !f.flying {
+		return
+	}
+	z := clamp01(f.p)
+	k := 1 - z
+	box := ui.Rect{W: w, H: h}
+	o := ui.Rect{X: f.origin.X * w, Y: f.origin.Y * h, W: f.origin.W * w, H: f.origin.H * h}
+	if !f.in {
+		scale := 1 + 0.10*k
+		dx := (w/2 - (o.X + o.W/2)) * k * 0.18
+		dy := (h/2 - (o.Y + o.H/2)) * k * 0.18
+		top, right, bottom, left := zoomInsets(box, w, h, scale, dx, dy)
+		layer.ClipInset(top, right, bottom, left, innerRadius).
+			Scale(scale, scale).Translate(dx, dy).Opacity(0.55 + 0.45*z)
+		return
+	}
+	scale := clampRange(0.88+0.12*f.p, 0.86, 1.015)
+	if z >= 0.995 {
+		// Unclipped, the last of the spring's overshoot settles.
+		if scale != 1 {
+			layer.Scale(scale, scale)
+		}
+		return
+	}
+	dx := (o.X + o.W/2 - w/2) * k * 0.25
+	dy := (o.Y + o.H/2 - h/2) * k * 0.25
+	// The clip shows from the tile's own rectangle to the whole box, whatever
+	// the ride and the scale do to what is inside it.
+	top, right, bottom, left := zoomInsets(lerpRect(o, box, z), w, h, scale, dx, dy)
+	layer.ClipInset(top, right, bottom, left, innerRadius*k).Scale(scale, scale).Translate(dx, dy)
+	if z < 0.94 {
+		if sigma := k * 2.5; sigma > 0.15 {
+			layer.Blur(sigma)
+		}
+	}
+}
+
+// sweeps reports whether the band of light is on its way across the level
+// zoomed into.
+func (f zoomFrame) sweeps() bool {
+	return f.flying && f.in && f.sweepT > 0.01 && f.sweepT < 0.99
+}
+
+// glassSweep is a diagonal band of light in color over the element it is
+// built in, t of the way across it: brightest midway, gone at either end.
+func glassSweep(c *ui.Context, key any, color ui.Color, t float32) ui.Element {
+	l := lookOf(c.Theme())
+	white := ui.RGB(255, 255, 255)
+	return ui.Box(c.Key(key)).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(func(p *ui.Painter, r ui.Rect) {
+		alpha := float32(math.Sin(math.Pi*float64(t))) * 0.48
+		if l.dark {
+			alpha *= 0.85
+		}
+		bandW := r.W * 0.42
+		skew := r.H * 0.36
+		cx := r.X - bandW + (r.W+bandW*2+skew)*t
+		var path ui.Path
+		path.MoveTo(cx-bandW/2, r.Y)
+		path.LineTo(cx+bandW/2, r.Y)
+		path.LineTo(cx+bandW/2-skew, r.Y+r.H)
+		path.LineTo(cx-bandW/2-skew, r.Y+r.H)
+		path.Close()
+		beam := color.Mix(white, 0.62)
+		p.FillPathGradient(&path, ui.LinearGradient{
+			Angle: 112,
+			Stops: []ui.GradientStop{
+				{Color: beam.Alpha(0), At: 0},
+				{Color: color.Alpha(alpha * 0.6), At: 0.32},
+				{Color: white.Alpha(alpha), At: 0.50},
+				{Color: color.Alpha(alpha * 0.45), At: 0.68},
+				{Color: beam.Alpha(0), At: 1},
+			},
+		})
+	})
 }
 
 func mapTileID(it *mapItem) string {
@@ -407,6 +744,14 @@ type rankMapResult struct {
 	collapsed bool     // user requested collapse (header, close button, right-click)
 	stepDelta int      // -1 / +1 when user clicked previous / next stepper
 	lined     []string // hero tiles eligible for sparklines
+
+	// Where a zoom into the level below starts from, as shares 0..1 of the
+	// treemap's box, and in which color: the child tile clicked, and the
+	// expanded container its "明细" button belongs to.
+	subRect    ui.Rect
+	subColor   ui.Color
+	focusRect  ui.Rect
+	focusColor ui.Color
 }
 
 // rankTreemap renders the ranking treemap with Scheme C topology-preserving
@@ -496,7 +841,13 @@ func (a *app) rankTreemap(c *ui.Context, area ui.Element, m *mapData, lines map[
 		dimMix = 1 - clampedP
 	}
 
+	// A zoom between levels brings the tiles in as one: they do not fade in
+	// one after another under it as well.
+	zoom := a.zoomStep(c, area, still)
 	t := a.drawn
+	if zoom.covers {
+		t = 1
+	}
 	n := len(tiles[0]) + len(tiles[1])
 	nextLast := make(map[string]ui.Rect, n)
 
@@ -517,60 +868,74 @@ func (a *app) rankTreemap(c *ui.Context, area ui.Element, m *mapData, lines map[
 	}
 
 	area.Children(func() {
-		at := 0
-		var focusItem *mapItem
-		var focusCur, focusTarget ui.Rect
-		for _, k := range [2]int{major, 1 - major} {
-			if len(rects[k]) != len(tiles[k]) {
-				continue
-			}
-			for i := range tiles[k] {
-				it := &tiles[k][i]
-				tr := rects[k][i]
-				cur, _, _ := interp(mapTileID(it), tr)
-				if hasFocus && k == fk && i == fi {
-					focusItem, focusCur, focusTarget = it, cur, tr
-					at++
+		// The tiles stand in a layer of their own, as large as the area and
+		// there in every frame, which a zoom clips, moves and scales as one.
+		layer := ui.Box(c.Key("zoom-layer")).Fill()
+		zoom.place(layer, w, h)
+		layer.Children(func() {
+			at := 0
+			var focusItem *mapItem
+			var focusCur, focusTarget ui.Rect
+			for _, k := range [2]int{major, 1 - major} {
+				if len(rects[k]) != len(tiles[k]) {
 					continue
 				}
-				shown := stagger(t, at, n, 0.45)
-				// Lock sibling typography tier to its destination rect so text
-				// never jumps size mid-flight while the rubber-sheet stretches.
-				opts := mapTileOpts{
-					dimMix: dimMix,
-					tierW:  tr.W - mapGap,
-					tierH:  tr.H - mapGap,
+				for i := range tiles[k] {
+					it := &tiles[k][i]
+					tr := rects[k][i]
+					cur, _, _ := interp(mapTileID(it), tr)
+					if hasFocus && k == fk && i == fi {
+						focusItem, focusCur, focusTarget = it, cur, tr
+						at++
+						continue
+					}
+					shown := stagger(t, at, n, 0.45)
+					// Lock sibling typography tier to its destination rect so text
+					// never jumps size mid-flight while the rubber-sheet stretches.
+					opts := mapTileOpts{
+						dimMix: dimMix,
+						tierW:  tr.W - mapGap,
+						tierH:  tr.H - mapGap,
+					}
+					hit, rclick, line := a.mapTileEx(c, it, cur, i, len(tiles[k]), whole, lines, w, h, shown, opts)
+					if hit {
+						res.clicked = it
+					}
+					if rclick && hasFocus {
+						res.collapsed = true
+					}
+					if line {
+						res.lined = append(res.lined, it.Key)
+					}
+					at++
 				}
-				hit, rclick, line := a.mapTileEx(c, it, cur, i, len(tiles[k]), whole, lines, w, h, shown, opts)
-				if hit {
-					res.clicked = it
+			}
+			if focusItem != nil {
+				subHit, subAt, openFull, collapsed, stepDelta := a.expandedTile(
+					c, focusItem, focusCur, focusTarget, whole, w, h, springP, sweepT, len(exp.order) > 1,
+				)
+				l := lookOf(c.Theme())
+				res.focusRect = normRect(focusTarget, w, h)
+				res.focusColor = a.nodeColor(l, focusItem.Node, focusItem.Proxied)
+				if subHit != nil {
+					res.subClick = subHit
+					res.subRect = normRect(subAt, w, h)
+					res.subColor = a.nodeColor(l, subHit.Node, subHit.Proxied)
 				}
-				if rclick && hasFocus {
+				if openFull {
+					res.openFull = true
+				}
+				if collapsed {
 					res.collapsed = true
 				}
-				if line {
-					res.lined = append(res.lined, it.Key)
+				if stepDelta != 0 {
+					res.stepDelta = stepDelta
 				}
-				at++
 			}
-		}
-		if focusItem != nil {
-			subHit, openFull, collapsed, stepDelta := a.expandedTile(
-				c, focusItem, focusCur, focusTarget, whole, w, h, springP, sweepT, len(exp.order) > 1,
-			)
-			if subHit != nil {
-				res.subClick = subHit
+			if zoom.sweeps() {
+				glassSweep(c, "zoom-sweep", zoom.color, zoom.sweepT).ZIndex(20)
 			}
-			if openFull {
-				res.openFull = true
-			}
-			if collapsed {
-				res.collapsed = true
-			}
-			if stepDelta != 0 {
-				res.stepDelta = stepDelta
-			}
-		}
+		})
 	})
 	exp.lastRects = nextLast
 	return res
@@ -579,8 +944,9 @@ func (a *app) rankTreemap(c *ui.Context, area ui.Element, m *mapData, lines map[
 // expandedTile renders the focused parent tile at its final target size
 // (eliminating inner text reflow) and unfolds it from curRect via GPU
 // ClipInset, subtle spring overshoot scale, optical de-blur, a luminous
-// double-rim + top accent beam, and a diagonal specular glass sweep.
-func (a *app) expandedTile(c *ui.Context, it *mapItem, cur, target ui.Rect, whole int64, w, h, springP, sweepT float32, canStep bool) (subClicked *mapItem, openFull, collapsed bool, stepDelta int) {
+// double-rim + top accent beam, and a diagonal specular glass sweep. Of a
+// child tile clicked it tells where it stands (subAt), in the treemap's box.
+func (a *app) expandedTile(c *ui.Context, it *mapItem, cur, target ui.Rect, whole int64, w, h, springP, sweepT float32, canStep bool) (subClicked *mapItem, subAt ui.Rect, openFull, collapsed bool, stepDelta int) {
 	l := lookOf(c.Theme())
 	exp := &a.mapExp
 	color := a.nodeColor(l, it.Node, it.Proxied)
@@ -594,11 +960,17 @@ func (a *app) expandedTile(c *ui.Context, it *mapItem, cur, target ui.Rect, whol
 	clamped := clamp01(springP)
 
 	const (
-		headerH  = 38
-		accentH  = 3
-		innerPad = 7
-		frameRad = innerRadius + 2
+		headerH     = 38
+		accentH     = 3
+		innerPad    = 7
+		frameBorder = 2
+		frameRad    = innerRadius + 2
 	)
+	// Where the child tiles' area starts in the treemap's box: inside the
+	// cell's half gap, the frame's border, the beam, the bar with the rule
+	// under it, and the body's padding.
+	bodyX := target.X + mapGap/2 + frameBorder + innerPad
+	bodyY := target.Y + mapGap/2 + frameBorder + accentH + headerH + 1 + innerPad
 
 	// Position at final target rect so nested sub-tiles never reflow; unfold
 	// smoothly from cur rect via GPU ClipInset + subtle center ride + spring zoom.
@@ -637,7 +1009,7 @@ func (a *app) expandedTile(c *ui.Context, it *mapItem, cur, target ui.Rect, whol
 		}
 		frame := ui.Column(c.Key("expanded")).Fill().Radius(frameRad).Clip().
 			Background(bg).
-			Border(2, rim).
+			Border(frameBorder, rim).
 			Shadow(0, 14, 34, -2, color.Alpha(glowA)).
 			Shadow(0, 0, 0, 2.5, color.Alpha(haloA)).
 			InsetShadow(0, 1.5, 0, 0, white.Alpha(boolf(!l.dark, 0.65)+boolf(l.dark, 0.24))).
@@ -779,11 +1151,12 @@ func (a *app) expandedTile(c *ui.Context, it *mapItem, cur, target ui.Rect, whol
 					})
 				default:
 					subArea := ui.Box(c.Key("sub")).Fill()
-					estW := max(tw-2*innerPad-4, 120)
-					estH := max(th-headerH-accentH-2*innerPad-5, 80)
-					hit, rclick := a.treemapInner(c, subArea, exp.sub, it.Name, estW, estH, clamped)
+					estW := max(tw-2*innerPad-2*frameBorder, 120)
+					estH := max(th-headerH-accentH-2*innerPad-2*frameBorder-1, 80)
+					hit, at, rclick := a.treemapInner(c, subArea, exp.sub, it.Name, estW, estH, clamped)
 					if hit != nil {
 						subClicked = hit
+						subAt = ui.Rect{X: bodyX + at.X, Y: bodyY + at.Y, W: at.W, H: at.H}
 					}
 					if rclick {
 						collapsed = true
@@ -793,75 +1166,51 @@ func (a *app) expandedTile(c *ui.Context, it *mapItem, cur, target ui.Rect, whol
 
 			// Diagonal specular glass sweep washing across the newly opened glass.
 			if sweepT > 0.01 && sweepT < 0.99 {
-				ui.Box(c.Key("sweep")).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(func(p *ui.Painter, r ui.Rect) {
-					alpha := float32(math.Sin(math.Pi*float64(sweepT))) * 0.48
-					if l.dark {
-						alpha *= 0.85
-					}
-					bandW := r.W * 0.42
-					skew := r.H * 0.36
-					cx := r.X - bandW + (r.W+bandW*2+skew)*sweepT
-					var path ui.Path
-					path.MoveTo(cx-bandW/2, r.Y)
-					path.LineTo(cx+bandW/2, r.Y)
-					path.LineTo(cx+bandW/2-skew, r.Y+r.H)
-					path.LineTo(cx-bandW/2-skew, r.Y+r.H)
-					path.Close()
-					beam := color.Mix(white, 0.62)
-					p.FillPathGradient(&path, ui.LinearGradient{
-						Angle: 112,
-						Stops: []ui.GradientStop{
-							{Color: beam.Alpha(0), At: 0},
-							{Color: color.Alpha(alpha * 0.6), At: 0.32},
-							{Color: white.Alpha(alpha), At: 0.50},
-							{Color: color.Alpha(alpha * 0.45), At: 0.68},
-							{Color: beam.Alpha(0), At: 1},
-						},
-					})
-				})
+				glassSweep(c, "sweep", color, sweepT)
 			}
 		})
 	})
-	return subClicked, openFull, collapsed, stepDelta
+	return subClicked, subAt, openFull, collapsed, stepDelta
 }
 
 // treemapInner lays out and renders the nested child tiles inside an expanded
-// parent container with subtle staggered optical entrance.
-func (a *app) treemapInner(c *ui.Context, area ui.Element, m *mapData, parentName string, w, h, progress float32) (clicked *mapItem, rightClicked bool) {
+// parent container with subtle staggered optical entrance. Of a tile clicked
+// it tells its place in the area (at), the half gaps around it included.
+func (a *app) treemapInner(c *ui.Context, area ui.Element, m *mapData, parentName string, w, h, progress float32) (clicked *mapItem, at ui.Rect, rightClicked bool) {
 	if b := area.Bounds(); b.W > 0 && b.H > 0 {
 		w, h = b.W, b.H
 	}
 	whole := m.whole()
 	if whole <= 0 || w <= 0 || h <= 0 {
-		return nil, false
+		return nil, ui.Rect{}, false
 	}
 	per := float64(w) * float64(h) / float64(whole)
 	major := majorKindOf(m)
 	tiles, rects := mapFitKeepTop(m, per, major, w, h)
 	n := len(tiles[0]) + len(tiles[1])
 	area.Children(func() {
-		at := 0
+		seq := 0
 		for _, k := range [2]int{major, 1 - major} {
 			if len(rects[k]) != len(tiles[k]) {
 				continue
 			}
 			for i := range tiles[k] {
 				it := &tiles[k][i]
-				st := stagger(progress, at, n, 0.35)
+				st := stagger(progress, seq, n, 0.35)
 				opts := mapTileOpts{
 					parentName: parentName,
 					slideY:     (1 - st) * 6,
 				}
 				hit, rc, _ := a.mapTileEx(c, it, rects[k][i], i, len(tiles[k]), whole, nil, w, h, st, opts)
 				if hit {
-					clicked = it
+					clicked, at = it, rects[k][i]
 				}
 				if rc {
 					rightClicked = true
 				}
-				at++
+				seq++
 			}
 		}
 	})
-	return clicked, rightClicked
+	return clicked, at, rightClicked
 }

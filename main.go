@@ -62,12 +62,14 @@ func (s *shell) setLean(on bool) {
 }
 
 // forget drops what the window showed, to be read again when it opens:
-// the answer, the rows listed, the live flow and the rows in view.
+// the answer, the rows listed, the live flow and the rows in view. The
+// treemap's zoom goes with them: the tiles it remembers were of that answer.
 func (a *app) forget() {
 	a.data = data{}
 	a.list = listing{}
 	a.live = liveState{}
 	a.inView, a.inViewKey = nil, ""
+	a.mapZoom.clear()
 }
 
 func main() {

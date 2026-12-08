@@ -140,6 +140,9 @@ func (a *app) turn() bool {
 		return false
 	}
 	a.shown, a.selected = a.page, -1
+	// The treemap's zoom is of the ranking as it was left: another page, or
+	// the ranking opened anew, starts without one.
+	a.mapZoom.clear()
 	// The ranking opened from a chart starts where the chart pointed.
 	if !a.arrived {
 		a.steps, a.byIndex, a.query = nil, 0, ""

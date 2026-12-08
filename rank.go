@@ -79,6 +79,14 @@ func (a *app) ranking(c *ui.Context) {
 		if a.form.Rank != rankMap && a.mapExp.active {
 			a.mapExp.clear()
 		}
+		// The treemap's zoom is of the treemap alone, in one range, source
+		// and search: the list and the lines have none, and another of those
+		// lays the levels out anew.
+		if a.form.Rank != rankMap {
+			a.mapZoom.clear()
+		} else {
+			a.mapZoom.clearContext(a.zoomContext())
+		}
 		switch a.form.Rank {
 		case rankMap:
 			a.rankMap(c, li, fresh)
@@ -305,7 +313,9 @@ func (a *app) crumbs(c *ui.Context) {
 		}
 	})
 	if back >= 0 {
-		a.back(back)
+		// In the treemap the level gone back to zooms out; elsewhere it is
+		// back alone.
+		a.zoomBack(back)
 		c.Invalidate()
 	}
 }
@@ -517,9 +527,22 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 	if a.mapExp.active && !canOpen {
 		a.mapExp.clear()
 	}
-	if a.mapExp.active && c.Shortcut(0, ui.KeyEscape) {
-		a.mapExp.collapse()
-		c.Invalidate()
+	// Escape goes one way out at a time: it collapses the tile expanded in
+	// place, and with none expanded steps back up a level, zooming out. In
+	// the search it is the field's own.
+	escBack := false
+	switch {
+	case a.mapExp.active:
+		if c.Shortcut(0, ui.KeyEscape) {
+			a.mapExp.collapse()
+			c.Invalidate()
+		}
+	case len(a.steps) > 0 && !a.search.Focused(c):
+		escBack = c.Shortcut(0, ui.KeyEscape)
+	}
+	if whole == 0 && fresh {
+		// Nothing to zoom into, or back out to.
+		a.mapZoom.settle()
 	}
 	if a.mapExp.active && !a.search.Focused(c) {
 		switch {
@@ -549,7 +572,7 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 		}
 		// What the colors are, and how the whole splits between them: the
 		// nodes it left by, the most first, and what went direct.
-		ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Height(24).Gap(16).AlignItems(ui.Center).Children(func() {
 			for i, part := range exitLegend(l, a.exitParts(l, m.exits(), m.sums[1]), mapLegend) {
 				share := formatShare(part.bytes, whole)
 				ui.Row(c.Key(i)).Gap(6).AlignItems(ui.Center).Shrink(0).Label(part.name + "占 " + share).Children(func() {
@@ -598,6 +621,9 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 		a.lines(res.lined, missing)
 	})
 	switch {
+	case escBack:
+		a.zoomBack(len(a.steps) - 1)
+		c.Invalidate()
 	case resetClicked || res.collapsed:
 		a.mapExp.collapse()
 		c.Invalidate()
@@ -607,17 +633,23 @@ func (a *app) rankMap(c *ui.Context, li *listing, fresh bool) {
 			c.Invalidate()
 		}
 	case res.openFull && a.mapExp.active:
-		a.open(a.mapExp.key)
+		// The level below unfolds out of the expanded container.
+		parent := a.mapExp.key
+		a.zoomInto(res.focusRect, res.focusColor, func() { a.open(parent) })
 		c.Invalidate()
 	case res.subClick != nil && a.mapExp.active:
-		parent, subDim := a.mapExp.key, a.mapExp.subDim
-		if res.subClick.Rest > 0 {
+		parent, subDim, child := a.mapExp.key, a.mapExp.subDim, res.subClick.Key
+		switch {
+		case res.subClick.Rest > 0:
+			// The rest are in the list, which has no zoom.
+			a.mapZoom.clear()
 			a.open(parent)
 			a.form.Rank = rankList
-		} else if len(a.steps) < len(drillDims)-2 {
-			a.openSub(parent, subDim, res.subClick.Key)
-		} else {
-			a.open(parent)
+		case len(a.steps) < len(drillDims)-2:
+			// The level below unfolds out of the child tile clicked.
+			a.zoomInto(res.subRect, res.subColor, func() { a.openSub(parent, subDim, child) })
+		default:
+			a.zoomInto(res.focusRect, res.focusColor, func() { a.open(parent) })
 		}
 		c.Invalidate()
 	case res.clicked != nil:

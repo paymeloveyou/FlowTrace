@@ -152,6 +152,11 @@ type app struct {
 	lining    bool
 	// mapExp holds an in-place expanded tile of the ranking treemap.
 	mapExp mapExpand
+	// mapZoom holds the zoom of the ranking treemap between the levels of a
+	// drill-down: the transition under way, and the tiles looked into on the
+	// way in, to zoom back out about. It lasts while the treemap shows the
+	// same range, source and search.
+	mapZoom mapZoomState
 
 	// The forms things show in, and what of them the store keeps.
 	form      forms
