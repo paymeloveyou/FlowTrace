@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"flowtrace/internal/collector"
+	"flowtrace/internal/quota"
 	"flowtrace/internal/store"
 )
 
@@ -30,9 +31,7 @@ func (a *app) overview(c *ui.Context) {
 			a.monthCard(c)
 			a.ringCard(c)
 		})
-		if d.ov.quota.Active {
-			a.quotaCard(c)
-		}
+		a.quotaCards(c)
 		ui.Row(c).Gap(inset).AlignItems(ui.Stretch).Children(func() {
 			a.clockCard(c)
 			a.domainsCard(c)
@@ -443,17 +442,56 @@ func (a *app) monthCard(c *ui.Context) {
 	})
 }
 
-// quotaCard is the plan: what is used of its quota, as the subscription
-// counted it or as this computer carried it at the nodes' rates, how much
-// is left of it and for how long, and where it is heading at the pace so
-// far. Its bar is in the color of proxied traffic while there is room, in
-// the warning's past four fifths of the quota, and in the danger's once it
-// is used up or heading past its end; the words beside it say the same.
-func (a *app) quotaCard(c *ui.Context) {
+// quotaPairWidth is how wide the page must be for two plans to stand side
+// by side: a card of a plan says its figure, its quota and its share on one
+// line, which takes about so much twice.
+const quotaPairWidth = 800
+
+// quotaCards is the plans that are counted: the one plan as wide as the
+// page, as are the pools of a plan where the page is narrow; else the pools
+// two to a row, the last of an odd number as wide as the page.
+func (a *app) quotaCards(c *ui.Context) {
+	quotas := a.data.ov.quotas
+	if len(quotas) == 1 {
+		if quotas[0].Active {
+			a.quotaCard(c, &quotas[0], false)
+		}
+		return
+	}
+	// The page is the window without the sidebar and the margins, up to the
+	// width the pages are bounded to.
+	w, _ := c.Size()
+	paired := min(w-sidebarWidth-2*pagePad, contentMaxWidth) >= quotaPairWidth
+	for i := 0; i < len(quotas); i++ {
+		if !paired || i+1 == len(quotas) {
+			a.quotaCard(c.Key(fmt.Sprint("quota", i)), &quotas[i], false)
+			continue
+		}
+		ui.Row(c.Key(fmt.Sprint("quota-row", i))).Gap(inset).AlignItems(ui.Stretch).Children(func() {
+			a.quotaCard(c.Key(fmt.Sprint("quota", i)), &quotas[i], true).Grow(1).Basis(0).MinWidth(0)
+			a.quotaCard(c.Key(fmt.Sprint("quota", i+1)), &quotas[i+1], true).Grow(1).Basis(0).MinWidth(0)
+		})
+		i++
+	}
+}
+
+// quotaCard is a plan: what is used of its quota, as the subscription
+// counted it, as the user said it and this computer has counted since, or
+// as this computer carried it at the nodes' rates, how much is left of it
+// and for how long, and where it is heading at the pace so far. Its bar is
+// in the color of proxied traffic while there is room, in the warning's
+// past four fifths of the quota, and in the danger's once it is used up or
+// heading past its end; the words beside it say the same. A pool says its
+// name after the card's; one that stands beside another, half as wide as
+// the page, says where it is heading on a line of its own.
+func (a *app) quotaCard(c *ui.Context, q *quota.Report, half bool) ui.Element {
 	l := lookOf(c.Theme())
 	d := &a.data
-	q := &d.ov.quota
 	now := a.now()
+	title := "套餐配额"
+	if q.Name != "" {
+		title += " · " + q.Name
+	}
 	color, hi := l.proxy, l.proxyHi
 	switch {
 	case q.TotalBytes > 0 && (q.Ratio >= 1 || q.OverrunLikely):
@@ -465,11 +503,15 @@ func (a *app) quotaCard(c *ui.Context) {
 	}
 	// What this computer carried is known only since its first record: of a
 	// cycle that began before it, the count is of a part, and says nothing
-	// of where the whole is heading.
-	partial := !quotaServer(q) && d.hasFirst && !q.From.IsZero() && d.first.After(q.From)
-	card(c).Label("套餐配额").Children(func() {
+	// of where the whole is heading. What the user said was used is of the
+	// whole cycle.
+	partial := !quotaServer(q) && !q.Calibrated && d.hasFirst && !q.From.IsZero() && d.first.After(q.From)
+	return card(c).Label(title).Children(func() {
 		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Children(func() {
-			kicker(c, "套餐配额")
+			if name := kicker(c, title); q.Name != "" {
+				// A name is as long as the user made it.
+				name.SingleLine().Shrink(1).MinWidth(0)
+			}
 			ui.Spacer(c)
 			note(c, quotaCycle(q, now)).SingleLine().Shrink(1).MinWidth(0)
 		})
@@ -502,15 +544,14 @@ func (a *app) quotaCard(c *ui.Context) {
 		} else {
 			note(c, "还不知道套餐总量：在“来源与设置”的“套餐与倍率”里填写，或同步订阅后，这里显示进度。")
 		}
-		ui.Row(c).Gap(gapRow).AlignItems(ui.Start).Children(func() {
-			facts := quotaFacts(q, now)
-			if partial {
-				if facts != "" {
-					facts += " · "
-				}
-				facts += fmt.Sprintf("本周期自 %d/%d 起才有记录", int(d.first.Month()), d.first.Day())
+		facts := quotaFacts(q, now)
+		if partial {
+			if facts != "" {
+				facts += " · "
 			}
-			note(c, facts).Grow(1).Basis(0).MinWidth(0)
+			facts += fmt.Sprintf("本周期自 %d/%d 起才有记录", int(d.first.Month()), d.first.Day())
+		}
+		heading := func() {
 			switch {
 			case q.ProjectedBytes <= 0 || partial:
 			case q.OverrunLikely:
@@ -518,6 +559,17 @@ func (a *app) quotaCard(c *ui.Context) {
 			default:
 				note(c, "按当前速率预计周期末约 "+formatBytes(q.ProjectedBytes)).NoWrap()
 			}
+		}
+		if half {
+			ui.Column(c).Gap(4).Children(func() {
+				note(c, facts)
+				heading()
+			})
+			return
+		}
+		ui.Row(c).Gap(gapRow).AlignItems(ui.Start).Children(func() {
+			note(c, facts).Grow(1).Basis(0).MinWidth(0)
+			heading()
 		})
 	})
 }

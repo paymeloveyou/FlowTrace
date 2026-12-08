@@ -191,9 +191,22 @@ type app struct {
 	quotaRuleMult string
 	quotaSyncing  bool   // the subscription is being asked
 	quotaSyncErr  string // what went wrong with the plan's settings, or with asking
-	// fetchUserinfo asks a subscription what is left of its plan:
-	// quota.FetchUserinfo, or a test's.
-	fetchUserinfo func(ctx context.Context, rawURL string) (quota.SubInfo, error)
+	// A plan may be of several pools, each counted against the nodes of its
+	// own (quota.Pool): quotaPool is the one the settings page edits, by its
+	// ID, and the fields above are of it, as are its name and the words its
+	// nodes are known by. quotaUsedGB is what the user says is used of the
+	// plan now, to count from (quota.Baseline), and quotaCalibrating whether
+	// what this computer has counted is being read for it.
+	quotaPool        string
+	quotaPoolName    string
+	quotaPoolMatch   string
+	quotaUsedGB      string
+	quotaCalibrating bool
+	// fetchUserinfoVia asks a subscription what is left of its plan, through
+	// a proxy where one is given: quota.FetchUserinfoVia, or a test's.
+	// fetchUserinfo is a test's that is told of no proxy.
+	fetchUserinfoVia func(ctx context.Context, rawURL, proxyServer string) (quota.SubInfo, error)
+	fetchUserinfo    func(ctx context.Context, rawURL string) (quota.SubInfo, error)
 
 	// appearance is whether the window is light, dark or as the system is,
 	// and appearanceKept what of it the store keeps.
@@ -312,8 +325,10 @@ type overviewData struct {
 	// the arcs of the ring.
 	exits map[string]int64
 
-	// quota is how the plan stands, when one is counted (quota.go).
-	quota quota.Report
+	// quotas are how the plans stand, when any is counted (quota.go): the
+	// pools of the plan, or the one plan; quota is the first of them.
+	quotas []quota.Report
+	quota  quota.Report
 }
 
 // historyData is a year of days, and the months.
@@ -842,7 +857,9 @@ func (r request) overview(note func(error)) overviewData {
 	ov.groups, err = r.st.Top(f, store.DimGroup, listNodes)
 	note(err)
 	ov.groupSpark = spark(store.DimGroup, ov.groups)
-	ov.quota = r.plan(note)
+	if ov.quotas = r.plans(note); len(ov.quotas) > 0 {
+		ov.quota = ov.quotas[0]
+	}
 	return ov
 }
 

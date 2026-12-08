@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"flowtrace/internal/collector"
+	"flowtrace/internal/quota"
 	"flowtrace/internal/store"
 )
 
@@ -111,7 +112,10 @@ func main() {
 	if err != nil {
 		fatal("打不开数据库 " + path + "：\n" + err.Error())
 	}
-	col, err := collector.New(collector.Options{Store: st, Logf: log.Printf})
+	// The clients on this computer are asked, through the files they keep,
+	// what they last heard of their subscriptions' plans: read alone, for
+	// the profile in use and its numbers (quota.DiscoverClientSubs).
+	col, err := collector.New(collector.Options{Store: st, Logf: log.Printf, ClientSubs: quota.DiscoverClientSubs})
 	if err != nil {
 		fatal("读不了设置：\n" + err.Error())
 	}

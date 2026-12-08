@@ -83,6 +83,11 @@ type Options struct {
 	// Listeners lists the loopback addresses a process listens on, each as
 	// 127.0.0.1:port: sysproxy.ProcessListeners when not set.
 	Listeners func(pid uint32) []string
+	// ClientSubs lists what the clients on this computer last heard of the
+	// plans of their subscriptions, from the files they keep
+	// (quota.DiscoverClientSubs). It is asked now and then, as the clients
+	// write their files anew. No file is read when it is not set.
+	ClientSubs func() []kernel.SubscriptionInfo
 }
 
 // DiscoverLocal lists the controllers of every kernel found on this
@@ -237,6 +242,8 @@ type Collector struct {
 	ledgers map[string]tally.Ledger
 	scanned bool // the local controllers have been listed once
 	live    liveRing
+	// clientSubs is what Options.ClientSubs last listed.
+	clientSubs []kernel.SubscriptionInfo
 
 	// auth is what the ports of the program the system proxy points to
 	// answered when asked whether they are an API that wants a secret, and
@@ -333,9 +340,12 @@ func (c *Collector) Run(ctx context.Context) {
 	scan := time.NewTicker(5 * time.Second)
 	flush := time.NewTicker(c.opt.Flush)
 	compact := time.NewTicker(6 * time.Hour)
+	clients := time.NewTicker(clientSubsEvery)
 	defer scan.Stop()
 	defer flush.Stop()
 	defer compact.Stop()
+	defer clients.Stop()
+	c.readClientSubs()
 	c.sync(ctx)
 	for {
 		select {
@@ -345,7 +355,11 @@ func (c *Collector) Run(ctx context.Context) {
 		case <-scan.C:
 			c.sync(ctx)
 		case <-c.rescan:
+			// Asked to look now: at the clients' files as well.
+			c.readClientSubs()
 			c.sync(ctx)
+		case <-clients.C:
+			c.readClientSubs()
 		case <-flush.C:
 			if err := c.Flush(); err != nil {
 				c.opt.Logf("write: %v", err)
@@ -356,6 +370,24 @@ func (c *Collector) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// clientSubsEvery is how often the files of the clients are read again: a
+// client writes its file anew when it asks its subscription, every few
+// hours, or when the user chooses another profile.
+const clientSubsEvery = 30 * time.Second
+
+// readClientSubs reads what the clients on this computer last heard of the
+// plans of their subscriptions, where that is asked for, and keeps it. The
+// files are read with the lock not held: they are not the collector's.
+func (c *Collector) readClientSubs() {
+	if c.opt.ClientSubs == nil {
+		return
+	}
+	subs := c.opt.ClientSubs()
+	c.mu.Lock()
+	c.clientSubs = append([]kernel.SubscriptionInfo(nil), subs...)
+	c.mu.Unlock()
 }
 
 // sync starts a reader for each source that is there and stops those of
@@ -822,9 +854,14 @@ func (c *Collector) Proxy() sysproxy.State {
 	return p
 }
 
-// Subscriptions is what the proxy providers of the kernels connected report
-// of their subscriptions' quotas, in the order of the providers' names. A
-// provider two sources of one kernel report is there once.
+// Subscriptions is what is known of the subscriptions' quotas without the
+// user saying anything: what the proxy providers of the kernels connected
+// report, in the order of the providers' names, a provider two sources of
+// one kernel report there once; then what the clients on this computer keep
+// of their subscriptions, in the order they were listed in. A subscription
+// of a client that is there already is left out: one called as one before
+// it, or one that says of its plan, number for number, what one before it
+// says, as the same subscription does in a kernel and in its client.
 func (c *Collector) Subscriptions() []kernel.SubscriptionInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -848,7 +885,17 @@ func (c *Collector) Subscriptions() []kernel.SubscriptionInfo {
 		}
 		return a.Expire > b.Expire
 	})
-	return slices.Compact(out)
+	out = slices.Compact(out)
+	for _, sub := range c.clientSubs {
+		same := func(have kernel.SubscriptionInfo) bool {
+			return have.Provider == sub.Provider ||
+				(have.Upload == sub.Upload && have.Download == sub.Download && have.Total == sub.Total && have.Expire == sub.Expire)
+		}
+		if !slices.ContainsFunc(out, same) {
+			out = append(out, sub)
+		}
+	}
+	return out
 }
 
 // Manual lists the controllers added by hand.

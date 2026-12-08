@@ -1276,3 +1276,150 @@ func waitStatus(t *testing.T, c *Collector, ok func(Status) bool) {
 	}
 	t.Fatalf("status never got there: %+v", c.Status())
 }
+
+// What the clients on this computer keep of their subscriptions is listed
+// after what the kernels report, each subscription once: one a kernel
+// reports already, by its name or number for number, is left out. The
+// clients' files are read as the collector starts and when it is asked to
+// look again, and by no collector that was not told how.
+func TestClientSubscriptions(t *testing.T) {
+	const gb = int64(1) << 30
+	airport := kernel.SubscriptionInfo{Provider: "airport-a", Upload: gb, Download: 30 * gb, Total: 100 * gb, Expire: 1798732800}
+	spare := kernel.SubscriptionInfo{Provider: "备用", Download: gb, Total: 50 * gb}
+	k := &subscribed{plain: plain{&fake{key: "k"}, KernelMihomo}, subs: []kernel.SubscriptionInfo{spare, airport}}
+
+	sparkle := kernel.SubscriptionInfo{Provider: "Sparkle · 机场", Upload: 2 * gb, Download: 40 * gb, Total: 200 * gb, Expire: 1798732800}
+	// The kernel's own subscription, as its client keeps it under another name.
+	party := kernel.SubscriptionInfo{Provider: "Mihomo Party · airport", Upload: gb, Download: 30 * gb, Total: 100 * gb, Expire: 1798732800}
+	// Called as a provider of the kernel's is, with other numbers.
+	named := kernel.SubscriptionInfo{Provider: "备用", Download: 9 * gb, Total: 90 * gb}
+	// Listed twice by the files, the second time with other numbers.
+	again := kernel.SubscriptionInfo{Provider: "Sparkle · 机场", Upload: 1, Total: 5}
+	flclash := kernel.SubscriptionInfo{Provider: "FlClash", Total: 10 * gb}
+
+	var mu sync.Mutex
+	files := []kernel.SubscriptionInfo{sparkle, party, named, again, flclash}
+	reads := 0
+	h := openStore(t)
+	h.run(t, Options{
+		Local: func() []string { return []string{"k"} },
+		Open:  func(string) kernel.Source { return k },
+		ClientSubs: func() []kernel.SubscriptionInfo {
+			mu.Lock()
+			defer mu.Unlock()
+			reads++
+			return append([]kernel.SubscriptionInfo(nil), files...)
+		},
+	})
+	await := func(when string, want ...kernel.SubscriptionInfo) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			got := h.c.Subscriptions()
+			if len(got) == len(want) && (len(want) == 0 || reflect.DeepEqual(got, want)) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: subscriptions %+v, want %+v", when, got, want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// look has the collector look again, at the clients' files too.
+	look := func() {
+		select {
+		case h.c.rescan <- struct{}{}:
+		default:
+		}
+	}
+
+	// The kernel's first, by their names, then the clients' as listed.
+	await("a kernel and the clients", airport, spare, sparkle, flclash)
+	// What it hands out is the caller's to change.
+	got := h.c.Subscriptions()
+	got[2].Provider, got[3].Total = "changed", 1
+	await("after a caller changed what it got", airport, spare, sparkle, flclash)
+
+	// The kernel goes away: what it reported is gone, and what the clients
+	// keep of the same subscriptions is all there is of them.
+	k.f.mu.Lock()
+	k.f.down = true
+	k.f.mu.Unlock()
+	await("the kernel gone", sparkle, party, named, flclash)
+	// It comes back with one provider: the client's copy of it is left out
+	// again, and the client's subscription of the other's name is not.
+	k.report([]kernel.SubscriptionInfo{airport}, nil)
+	k.f.mu.Lock()
+	k.f.down = false
+	k.f.mu.Unlock()
+	await("the kernel back", airport, sparkle, named, flclash)
+
+	// The clients write their files anew: read when the collector looks.
+	renewed := kernel.SubscriptionInfo{Provider: "Clash Verge Rev · new", Download: 3 * gb, Total: 80 * gb}
+	mu.Lock()
+	before := reads
+	files = []kernel.SubscriptionInfo{renewed}
+	mu.Unlock()
+	if before < 1 {
+		t.Errorf("the files were read %d times as the collector started", before)
+	}
+	look()
+	await("the files written anew", airport, renewed)
+	mu.Lock()
+	files = nil
+	mu.Unlock()
+	look()
+	await("no client left", airport)
+	// They are not read with every look at the kernel, twice a second.
+	k.f.set(t, func() {})
+	k.f.mu.Lock()
+	kernelReads := k.f.reads
+	k.f.mu.Unlock()
+	mu.Lock()
+	if reads > before+3 {
+		t.Errorf("the files were read %d times, %d of them after two looks, in %d reads of the kernel", reads, reads-before, kernelReads)
+	}
+	mu.Unlock()
+
+	// A collector that was not told how reads no file of any client, and
+	// lists what its kernels report alone.
+	plainKernel := &subscribed{plain: plain{&fake{key: "p"}, KernelMihomo}, subs: []kernel.SubscriptionInfo{spare}}
+	h2 := openStore(t)
+	h2.run(t, Options{
+		Local: func() []string { return []string{"p"} },
+		Open:  func(string) kernel.Source { return plainKernel },
+	})
+	if h2.c.opt.ClientSubs != nil {
+		t.Fatal("a collector reads the clients' files without being told to")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !reflect.DeepEqual(h2.c.Subscriptions(), []kernel.SubscriptionInfo{spare}) {
+		if time.Now().After(deadline) {
+			t.Fatalf("without the clients: %+v", h2.c.Subscriptions())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case h2.c.rescan <- struct{}{}:
+	default:
+	}
+	plainKernel.f.set(t, func() {})
+	h2.c.mu.Lock()
+	kept := h2.c.clientSubs
+	h2.c.mu.Unlock()
+	if kept != nil || !reflect.DeepEqual(h2.c.Subscriptions(), []kernel.SubscriptionInfo{spare}) {
+		t.Errorf("without the clients: kept %+v, lists %+v", kept, h2.c.Subscriptions())
+	}
+	// And one that reads nothing lists nothing, whatever the clients keep.
+	idle, err := New(Options{Store: h2.st, ClientSubs: func() []kernel.SubscriptionInfo { return []kernel.SubscriptionInfo{sparkle} }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idle.Subscriptions(); len(got) != 0 {
+		t.Errorf("a collector that has not started lists %+v", got)
+	}
+	idle.readClientSubs()
+	if got := idle.Subscriptions(); !reflect.DeepEqual(got, []kernel.SubscriptionInfo{sparkle}) {
+		t.Errorf("the clients alone: %+v", got)
+	}
+}

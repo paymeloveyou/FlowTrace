@@ -689,3 +689,506 @@ func TestConfigIsKept(t *testing.T) {
 		t.Errorf("kept as %s", raw)
 	}
 }
+
+// The nodes of a pool are those whose names hold one of its words, in any
+// case of letters; a pool that names none takes them all.
+func TestMatchNode(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, node string
+		want          bool
+	}{
+		// No word: every node.
+		{"", "香港 01", true},
+		{"", "", true},
+		{"   ", "香港 01", true},
+		{" \n ", "香港 01", true},
+		{",", "香港 01", true},
+		{" , ; ，\n；", "香港 01", true},
+		// One word, in any case of letters, the spaces around it of no matter.
+		{"zgo", "ZGO 香港 01 [2x]", true},
+		{"ZGO", "zgo-日本", true},
+		{"  zgo  ", "🇭🇰 Zgo", true},
+		{"zgo", "RN 美国", false},
+		{"zgo", "", false},
+		{"香港", "ZGO 香港 01", true},
+		{"香 港", "ZGO 香港 01", false}, // a word is as it is written
+		// Several, by every mark that parts them.
+		{"zgo,rn", "RN 美国", true},
+		{"zgo, rn", "ZGO 香港", true},
+		{"zgo，rn", "RN 美国", true},
+		{"zgo;rn", "RN 美国", true},
+		{"zgo；rn", "RN 美国", true},
+		{"zgo\nrn", "RN 美国", true},
+		{"zgo\r\nrn\r\n", "RN 美国", true},
+		{" zgo , , rn ;", "RN 美国", true},
+		{"zgo, rn", "其他", false},
+		{"zgo,,", "其他", false},
+		{"a b, c", "x a b y", true},
+		{"a b, c", "a  b", false},
+		// What is no mark of them is of the word.
+		{"zgo|rn", "RN 美国", false},
+		{"zgo rn", "RN 美国", false},
+		{"zgo|rn", "x zgo|rn y", true},
+	} {
+		if got := MatchNode(tc.pattern, tc.node); got != tc.want {
+			t.Errorf("MatchNode(%q, %q) = %v, want %v", tc.pattern, tc.node, got, tc.want)
+		}
+	}
+}
+
+// What the user said was used at a moment of the cycle is where the plan
+// is counted from: what this computer has counted since is added to it, to
+// the byte, and the plan is heading where a cycle used so much is.
+func TestEvaluateBaseline(t *testing.T) {
+	// A week into December: the cycle is the month, of 31 days.
+	now := time.Date(2026, 12, 8, 0, 0, 0, 0, time.Local)
+	said := time.Date(2026, 12, 5, 10, 30, 0, 0, time.Local)
+	nodes := []NodeUsage{{Node: "香港 01 [2x]", Bytes: 20 * gb}, {Node: "美国 02 [0.5x]", Bytes: 10 * gb}, {Node: "日本 03", Bytes: 5 * gb}} // 50 GB
+	cfg := Config{Enabled: true, TotalBytes: 200 * gb, Baseline: Baseline{UsedBytes: 120 * gb, LocalAtBaseline: 30 * gb, RecordedAt: said}}
+
+	// 120 GB when it was said, and the 20 GB counted since.
+	r := Evaluate(cfg, nil, nodes, now)
+	if !r.Active || !r.Calibrated || !r.BaselineAt.Equal(said) || r.BaselineUsed != 120*gb {
+		t.Fatalf("calibrated: %+v", r)
+	}
+	if r.BilledBytes != 50*gb || r.RawProxyBytes != 35*gb || r.EffectiveUsed != 140*gb || r.Remaining != 60*gb || r.Ratio != 0.7 {
+		t.Errorf("used: %+v", r)
+	}
+	// 140 GB in 7 of 31 days: the pace of the whole cycle, though this
+	// computer counted a part of it.
+	if want := 140 * gb * 31 / 7; r.ProjectedBytes < want-1 || r.ProjectedBytes > want+1 || !r.OverrunLikely {
+		t.Errorf("projected %d, want %d, overrun %v", r.ProjectedBytes, want, r.OverrunLikely)
+	}
+	// To the byte: one more carried is one more used, at its node's rate.
+	for _, more := range []int64{0, 1, 2, 1023, gb + 1} {
+		grown := append([]NodeUsage(nil), nodes...)
+		grown[0].Bytes += more
+		if r := Evaluate(cfg, nil, grown, now); r.EffectiveUsed != 140*gb+2*more || r.BilledBytes != 50*gb+2*more {
+			t.Errorf("%d bytes more: used %d, counted %d", more, r.EffectiveUsed, r.BilledBytes)
+		}
+	}
+	// Nothing counted since, or less than was counted then, as when a rate
+	// was lowered: what was said stands, and never less.
+	for _, counted := range []int64{30 * gb, 29 * gb, 1, 0} {
+		r := Evaluate(cfg, nil, []NodeUsage{{Node: "日本 03", Bytes: counted}}, now)
+		if !r.Calibrated || r.EffectiveUsed != 120*gb || r.Remaining != 80*gb {
+			t.Errorf("%d counted of 30 GB then: %+v", counted, r)
+		}
+	}
+	// Said at the very moment of now, with all that is counted counted then.
+	exact := cfg
+	exact.Baseline = Baseline{UsedBytes: 77 * gb, LocalAtBaseline: 50 * gb, RecordedAt: now}
+	if r := Evaluate(exact, nil, nodes, now); !r.Calibrated || r.EffectiveUsed != 77*gb {
+		t.Errorf("said now: %+v", r)
+	}
+	// Past the quota, nothing is left of it.
+	over := cfg
+	over.Baseline.UsedBytes = 195 * gb
+	if r := Evaluate(over, nil, nodes, now); r.EffectiveUsed != 215*gb || r.Remaining != 0 || r.Ratio != 1.075 {
+		t.Errorf("past the quota: %+v", r)
+	}
+	// The first hours of a cycle say nothing of where it is heading, said
+	// or counted.
+	early := cfg
+	early.Baseline.RecordedAt = time.Date(2026, 12, 1, 1, 0, 0, 0, time.Local)
+	if r := Evaluate(early, nil, nodes, time.Date(2026, 12, 1, 5, 0, 0, 0, time.Local)); !r.Calibrated || r.ProjectedBytes != 0 || r.OverrunLikely {
+		t.Errorf("early in the cycle: %+v", r)
+	}
+
+	// What says nothing: no moment, or nothing used.
+	for name, b := range map[string]Baseline{
+		"none":       {},
+		"no moment":  {UsedBytes: 120 * gb, LocalAtBaseline: 30 * gb},
+		"nothing":    {LocalAtBaseline: 30 * gb, RecordedAt: said},
+		"below zero": {UsedBytes: -gb, LocalAtBaseline: 30 * gb, RecordedAt: said},
+	} {
+		plain := cfg
+		plain.Baseline = b
+		if r := Evaluate(plain, nil, nodes, now); r.Calibrated || !r.BaselineAt.IsZero() || r.BaselineUsed != 0 || r.EffectiveUsed != 50*gb {
+			t.Errorf("a baseline with %s: %+v", name, r)
+		}
+	}
+
+	// What the subscription's server says goes before what the user said
+	// once: it counts every device, and is asked again and again.
+	providers := []kernel.SubscriptionInfo{{Provider: "机场 A", Upload: 4 * gb, Download: 56 * gb, Total: 300 * gb}}
+	if r := Evaluate(cfg, providers, nodes, now); r.Calibrated || r.EffectiveUsed != 60*gb || r.TotalBytes != 200*gb {
+		t.Errorf("with a provider: %+v", r)
+	}
+	synced := cfg
+	synced.SubURL, synced.CachedSub = "https://example.com/sub", SubInfo{Source: SourceSubscription, Download: 10 * gb, Total: 300 * gb}
+	if r := Evaluate(synced, nil, nodes, now); r.Calibrated || r.EffectiveUsed != 50*gb {
+		t.Errorf("with the user's subscription: %+v", r)
+	}
+	// A subscription that names no quota says nothing to go before it.
+	synced.CachedSub = SubInfo{Source: SourceSubscription, Download: 10 * gb}
+	if r := Evaluate(synced, []kernel.SubscriptionInfo{{Provider: "none"}}, nodes, now); !r.Calibrated || r.EffectiveUsed != 140*gb {
+		t.Errorf("with a subscription without a quota: %+v", r)
+	}
+	// A plan the user does not count is none, said or not.
+	off := cfg
+	off.Enabled = false
+	if r := Evaluate(off, nil, nodes, now); r.Active {
+		t.Errorf("not counted: %+v", r)
+	}
+}
+
+// What was said is of the cycle it was said in: once the plan starts over
+// it says nothing, and before its cycle it said nothing yet.
+func TestEvaluateBaselineExpires(t *testing.T) {
+	at := func(s string) time.Time {
+		at, err := time.ParseInLocation("2006-01-02 15:04", s, time.Local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	nodes := []NodeUsage{{Node: "日本 03", Bytes: 5 * gb}}
+	for _, tc := range []struct {
+		resetDay   int
+		said, now  string
+		calibrated bool
+	}{
+		// The calendar month.
+		{1, "2026-12-05 10:30", "2026-12-05 10:30", true},
+		{1, "2026-12-05 10:30", "2026-12-31 23:59", true},
+		{1, "2026-12-05 10:30", "2027-01-01 00:00", false}, // the plan started over
+		{1, "2026-12-05 10:30", "2027-01-05 10:30", false},
+		{1, "2026-12-05 10:30", "2027-12-05 10:30", false}, // a December, but another
+		{1, "2026-12-01 00:00", "2026-12-08 00:00", true},  // said as the cycle began
+		{1, "2026-11-30 23:59", "2026-12-08 00:00", false}, // said a minute before it
+		{0, "2026-12-05 10:30", "2026-12-08 00:00", true},  // no day is the 1st
+		{0, "2026-12-05 10:30", "2027-01-01 00:00", false},
+		// From the 15th to the 15th, over the month's end.
+		{15, "2026-11-20 08:00", "2026-11-20 09:00", true},
+		{15, "2026-11-20 08:00", "2026-12-08 00:00", true},
+		{15, "2026-11-20 08:00", "2026-12-14 23:59", true},
+		{15, "2026-11-20 08:00", "2026-12-15 00:00", false},
+		{15, "2026-12-20 08:00", "2027-01-03 00:00", true}, // over the year's end
+		{15, "2026-12-20 08:00", "2027-01-15 00:00", false},
+		// The 31st, in months that have none: their last day.
+		{31, "2026-02-10 12:00", "2026-02-27 23:59", true},
+		{31, "2026-02-10 12:00", "2026-02-28 00:00", false},
+		// The clock was set back past the moment it was said at: still of
+		// this cycle.
+		{1, "2026-12-05 10:30", "2026-12-03 00:00", true},
+		{1, "2026-12-05 10:30", "2026-11-30 12:00", false},
+	} {
+		cfg := Config{Enabled: true, TotalBytes: 200 * gb, ResetDay: tc.resetDay,
+			Baseline: Baseline{UsedBytes: 120 * gb, LocalAtBaseline: 2 * gb, RecordedAt: at(tc.said)}}
+		r := Evaluate(cfg, nil, nodes, at(tc.now))
+		want := 5 * gb
+		if tc.calibrated {
+			want = 123 * gb
+		}
+		if r.Calibrated != tc.calibrated || r.EffectiveUsed != want || r.BaselineAt.IsZero() == tc.calibrated {
+			t.Errorf("reset on the %d, said %s, at %s: calibrated %v, used %d GB; want %v, %d GB",
+				tc.resetDay, tc.said, tc.now, r.Calibrated, r.EffectiveUsed/gb, tc.calibrated, want/gb)
+		}
+	}
+
+	// A plan that never starts over is counted from what was said for good.
+	cfg := Config{Enabled: true, TotalBytes: 500 * gb, NoReset: true, ResetDay: 15,
+		Baseline: Baseline{UsedBytes: 300 * gb, LocalAtBaseline: 2 * gb, RecordedAt: at("2026-12-05 10:30")}}
+	for _, now := range []string{"2026-12-05 10:30", "2026-12-15 00:00", "2027-01-01 00:00", "2029-06-30 12:00", "2026-01-01 00:00"} {
+		r := Evaluate(cfg, nil, nodes, at(now))
+		if !r.Calibrated || r.EffectiveUsed != 303*gb || r.Remaining != 197*gb || !r.From.IsZero() || r.ProjectedBytes != 0 || r.OverrunLikely {
+			t.Errorf("never starts over, at %s: %+v", now, r)
+		}
+	}
+}
+
+// A pool is a plan of its own nodes: those its words take, at the rates of
+// all, beside the subscription that is its own.
+func TestEvaluatePool(t *testing.T) {
+	now := time.Date(2026, 12, 8, 0, 0, 0, 0, time.Local)
+	nodes := []NodeUsage{
+		{Node: "ZGO 香港 01 [2x]", Bytes: 10 * gb},
+		{Node: "zgo-日本 02", Bytes: 5 * gb},
+		{Node: "RN 美国 03", Bytes: 8 * gb},
+		{Node: "备用 04", Bytes: 2 * gb},
+		{Node: "其他 05", Bytes: gb},
+	}
+	rules := []Rule{{Pattern: "日本", Multiplier: 3}}
+	providers := []kernel.SubscriptionInfo{
+		{Provider: "Sparkle · ZGO Cloud", Upload: gb, Download: 39 * gb, Total: 500 * gb, Expire: 1798732800},
+		{Provider: "zgo-small", Download: gb, Total: 50 * gb},
+		{Provider: "RN-backup", Download: 12 * gb, Total: 100 * gb},
+		{Provider: "大机场", Download: 3 * gb, Total: 1000 * gb},
+	}
+	before := append([]NodeUsage(nil), nodes...)
+
+	// The nodes of its words, at the rates of the rules and of the names:
+	// 10 × 2 + 5 × 3.
+	zgo := Pool{ID: "p1", Name: "ZGO", Match: "zgo", TotalBytes: 200 * gb}
+	r := EvaluatePool(zgo, rules, nil, nodes, now)
+	if !r.Active || r.PoolID != "p1" || r.Name != "ZGO" || r.Match != "zgo" {
+		t.Errorf("the pool's own: %+v", r)
+	}
+	if r.RawProxyBytes != 15*gb || r.BilledBytes != 35*gb || !r.HasMultipliers || r.EffectiveUsed != 35*gb || r.Remaining != 165*gb || r.Sub.Valid() {
+		t.Errorf("a pool of some nodes: %+v", r)
+	}
+	if len(r.TopNodes) != 2 || r.TopNodes[0].Node != "ZGO 香港 01 [2x]" || r.TopNodes[1].Node != "zgo-日本 02" {
+		t.Errorf("its nodes: %+v", r.TopNodes)
+	}
+	if !r.From.Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, time.Local)) || r.DaysLeft != 24 || r.ProjectedBytes == 0 {
+		t.Errorf("its cycle: %+v", r)
+	}
+	// Several words, and a pool that names none: every node.
+	if r := EvaluatePool(Pool{Match: "rn, 备用"}, rules, nil, nodes, now); r.RawProxyBytes != 10*gb || r.BilledBytes != 10*gb || r.HasMultipliers {
+		t.Errorf("a pool of two words: %+v", r)
+	}
+	if r := EvaluatePool(Pool{}, rules, nil, nodes, now); r.RawProxyBytes != 26*gb || r.BilledBytes != 46*gb || !r.Active || r.PoolID != "" {
+		t.Errorf("a pool of every node: %+v", r)
+	}
+	if r := EvaluatePool(Pool{Match: "none of them"}, rules, nil, nodes, now); r.RawProxyBytes != 0 || r.BilledBytes != 0 || len(r.TopNodes) != 0 || !r.Active {
+		t.Errorf("a pool of no node: %+v", r)
+	}
+	if !reflect.DeepEqual(nodes, before) {
+		t.Errorf("the nodes were changed: %+v", nodes)
+	}
+
+	// The provider its words take is its subscription, the largest of them,
+	// and never one that is another pool's.
+	r = EvaluatePool(zgo, rules, providers, nodes, now)
+	wantSub := SubInfo{Source: "Sparkle · ZGO Cloud", Upload: gb, Download: 39 * gb, Total: 500 * gb, Expire: 1798732800}
+	if r.Sub != wantSub || r.TotalBytes != 200*gb || r.EffectiveUsed != 40*gb || r.Remaining != 160*gb {
+		t.Errorf("a pool with its provider: %+v", r)
+	}
+	r = EvaluatePool(Pool{Name: "RN", Match: "rn"}, rules, providers, nodes, now)
+	if r.Sub.Source != "RN-backup" || r.TotalBytes != 100*gb || r.EffectiveUsed != 12*gb || r.BilledBytes != 8*gb {
+		t.Errorf("the other pool with its provider: %+v", r)
+	}
+	if r := EvaluatePool(Pool{Match: "vps"}, rules, providers, nodes, now); r.Sub.Valid() || r.TotalBytes != 0 || r.EffectiveUsed != 0 {
+		t.Errorf("a pool no provider is of: %+v", r)
+	}
+	// A pool of every node takes the largest of all, as the one plan does.
+	if r := EvaluatePool(Pool{}, rules, providers, nodes, now); r.Sub.Source != "大机场" || r.TotalBytes != 1000*gb || r.EffectiveUsed != 46*gb {
+		t.Errorf("a pool of every node with providers: %+v", r)
+	}
+	// Its own subscription, asked on purpose, goes before any provider; one
+	// that answered nothing, or without its address, does not.
+	cached := SubInfo{Source: SourceSubscription, Upload: 2 * gb, Download: 58 * gb, Total: 300 * gb, UpdatedAt: now.Add(-time.Hour)}
+	own := zgo
+	own.TotalBytes, own.SubURL, own.CachedSub = 0, "https://zgo.example.com/sub?token=s3cret", cached
+	if r := EvaluatePool(own, rules, providers, nodes, now); r.Sub != cached || r.TotalBytes != 300*gb || r.EffectiveUsed != 60*gb {
+		t.Errorf("a pool with its own subscription: %+v", r)
+	}
+	own.SubURL = ""
+	if r := EvaluatePool(own, rules, providers, nodes, now); r.Sub != wantSub {
+		t.Errorf("a pool without the address: %+v", r.Sub)
+	}
+	own.SubURL, own.CachedSub = "https://zgo.example.com/sub", SubInfo{}
+	if r := EvaluatePool(own, rules, providers, nodes, now); r.Sub != wantSub {
+		t.Errorf("a pool whose subscription answered nothing yet: %+v", r.Sub)
+	}
+
+	// What the user said was used of the pool, and what its nodes carried
+	// since: 80 + (35 − 15); the server's count goes before it.
+	said := time.Date(2026, 12, 4, 9, 0, 0, 0, time.Local)
+	zgo.Baseline = Baseline{UsedBytes: 80 * gb, LocalAtBaseline: 15 * gb, RecordedAt: said}
+	r = EvaluatePool(zgo, rules, nil, nodes, now)
+	if !r.Calibrated || r.EffectiveUsed != 100*gb || r.Remaining != 100*gb || r.Ratio != 0.5 || !r.BaselineAt.Equal(said) || r.BaselineUsed != 80*gb {
+		t.Errorf("a pool calibrated: %+v", r)
+	}
+	if r := EvaluatePool(zgo, rules, providers, nodes, now); r.Calibrated || r.EffectiveUsed != 40*gb {
+		t.Errorf("a pool calibrated, with its provider: %+v", r)
+	}
+	// It is of its cycle, as the one plan's: a pool from the 5th to the
+	// 5th was last said something in the cycle before.
+	zgo.ResetDay = 5
+	if r := EvaluatePool(zgo, rules, nil, nodes, now); r.Calibrated || r.EffectiveUsed != 35*gb || r.DaysLeft != 28 {
+		t.Errorf("a pool calibrated in the cycle before: %+v", r)
+	}
+	zgo.NoReset = true
+	if r := EvaluatePool(zgo, rules, nil, nodes, now); !r.Calibrated || r.EffectiveUsed != 100*gb || !r.To.IsZero() || r.ProjectedBytes != 0 {
+		t.Errorf("a pool that never starts over, calibrated: %+v", r)
+	}
+}
+
+// Every plan there is: the pools, each over a cycle of its own, or the one
+// plan of a Config that names none, as it always was.
+func TestEvaluateAll(t *testing.T) {
+	now := time.Date(2026, 12, 8, 0, 0, 0, 0, time.Local)
+	type cycle struct {
+		day     int
+		noReset bool
+	}
+	// What the nodes carried, by the cycle asked for: more the longer ago
+	// it began.
+	var asked []cycle
+	carried := map[cycle][]NodeUsage{
+		{1, false}:  {{Node: "ZGO 香港 [2x]", Bytes: 10 * gb}, {Node: "RN 美国", Bytes: 8 * gb}, {Node: "其他", Bytes: gb}},
+		{0, false}:  {{Node: "ZGO 香港 [2x]", Bytes: 10 * gb}, {Node: "RN 美国", Bytes: 8 * gb}, {Node: "其他", Bytes: gb}},
+		{15, false}: {{Node: "ZGO 香港 [2x]", Bytes: 30 * gb}, {Node: "RN 美国", Bytes: 20 * gb}, {Node: "其他", Bytes: 2 * gb}},
+		{15, true}:  {{Node: "ZGO 香港 [2x]", Bytes: 100 * gb}, {Node: "RN 美国", Bytes: 70 * gb}, {Node: "其他", Bytes: 9 * gb}},
+		{0, true}:   {{Node: "ZGO 香港 [2x]", Bytes: 100 * gb}, {Node: "RN 美国", Bytes: 70 * gb}, {Node: "其他", Bytes: 9 * gb}},
+	}
+	nodesFor := func(resetDay int, noReset bool) []NodeUsage {
+		asked = append(asked, cycle{resetDay, noReset})
+		return carried[cycle{resetDay, noReset}]
+	}
+	all := func(cfg Config, providers []kernel.SubscriptionInfo) []Report {
+		asked = nil
+		return EvaluateAll(cfg, providers, nodesFor, now)
+	}
+	providers := []kernel.SubscriptionInfo{
+		{Provider: "small", Download: gb, Total: 50 * gb},
+		{Provider: "Sparkle · RN Cloud", Upload: gb, Download: 59 * gb, Total: 500 * gb},
+	}
+	rules := []Rule{{Pattern: "其他", Multiplier: 0}}
+
+	// A Config as it was kept before there were pools: its one plan, as
+	// Evaluate reports it.
+	legacy := Config{Enabled: true, TotalBytes: 200 * gb, ResetDay: 15, Rules: rules}
+	got := all(legacy, nil)
+	want := Evaluate(legacy, nil, carried[cycle{15, false}], now)
+	if len(got) != 1 || !reflect.DeepEqual(got[0], want) || !got[0].Active || got[0].BilledBytes != 80*gb || got[0].PoolID != "" {
+		t.Errorf("the one plan: %+v, want %+v", got, want)
+	}
+	if !reflect.DeepEqual(asked, []cycle{{15, false}}) {
+		t.Errorf("the one plan asked for %+v", asked)
+	}
+	// With what the user said was used of it.
+	legacy.Baseline = Baseline{UsedBytes: 100 * gb, LocalAtBaseline: 70 * gb, RecordedAt: now.Add(-48 * time.Hour)}
+	if got := all(legacy, nil); len(got) != 1 || !got[0].Calibrated || got[0].EffectiveUsed != 110*gb {
+		t.Errorf("the one plan calibrated: %+v", got)
+	}
+	// Neither counted nor reported: no plan, and nothing asked of the store.
+	if got := all(Config{TotalBytes: 200 * gb, ResetDay: 15}, nil); got != nil || asked != nil {
+		t.Errorf("no plan: %+v, asked for %+v", got, asked)
+	}
+	if got := all(Config{}, []kernel.SubscriptionInfo{{Provider: "none"}, {Provider: "neg", Total: -1}}); got != nil || asked != nil {
+		t.Errorf("providers without a quota: %+v, asked for %+v", got, asked)
+	}
+	// Reported alone, it shows without the user saying anything.
+	got = all(Config{ResetDay: 1}, providers)
+	if len(got) != 1 || !got[0].Active || got[0].Sub.Source != "Sparkle · RN Cloud" || got[0].TotalBytes != 500*gb || got[0].EffectiveUsed != 60*gb {
+		t.Errorf("a provider alone: %+v", got)
+	}
+	if !reflect.DeepEqual(asked, []cycle{{1, false}}) {
+		t.Errorf("a provider alone asked for %+v", asked)
+	}
+
+	// Pools, each over its own cycle and of its own nodes: from the 1st,
+	// from the 15th, and one that never starts over.
+	said := now.Add(-24 * time.Hour)
+	pooled := Config{Enabled: true, Rules: rules,
+		// The one plan above them is not counted while there are pools.
+		TotalBytes: 999 * gb, ResetDay: 20,
+		Pools: []Pool{
+			{ID: "p1", Name: "ZGO", Match: "zgo", TotalBytes: 100 * gb, ResetDay: 1},
+			{ID: "p2", Name: "RN", Match: "rn", ResetDay: 15, Baseline: Baseline{UsedBytes: 40 * gb, LocalAtBaseline: 15 * gb, RecordedAt: said}},
+			{ID: "p3", Name: "流量包", Match: "zgo；其他", TotalBytes: 300 * gb, NoReset: true, ResetDay: 15},
+			{ID: "p4", TotalBytes: 50 * gb},
+		}}
+	got = all(pooled, nil)
+	if len(got) != 4 {
+		t.Fatalf("%d pools reported, want 4: %+v", len(got), got)
+	}
+	if !reflect.DeepEqual(asked, []cycle{{1, false}, {15, false}, {15, true}, {0, false}}) {
+		t.Errorf("the pools asked for %+v", asked)
+	}
+	for i, p := range pooled.Pools {
+		if r := got[i]; !r.Active || r.PoolID != p.ID || r.Name != p.Name || r.Match != p.Match {
+			t.Errorf("pool %d is reported as %+v", i, r)
+		}
+		alone := EvaluatePool(p, rules, nil, carried[cycle{p.ResetDay, p.NoReset}], now)
+		if !reflect.DeepEqual(got[i], alone) {
+			t.Errorf("pool %d: %+v, alone %+v", i, got[i], alone)
+		}
+	}
+	// 10 × 2 of the month.
+	if r := got[0]; r.RawProxyBytes != 10*gb || r.BilledBytes != 20*gb || r.Remaining != 80*gb || r.DaysLeft != 24 || r.Calibrated {
+		t.Errorf("the pool of the 1st: %+v", r)
+	}
+	// 20 since the 15th, of which 15 before the user said 40 were used.
+	if r := got[1]; r.RawProxyBytes != 20*gb || !r.Calibrated || r.EffectiveUsed != 45*gb || r.TotalBytes != 0 || r.DaysLeft != 7 ||
+		!r.From.Equal(time.Date(2026, 11, 15, 0, 0, 0, 0, time.Local)) {
+		t.Errorf("the pool of the 15th: %+v", r)
+	}
+	// All there ever was of two kinds of nodes, one of them at no rate.
+	if r := got[2]; r.RawProxyBytes != 109*gb || r.BilledBytes != 200*gb || r.Remaining != 100*gb || !r.To.IsZero() || r.ProjectedBytes != 0 {
+		t.Errorf("the pool that never starts over: %+v", r)
+	}
+	// A pool of every node counts them all, those of the other pools too.
+	if r := got[3]; r.RawProxyBytes != 19*gb || r.BilledBytes != 28*gb || r.Ratio != 0.56 {
+		t.Errorf("the pool of every node: %+v", r)
+	}
+
+	// Each pool is given the provider that is its own, and no other's.
+	got = all(pooled, providers)
+	if got[0].Sub.Valid() || got[0].EffectiveUsed != 20*gb {
+		t.Errorf("the pool no provider is of: %+v", got[0])
+	}
+	if r := got[1]; r.Sub.Source != "Sparkle · RN Cloud" || r.TotalBytes != 500*gb || r.EffectiveUsed != 60*gb || r.Calibrated {
+		t.Errorf("the pool with a provider: %+v", r)
+	}
+	if got[2].Sub.Valid() || got[3].Sub.Source != "Sparkle · RN Cloud" {
+		t.Errorf("the other pools: %+v, %+v", got[2].Sub, got[3].Sub)
+	}
+
+	// Pools the user does not count are none; what is reported still shows,
+	// as the one plan.
+	pooled.Enabled = false
+	if got := all(pooled, nil); got != nil || asked != nil {
+		t.Errorf("pools not counted: %+v, asked for %+v", got, asked)
+	}
+	got = all(pooled, providers)
+	if len(got) != 1 || !got[0].Active || got[0].PoolID != "" || got[0].Name != "" || got[0].Sub.Source != "Sparkle · RN Cloud" || got[0].TotalBytes != 999*gb {
+		t.Errorf("pools not counted, with a provider: %+v", got)
+	}
+	if !reflect.DeepEqual(asked, []cycle{{20, false}}) {
+		t.Errorf("pools not counted asked for %+v", asked)
+	}
+}
+
+// A plan kept before there were pools is read as it was, and kept again as
+// it was, byte for byte; pools and what was said of a plan are kept too.
+func TestConfigWithPoolsIsKept(t *testing.T) {
+	const kept = `{"enabled":true,"totalBytes":214748364800,"resetDay":15,"subURL":"https://example.com/sub?token=s3cret",` +
+		`"cachedSub":{"source":"subscription","upload":1,"download":2,"total":3,"expire":4,"updatedAt":"2026-12-07T15:30:00Z"},` +
+		`"rules":[{"pattern":"IEPL","multiplier":2},{"pattern":"免费","multiplier":0}]}`
+	var cfg Config
+	if err := json.Unmarshal([]byte(kept), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pools != nil || cfg.Baseline != (Baseline{}) || !cfg.Enabled || cfg.TotalBytes != 200*gb || cfg.ResetDay != 15 || len(cfg.Rules) != 2 || !cfg.CachedSub.Valid() {
+		t.Errorf("read as %+v", cfg)
+	}
+	if raw, err := json.Marshal(cfg); err != nil || string(raw) != kept {
+		t.Errorf("kept again as %s, %v", raw, err)
+	}
+	if got := cfg.DefaultPool(); got != (Pool{TotalBytes: 200 * gb, ResetDay: 15, SubURL: cfg.SubURL, CachedSub: cfg.CachedSub}) {
+		t.Errorf("the one plan as a pool: %+v", got)
+	}
+
+	said := time.Date(2026, 12, 5, 10, 30, 0, 0, time.UTC)
+	cfg.Baseline = Baseline{UsedBytes: 120 * gb, LocalAtBaseline: 30 * gb, RecordedAt: said}
+	cfg.Pools = []Pool{
+		{ID: "p1", Name: "ZGO", Match: "zgo, 香港", TotalBytes: 100 * gb, ResetDay: 5, SubURL: "https://zgo.example.com/sub",
+			CachedSub: SubInfo{Source: SourceSubscription, Download: 7, Total: 8, UpdatedAt: said},
+			Baseline:  Baseline{UsedBytes: 1, RecordedAt: said}},
+		{ID: "p2", Name: "流量包", NoReset: true},
+		{},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Config
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(back, cfg) {
+		t.Errorf("kept as %s, read back as %+v", raw, back)
+	}
+	if !strings.Contains(string(raw), `"baseline":{"usedBytes":128849018880,"localAtBaseline":32212254720,"recordedAt":"2026-12-05T10:30:00Z"}`) ||
+		!strings.HasSuffix(string(raw), `{"id":"p2","name":"流量包","noReset":true},{}]}`) {
+		t.Errorf("kept as %s", raw)
+	}
+	// What is empty takes no room: nothing said, and no pools.
+	if raw, _ := json.Marshal(Config{Enabled: true, Baseline: Baseline{}, Pools: []Pool{}}); string(raw) != `{"enabled":true}` {
+		t.Errorf("nothing said kept as %s", raw)
+	}
+}

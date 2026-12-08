@@ -284,12 +284,19 @@ func captioned(c *ui.Context, caption string, grow float32, input func()) {
 	})
 }
 
-// quotaSettings is the plan: whether it is counted, its quota and the day
-// it starts over on, the subscription to ask what is left of it, and the
-// rates of the nodes whose names do not tell theirs.
+// quotaSettings is the plan: whether it is counted, the pools it is of, and
+// of the one that is edited its quota and the day it starts over on, what
+// is used of it now, and the subscription to ask what is left of it; then
+// the rates of the nodes whose names do not tell theirs, which are of every
+// pool alike.
 func (a *app) quotaSettings(c *ui.Context) {
 	cfg := a.quotaCfg
 	now := a.now()
+	plan := a.chosenPlan()
+	// What tells the plan's use besides this computer: its subscription as
+	// it last answered, or what a kernel or a client reports of one.
+	synced := plan.SubURL != "" && plan.CachedSub.Valid()
+	_, reported := providerSub(a.data.subs, plan.Match)
 	card(c).Gap(padding).Children(func() {
 		heading(c, "套餐与倍率")
 		on := cfg.Enabled
@@ -297,6 +304,8 @@ func (a *app) quotaSettings(c *ui.Context) {
 			"在总览里显示套餐的用量：代理流量按各节点的倍率折算后计入，直连和被拒绝的流量不计。"+
 				"mihomo 的 proxy-providers 报告了套餐流量时会自动显示，不需要开启。",
 			&on, func() { a.enableQuota(on) })
+
+		a.quotaPools(c)
 
 		ui.Column(c).Gap(gapItem).Children(func() {
 			// The controls of a row stand on one line, under the captions.
@@ -311,7 +320,28 @@ func (a *app) quotaSettings(c *ui.Context) {
 					a.saveQuota()
 				}
 			})
-			note(c, planSummary(cfg))
+			note(c, planSummary(plan))
+		})
+
+		// What is used of the plan now, where nothing else tells it: said
+		// once, and counted from there.
+		ui.Column(c).Gap(gapItem).Children(func() {
+			ui.Row(c).Gap(gapItem).AlignItems(ui.End).Children(func() {
+				captioned(c, "当前已用校准 (GB)", 1, func() {
+					field(c, ui.TextInput(c.Key("quota-used"), &a.quotaUsedGB).Placeholder("套餐现在已经用掉的流量，如 120.5").Label("当前已用校准"))
+				})
+				label := "校准"
+				if a.quotaCalibrating {
+					label = "校准中…"
+				}
+				if primaryButton(c.Key("quota-calibrate"), label, rowHeight).Disabled(a.quotaCalibrating || strings.TrimSpace(a.quotaUsedGB) == "").Clicked() {
+					a.calibrateQuota()
+				}
+				if plan.Calibrated(now) && button(c.Key("quota-calibrate-clear"), "清除", nil, rowHeight).Clicked() {
+					a.clearCalibration()
+				}
+			})
+			note(c, calibrationNote(plan, synced || reported, now))
 		})
 
 		ui.Column(c).Gap(gapItem).Children(func() {
@@ -328,23 +358,32 @@ func (a *app) quotaSettings(c *ui.Context) {
 				}
 			})
 			// What is known of the plan from elsewhere: the subscription as it
-			// last answered, or else what a kernel's proxy provider reports.
-			switch provider, reported := providerSub(a.data.subs); {
-			case cfg.SubURL != "" && cfg.CachedSub.Valid():
-				note(c, "订阅报告："+subSummary(cfg.CachedSub, now))
-			case reported:
-				note(c, "内核报告："+subSummary(provider, now))
-			case cfg.SubURL != "" && cfg.CachedSub.Used() > 0:
-				note(c, "订阅只报告了已用 "+formatBytes(cfg.CachedSub.Used())+"，没有套餐总量：请在上面填写。")
-			default:
+			// last answered, which goes before the rest, and what the kernels'
+			// proxy providers and the clients on this computer report, found
+			// without asking.
+			found := reportedLines(a.data.subs, plan.Match, now)
+			switch {
+			case synced:
+				note(c, "订阅报告："+subSummary(plan.CachedSub, now))
+			case plan.SubURL != "" && plan.CachedSub.Used() > 0:
+				note(c, "订阅只报告了已用 "+formatBytes(plan.CachedSub.Used())+"，没有套餐总量：请在上面填写。")
+			case len(found) == 0:
 				note(c, "只读取订阅回应里的 Subscription-Userinfo 流量头，不读取、不保存其中的节点。链接含有订阅令牌，只保存在本机的数据库里。")
+			}
+			for _, line := range found {
+				note(c, line)
 			}
 		})
 
 		ui.Column(c).Gap(gapItem).Children(func() {
 			ui.Column(c).Gap(4).Children(func() {
 				ui.Text(c, "节点倍率").FontSize(13)
-				note(c, "节点名中的 2x、0.5x、x3、2倍 会自动识别，此处仅用于覆盖未标注或特殊节点。")
+				about := "节点名中的 2x、0.5x、x3、2倍 会自动识别，此处仅用于覆盖未标注或特殊节点。"
+				if len(cfg.Pools) > 0 {
+					note(c, about+"倍率对每个流量池都一样。")
+				} else {
+					note(c, about)
+				}
 			})
 			ui.Row(c).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 				field(c, ui.TextInput(c.Key("quota-rule-word"), &a.quotaRulePat).Placeholder("节点名里的关键词，如 IEPL").Label("关键词")).Grow(2)
@@ -372,6 +411,96 @@ func (a *app) quotaSettings(c *ui.Context) {
 			ui.Text(c, a.quotaSyncErr).FontSize(12).TextColor(c.Theme().Danger)
 		}
 	})
+}
+
+// quotaPools is the pools the plan is counted as: none at first, when the
+// plan is one, which a button makes two. Of several, each is a pill, which
+// chooses the one the fields of the card edit; under them its name and the
+// words its nodes are known by, and a button that removes it.
+func (a *app) quotaPools(c *ui.Context) {
+	cfg := a.quotaCfg
+	chosen := a.chosenPool()
+	ui.Column(c).Gap(gapItem).Children(func() {
+		ui.Row(c).Gap(24).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(4).Children(func() {
+				ui.Text(c, "多流量池").FontSize(13)
+				switch {
+				case len(cfg.Pools) == 0:
+					note(c, "有几家机场或几份套餐时，可以分成几个流量池，各按节点名里的关键词分别计量。")
+				case !cfg.Enabled:
+					note(c, "各流量池按节点名里的关键词分别计量；打开上面的开关后，它们才在总览里各自显示。")
+				default:
+					note(c, "各流量池按节点名里的关键词分别计量，在总览里各有一张卡片。下面的各项属于选中的流量池。")
+				}
+			})
+			if len(cfg.Pools) == 0 && button(c.Key("quota-pool-first"), "+ 新增流量池", nil, compact).Clicked() {
+				a.addQuotaPool()
+				c.Invalidate()
+			}
+		})
+		if len(cfg.Pools) == 0 {
+			return
+		}
+		choose, add := "", false
+		ui.Row(c).Gap(gapItem).Wrap().AlignItems(ui.Center).Children(func() {
+			for i, p := range cfg.Pools {
+				if pill(c, "quota-pool-"+p.ID, poolTitle(p, i), p.ID == chosen).Label("流量池 "+poolTitle(p, i)).Clicked() && p.ID != chosen {
+					choose = p.ID
+				}
+			}
+			add = len(cfg.Pools) < quotaPoolsMost && button(c.Key("quota-pool-add"), "+ 新增流量池", nil, compact).Clicked()
+		})
+		remove := false
+		ui.Row(c).Gap(gapItem).AlignItems(ui.End).Children(func() {
+			captioned(c, "池名称（显示在总览的卡片上）", 1, func() {
+				field(c, ui.TextInput(c.Key("quota-pool-name"), &a.quotaPoolName).Placeholder("如 ZGO").Label("池名称"))
+			})
+			captioned(c, "节点关键词（逗号分隔，留空为全部节点）", 2, func() {
+				field(c, ui.TextInput(c.Key("quota-pool-match"), &a.quotaPoolMatch).Placeholder("节点名里的词，如 zgo, 香港").Label("节点关键词"))
+			})
+			if len(cfg.Pools) > 1 {
+				i := max(poolAt(cfg, chosen), 0)
+				remove = iconButton(c.Key("quota-pool-remove"), iconTrash, "移除流量池 "+poolTitle(cfg.Pools[i], i), rowHeight).Clicked()
+			}
+		})
+		// The pools change once they are all built: what is built reads them.
+		switch {
+		case remove:
+			a.removeQuotaPool(chosen)
+		case add:
+			a.addQuotaPool()
+		case choose != "":
+			a.chooseQuotaPool(choose)
+		default:
+			return
+		}
+		c.Invalidate()
+	})
+}
+
+// pill is one of a few to choose among, on a card: a drop of bright glass
+// where it is the one chosen, and quiet where it is not.
+func pill(c *ui.Context, key any, label string, chosen bool) ui.Element {
+	l := lookOf(c.Theme())
+	b := ui.ButtonBase(c.Key(key)).Height(compact).Padding(0, compact*0.45).Radius(compact / 2).Shrink(0).MaxWidth(220).
+		AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleTab).AccessSelected(chosen)
+	switch {
+	case chosen:
+		applyLiquidDrop(b, l, compact/2)
+	case b.Hovered():
+		applyRecessedWell(b, l, compact/2).Background(l.faint)
+	default:
+		applyRecessedWell(b, l, compact/2)
+	}
+	b.Children(func() {
+		text := ui.Text(c, label).FontSize(12).SingleLine().TruncateMiddle().MinWidth(0)
+		if chosen {
+			text.FontWeight(600)
+		} else {
+			text.TextColor(l.mute)
+		}
+	})
+	return b
 }
 
 // manualKernels are the kernels a controller added by hand may be, and
