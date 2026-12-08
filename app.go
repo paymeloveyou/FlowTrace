@@ -207,6 +207,10 @@ type app struct {
 	// fetchUserinfo is a test's that is told of no proxy.
 	fetchUserinfoVia func(ctx context.Context, rawURL, proxyServer string) (quota.SubInfo, error)
 	fetchUserinfo    func(ctx context.Context, rawURL string) (quota.SubInfo, error)
+	// quotaAutoSyncing is whether a subscription is being asked on its own
+	// (autoSyncQuota), and quotaAutoTried when each, by its address, last was.
+	quotaAutoSyncing bool
+	quotaAutoTried   map[string]time.Time
 
 	// appearance is whether the window is light, dark or as the system is,
 	// and appearanceKept what of it the store keeps.

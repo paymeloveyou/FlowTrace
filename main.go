@@ -258,8 +258,9 @@ func (s *shell) open() {
 		TitleBarStyle: mygo.TitleBarHidden,
 		Content:       ui.View(s.app.view),
 	})
-	// While it shows, the live rate moves every second, and the numbers of
-	// the store follow the traffic every few.
+	// While it shows, the live rate moves every second, the numbers of the
+	// store follow the traffic every few, and the plans' subscriptions are
+	// asked anew once what they said grows old.
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stopTick = cancel
 	win := s.win
@@ -273,7 +274,9 @@ func (s *shell) open() {
 			case <-t.C:
 				mygo.RunOnMain(func() {
 					if s.win == win && win.IsVisible() && !win.IsMinimized() {
-						if s.app.refreshDue(time.Now()) {
+						now := time.Now()
+						s.app.autoSyncQuota(now)
+						if s.app.refreshDue(now) {
 							s.app.ask(true)
 						}
 						win.Invalidate()

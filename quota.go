@@ -558,18 +558,7 @@ func (a *app) syncQuota() {
 		a.quotaSyncErr = "先填订阅链接，再同步。"
 		return
 	}
-	server := ""
-	if p := a.col.Proxy(); p.ProxyEnabled {
-		server = p.ProxyServer
-	}
-	fetch := a.fetchUserinfoVia
-	switch one := a.fetchUserinfo; {
-	case fetch != nil:
-	case one != nil:
-		fetch = func(ctx context.Context, rawURL, _ string) (quota.SubInfo, error) { return one(ctx, rawURL) }
-	default:
-		fetch = quota.FetchUserinfoVia
-	}
+	fetch, server := a.userinfoFetch()
 	a.quotaSyncing = true
 	answer := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
@@ -597,6 +586,78 @@ func (a *app) syncQuota() {
 		answer()
 	} else {
 		go answer()
+	}
+}
+
+// userinfoFetch is how a subscription is asked what is left of its plan,
+// and the proxy it is asked through: the one this computer sends its
+// traffic to, where it has one.
+func (a *app) userinfoFetch() (fetch func(ctx context.Context, rawURL, proxyServer string) (quota.SubInfo, error), server string) {
+	if p := a.col.Proxy(); p.ProxyEnabled {
+		server = p.ProxyServer
+	}
+	fetch = a.fetchUserinfoVia
+	switch one := a.fetchUserinfo; {
+	case fetch != nil:
+	case one != nil:
+		fetch = func(ctx context.Context, rawURL, _ string) (quota.SubInfo, error) { return one(ctx, rawURL) }
+	default:
+		fetch = quota.FetchUserinfoVia
+	}
+	return fetch, server
+}
+
+// quotaAutoEvery is how old what a subscription last answered may grow
+// before it is asked again on its own, and quotaAutoRetry how long one
+// that could not be asked waits to be asked again.
+const (
+	quotaAutoEvery = time.Hour
+	quotaAutoRetry = 10 * time.Minute
+)
+
+// autoSyncQuota asks a subscription of the plans counted what is left of
+// its plan, on its own, where what it last answered is older than
+// quotaAutoEvery: what the server counts goes on, and with it every device
+// and what passed while FlowTrace was closed. One question at a time, none
+// while the user's own is on its way, and the fields of the settings page
+// are left as they are typed. What goes wrong is not said: the settings
+// page tells when the subscription last answered, and its button still asks.
+func (a *app) autoSyncQuota(now time.Time) {
+	if a.quotaSyncing || a.quotaAutoSyncing || !a.quotaCfg.Enabled {
+		return
+	}
+	for _, id := range planIDs(a.quotaCfg) {
+		plan, _ := planIn(a.quotaCfg, id)
+		address := plan.SubURL
+		if address == "" || now.Sub(plan.CachedSub.UpdatedAt) < quotaAutoEvery || now.Sub(a.quotaAutoTried[address]) < quotaAutoRetry {
+			continue
+		}
+		if a.quotaAutoTried == nil {
+			a.quotaAutoTried = map[string]time.Time{}
+		}
+		a.quotaAutoTried[address] = now
+		fetch, server := a.userinfoFetch()
+		a.quotaAutoSyncing = true
+		answer := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
+			info, err := fetch(ctx, address, server)
+			cancel()
+			a.update(func() {
+				a.quotaAutoSyncing = false
+				plan, ok := planIn(a.quotaCfg, id)
+				if err != nil || !ok || plan.SubURL != address {
+					return
+				}
+				plan.CachedSub = info
+				a.setQuota(withPlan(a.quotaCfg, id, plan))
+			})
+		}
+		if a.inline {
+			answer()
+		} else {
+			go answer()
+		}
+		return
 	}
 }
 

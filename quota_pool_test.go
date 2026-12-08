@@ -806,3 +806,93 @@ func TestCycleNodes(t *testing.T) {
 		t.Error("cycles that are one are told apart, or the other way")
 	}
 }
+
+// TestAutoSyncQuota is the subscriptions of a plan's pools asked on their
+// own once what they said is an hour old: through the proxy, one at a time,
+// not again while the last answer is fresh, and after a failure not before
+// quotaAutoRetry; a plan not counted, or a pool with no subscription, is
+// never asked, and what is typed in the settings stays.
+func TestAutoSyncQuota(t *testing.T) {
+	const gb = 1 << 30
+	a, back := newQuotaApp(t)
+	back.proxy = sysproxy.State{ProxyEnabled: true, ProxyServer: "127.0.0.1:7890"}
+	const zgo, rn = "https://zgo.example.com/q", "https://rn.example.com/q"
+	fresh := quota.SubInfo{Source: quota.SourceSubscription, Upload: gb, Total: 500 * gb, UpdatedAt: testNow.Add(-10 * time.Minute)}
+	cfg := quota.Config{Pools: []quota.Pool{
+		{ID: "p1", Name: "ZGO", Match: "zgo", ResetDay: 2, SubURL: zgo, CachedSub: fresh},
+		{ID: "p2", Name: "RN", Match: "rn-", ResetDay: 1, SubURL: rn},
+		{ID: "p3", Name: "无订阅", ResetDay: 1},
+	}}
+	if !a.setQuota(cfg) {
+		t.Fatal(a.quotaSyncErr)
+	}
+	type asking struct{ address, proxy string }
+	var asked []asking
+	var fail error
+	clock := testNow // when an answer comes, as FetchUserinfo stamps it
+	a.fetchUserinfoVia = func(_ context.Context, rawURL, proxyServer string) (quota.SubInfo, error) {
+		asked = append(asked, asking{rawURL, proxyServer})
+		if fail != nil {
+			return quota.SubInfo{}, fail
+		}
+		return quota.SubInfo{Source: quota.SourceSubscription, Upload: 30 * gb, Download: 40 * gb, Total: 3000 * gb, UpdatedAt: clock}, nil
+	}
+
+	// Not counted: nothing is asked.
+	a.autoSyncQuota(testNow)
+	if len(asked) != 0 {
+		t.Fatalf("a plan not counted was asked: %+v", asked)
+	}
+	cfg.Enabled = true
+	a.setQuota(cfg)
+
+	// What is typed in the settings is left as it is.
+	a.chooseQuotaPool("p2")
+	a.quotaTotalGB = "123"
+
+	// RN has never answered: it alone is asked, through the proxy.
+	a.autoSyncQuota(testNow)
+	if len(asked) != 1 || asked[0] != (asking{rn, "127.0.0.1:7890"}) || a.quotaAutoSyncing {
+		t.Fatalf("asked %+v", asked)
+	}
+	if p := keptQuota(t, a).Pools; p[1].CachedSub.Used() != 70*gb || p[0].CachedSub != fresh || a.quotaTotalGB != "123" {
+		t.Fatalf("after the question: %+v, typed %q", p, a.quotaTotalGB)
+	}
+	// Both answers fresh: nothing more.
+	a.autoSyncQuota(testNow.Add(30 * time.Minute))
+	if len(asked) != 1 {
+		t.Fatalf("a fresh answer was asked again: %+v", asked)
+	}
+	// An hour on, ZGO's answer is old and it is asked, then RN's.
+	clock = testNow.Add(51 * time.Minute)
+	a.autoSyncQuota(clock)
+	clock = testNow.Add(61 * time.Minute)
+	a.autoSyncQuota(clock)
+	if len(asked) != 3 || asked[1].address != zgo || asked[2].address != rn {
+		t.Fatalf("old answers asked again: %+v", asked)
+	}
+
+	// A failure is not said, and waits before it is asked again.
+	fail = errors.New("unreachable")
+	later := testNow.Add(3 * time.Hour)
+	a.autoSyncQuota(later)
+	a.autoSyncQuota(later.Add(time.Minute))
+	if len(asked) != 5 || a.quotaSyncErr != "" {
+		t.Fatalf("after failing: asked %+v, error %q", asked, a.quotaSyncErr)
+	}
+	a.autoSyncQuota(later.Add(5 * time.Minute))
+	if len(asked) != 5 {
+		t.Fatalf("asked again before the retry: %+v", asked)
+	}
+	a.autoSyncQuota(later.Add(quotaAutoRetry))
+	if len(asked) != 6 {
+		t.Fatalf("not asked again after the retry: %+v", asked)
+	}
+
+	// While the user's own question is on its way, none of its own.
+	a.quotaSyncing = true
+	a.autoSyncQuota(later.Add(time.Hour))
+	if len(asked) != 6 {
+		t.Fatalf("asked while the user asks: %+v", asked)
+	}
+}
