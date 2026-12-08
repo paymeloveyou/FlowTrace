@@ -535,13 +535,14 @@ func TestTreemapExpandInteractions(t *testing.T) {
 
 	// 4. Switch to calm (reduced-motion) for the remaining close/drill checks
 	// so both animated spring and instant reduced-motion paths are covered fast.
+	// The container has no close button: a click on its bar collapses it.
 	a.calm = true
-	if err := tt.Click("收起"); err != nil {
+	if err := tt.Click("收起 流媒体"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
 	if a.mapExp.active() || tt.HasText("恢复全部比例") {
-		t.Errorf("still expanded after close button: active=%v", a.mapExp.active())
+		t.Errorf("still expanded after a click on its bar: active=%v", a.mapExp.active())
 	}
 
 	// 5. Re-expand and collapse via Escape key (move pointer clear so a
@@ -601,13 +602,21 @@ func TestTreemapExpandInteractions(t *testing.T) {
 		t.Errorf("the hosts inside the domain, in place: %q", tt.Texts())
 	}
 
-	// 9. The close button of the outer container collapses both at once.
-	if err := tt.Click("收起"); err != nil {
+	// 9. The bars are the way back out, a level each: the outer one's
+	// collapses the tile inside it, and then the tile itself.
+	if err := tt.Click("回到 流媒体"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.mapExp.depth() != 1 || expKey(a, 0) != "📺 流媒体" || len(a.steps) != 0 {
+		t.Errorf("after the outer bar with two levels: expanded=%+v steps=%+v", a.mapExp.frames, a.steps)
+	}
+	if err := tt.Click("收起 流媒体"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
 	if a.mapExp.active() || len(a.steps) != 0 || tt.HasText("恢复全部比例") {
-		t.Errorf("after the outer close button: expanded=%+v steps=%+v", a.mapExp.frames, a.steps)
+		t.Errorf("after the outer bar with one level: expanded=%+v steps=%+v", a.mapExp.frames, a.steps)
 	}
 }
 
@@ -793,22 +802,41 @@ func escape(tt *ui.Tester) {
 	tt.Key(0, ui.KeyEscape)
 }
 
-// TestTreemapZoomInOnNestedDetail looks into a tile expanded inside an
-// expanded container, by the nested container's "明细": every level expanded
-// is a choice made at once, the level below waits for its answer, then
-// unfolds out of the nested container's own rectangle on a spring, and comes
-// to rest.
-func TestTreemapZoomInOnNestedDetail(t *testing.T) {
-	a, tt := openTreemap(t)
-	frame, nested := nestIn(t, a, tt, "🤖 AI 服务", "anthropic.com")
-	box := treemapBox(t, a, tt, frame)
-	sub := "查看 anthropic.com 的明细"
-	subAt, ok := tt.Find(nested)
-	outAt, _ := tt.Find(frame)
-	if !ok {
-		t.Fatalf("no nested container %q among %q", nested, tt.Texts())
+// listInto looks into names from the list, one after another, each a row of
+// the page the one before led to, and shows the page they lead to as a
+// treemap again: at once, and with no way in kept, as the list has no zoom.
+// The treemap's containers have no way to the page of a name: the list has.
+func listInto(t *testing.T, a *app, tt *ui.Tester, names ...string) {
+	t.Helper()
+	steps := len(a.steps)
+	quietly(a, tt, func() {
+		for _, s := range append(append([]string{"列表"}, names...), "树图") {
+			if err := tt.Click(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if z := &a.mapZoom; len(a.steps) != steps+len(names) || a.form.Rank != rankMap || a.mapExp.active() || !zoomIdle(z) || a.data.key != a.question() {
+		t.Fatalf("looked into %q from the list: steps %+v, form %d, expanded %+v, zoom %+v", names, a.steps, a.form.Rank, a.mapExp.frames, *z)
 	}
-	want := cellIn(subAt, box)
+}
+
+// TestTreemapZoomIn is the zoom into a level. Nothing in the treemap arms it
+// since its containers have no way to the page of a name: it is armed here
+// as a control would arm it, by zoomInto, out of the rectangle of an expanded
+// container. The level below waits for its answer, then unfolds out of the
+// rectangle on a spring, and comes to rest; the way in is kept for the way
+// back.
+func TestTreemapZoomIn(t *testing.T) {
+	a, tt := openTreemap(t)
+	frame := expandTile(t, a, tt, "📺 流媒体")
+	box := treemapBox(t, a, tt, frame)
+	at, _ := tt.Find(frame)
+	origin := cellIn(at, box)
+	color := lightLook.proxy
+	if origin.W < 0.5 || origin.H < 0.5 {
+		t.Fatalf("the container at %+v of a box %+v", origin, box)
+	}
 
 	// The answers come when the test hands them over, as from a goroutine.
 	var answers []func()
@@ -827,31 +855,18 @@ func TestTreemapZoomInOnNestedDetail(t *testing.T) {
 		}
 	}
 
-	if err := tt.Click(sub); err != nil {
-		t.Fatal(err)
-	}
+	a.zoomInto(origin, color, func() { a.open("📺 流媒体") })
+	tt.Frame()
 	z := &a.mapZoom
-	if len(a.steps) != 2 || a.steps[0] != (step{store.DimGroup, "🤖 AI 服务"}) || a.steps[1] != (step{store.DimDomain, "anthropic.com"}) {
-		t.Fatalf("after the click: steps %+v", a.steps)
+	if len(a.steps) != 1 || a.steps[0] != (step{store.DimGroup, "📺 流媒体"}) || a.mapExp.active() {
+		t.Fatalf("looked in: steps %+v, expanded %+v", a.steps, a.mapExp.frames)
 	}
 	// Armed, and waiting for the level below.
-	if !z.pending || z.active || !z.zoomIn || z.targetSteps != 2 || z.targetKey != a.question() || a.data.key == a.question() {
+	if !z.pending || z.active || !z.zoomIn || z.targetSteps != 1 || z.targetKey != a.question() || a.data.key == a.question() {
 		t.Fatalf("armed: %+v, the answer shown is of %q", *z, a.data.key)
 	}
-	// Out of the nested container's own rectangle, within the treemap and
-	// within the outer container.
-	o := z.origin
-	if o.W <= 0 || o.H <= 0 || o.X < 0 || o.Y < 0 || o.X+o.W > 1.0001 || o.Y+o.H > 1.0001 {
-		t.Errorf("origin %+v is not a rectangle within the treemap", o)
-	}
-	if tol := 1 / min(box.W, box.H); !rectNear(o, want, tol) {
-		t.Errorf("origin %+v, want the nested container's place %+v (within a DIP of a box %+v)", o, want, box)
-	}
-	if o.W*box.W >= outAt.W || o.H*box.H >= outAt.H || o.W*box.H*o.H*box.W < 0.3*outAt.W*outAt.H {
-		t.Errorf("origin %+v of a box %+v is not the container nested in %+v", o, box, outAt)
-	}
-	if len(z.stack) != 1 || z.stack[0].steps != 0 || z.stack[0].norm != o || z.stack[0].color != z.color || z.color.A == 0 {
-		t.Errorf("kept for the way back: %+v, of a zoom out of %+v in %+v", z.stack, o, z.color)
+	if z.origin != origin || z.color != color || len(z.stack) != 1 || z.stack[0] != (zoomOrigin{steps: 0, norm: origin, color: color}) {
+		t.Errorf("out of %+v in %+v, kept for the way back %+v, want out of %+v", z.origin, z.color, z.stack, origin)
 	}
 	// It does not start before the answer is in.
 	tt.Advance(120 * time.Millisecond)
@@ -865,38 +880,29 @@ func TestTreemapZoomInOnNestedDetail(t *testing.T) {
 	if z.pending || !z.active || !z.zoomIn || a.data.key != z.targetKey || z.drawKey != z.targetKey {
 		t.Fatalf("with the answer in: %+v", *z)
 	}
-	host, _ := tileLabel(t, a, "api.anthropic.com")
-	// On its way the level shows through a clip that opens from the tile.
-	started, ok := tt.Find(host)
+	domain, _ := tileLabel(t, a, "googlevideo.com")
+	// On its way the level shows through a clip that opens from the rectangle.
+	started, ok := tt.Find(domain)
 	if !ok {
-		t.Fatalf("no tile %q among %q", host, tt.Texts())
+		t.Fatalf("no tile %q among %q", domain, tt.Texts())
 	}
 	tt.Advance(80 * time.Millisecond)
-	mid, _ := tt.Find(host)
+	mid, _ := tt.Find(domain)
 	if !z.active || !tt.FramePending() {
 		t.Errorf("80 ms in: active %v, frames asked for %v", z.active, tt.FramePending())
 	}
 	settleZoom(tt)
 	deliver()
-	rest, _ := tt.Find(host)
+	rest, _ := tt.Find(domain)
 	if z.active || z.pending {
 		t.Errorf("at rest: %+v", *z)
 	}
 	if !(started.W*started.H < mid.W*mid.H && mid.W*mid.H < rest.W*rest.H) {
 		t.Errorf("the level did not unfold: %+v, then %+v, at rest %+v", started, mid, rest)
 	}
-	// It started within the nested container, across most of it (the level
-	// starts a little smaller than it comes to rest), and fills the treemap
-	// at rest.
-	if at := cellIn(started, box); at.X < o.X-0.02 || at.X+at.W > o.X+o.W+0.02 || at.W < 0.9*o.W {
-		t.Errorf("it started at %+v of the box across, want the nested container's %+v", at, o)
-	}
-	if rest.W < box.W-1 || rest.X > box.X+1 {
-		t.Errorf("at rest the level is at %+v, want it across the box %+v", rest, box)
-	}
-	// Still two levels in, with the origin kept for the way back.
-	if len(a.steps) != 2 || len(z.stack) != 1 || a.mapExp.active() {
-		t.Errorf("at rest: steps %+v, kept %+v, expanded %v", a.steps, z.stack, a.mapExp.active())
+	// The group's domains: the large one, and the other as the rest.
+	if !tt.HasText("其他 1 个") || !tt.HasText("域名的份额") {
+		t.Errorf("the level below: %q", tt.Texts())
 	}
 	// Once the page has drawn itself in, the tiles are the page's again, and
 	// nothing moves any more.
@@ -906,27 +912,46 @@ func TestTreemapZoomInOnNestedDetail(t *testing.T) {
 	if z.drawKey != "" || tt.FramePending() {
 		t.Errorf("drawn in: the zoom holds the tiles of %q, frames asked for %v", z.drawKey, tt.FramePending())
 	}
+	// The tiles of the level can be expanded in their turn.
+	a.update = func(fn func()) { fn() }
+	expandTile(t, a, tt, "googlevideo.com")
+	if !tt.HasText("rr3---sn-abc.googlevideo.com") {
+		t.Errorf("the hosts of the domain: %q", tt.Texts())
+	}
+	// Escape collapses it, and then zooms back out about the rectangle kept.
+	quietly(a, tt, func() { escape(tt) })
+	if a.mapExp.active() || len(a.steps) != 1 || len(z.stack) != 1 {
+		t.Fatalf("Escape over an expanded tile: expanded %+v, steps %+v, zoom %+v", a.mapExp.frames, a.steps, *z)
+	}
+	escape(tt)
+	if len(a.steps) != 0 || !z.active || z.zoomIn || z.origin != origin || z.color != color || len(z.stack) != 0 {
+		t.Errorf("Escape from the level: steps %+v, zoom %+v, want it back out about %+v", a.steps, *z, origin)
+	}
+	settleZoom(tt)
+	if z.active || !tt.HasText("策略组的份额") {
+		t.Errorf("back at the groups: zoom %+v", *z)
+	}
 }
 
 // TestTreemapZoomAbandoned is a level left before its answer came: the zoom
 // armed for it is dropped, and none starts when answers do come.
 func TestTreemapZoomAbandoned(t *testing.T) {
 	a, tt := openTreemap(t)
-	frame := expandTile(t, a, tt, "📺 流媒体")
+	listInto(t, a, tt, "流媒体")
+	z := &a.mapZoom
 	var answers []func()
 	a.update = func(fn func()) { answers = append(answers, fn) }
-	if err := tt.Click("查看 流媒体 的明细"); err != nil {
-		t.Fatal(err)
-	}
-	if !a.mapZoom.pending || len(a.steps) != 1 {
-		t.Fatalf("armed: %+v, steps %+v (container %q)", a.mapZoom, a.steps, frame)
+	// Back up a level: armed, and waiting for the answer of the groups.
+	escape(tt)
+	if !z.pending || z.active || z.zoomIn || len(a.steps) != 0 || z.targetSteps != 0 || z.targetKey != a.question() || a.data.key == a.question() {
+		t.Fatalf("armed: %+v, steps %+v, the answer shown is of %q", *z, a.steps, a.data.key)
 	}
 	// Another dimension is another question.
 	if err := tt.Click("规则"); err != nil {
 		t.Fatal(err)
 	}
-	if a.mapZoom.pending || a.mapZoom.active {
-		t.Errorf("after asking for another dimension: %+v", a.mapZoom)
+	if z.pending || z.active {
+		t.Errorf("after asking for another dimension: %+v", *z)
 	}
 	for range 8 {
 		due := answers
@@ -936,95 +961,34 @@ func TestTreemapZoomAbandoned(t *testing.T) {
 		}
 		tt.Frame()
 	}
-	if a.mapZoom.pending || a.mapZoom.active || a.data.key != a.question() {
-		t.Errorf("with the answers in: %+v, showing %q", a.mapZoom, a.data.key)
-	}
-	// The way in is still known for the way back.
-	if len(a.mapZoom.stack) != 1 || a.mapZoom.stack[0].steps != 0 {
-		t.Errorf("kept: %+v", a.mapZoom.stack)
+	if !zoomIdle(z) || a.data.key != a.question() || a.by() != store.DimRule {
+		t.Errorf("with the answers in: %+v, showing %q by %v", *z, a.data.key, a.by())
 	}
 }
 
-// TestTreemapZoomInOnDetail looks into an expanded container by its "明细"
-// button: the level below unfolds out of the container's rectangle.
-func TestTreemapZoomInOnDetail(t *testing.T) {
-	a, tt := openTreemap(t)
-	frame := expandTile(t, a, tt, "📺 流媒体")
-	box := treemapBox(t, a, tt, frame)
-	at, _ := tt.Find(frame)
-	want := cellIn(at, box)
-	if err := tt.Click("查看 流媒体 的明细"); err != nil {
-		t.Fatal(err)
-	}
-	z := &a.mapZoom
-	if len(a.steps) != 1 || a.steps[0] != (step{store.DimGroup, "📺 流媒体"}) || a.mapExp.active() {
-		t.Fatalf("after 明细: steps %+v, expanded %v", a.steps, a.mapExp.active())
-	}
-	// The answer is in at once here: the zoom is under way.
-	if z.pending || !z.active || !z.zoomIn || z.targetSteps != 1 || z.targetKey != a.question() {
-		t.Fatalf("under way: %+v", *z)
-	}
-	if tol := 1 / min(box.W, box.H); !rectNear(z.origin, want, tol) || z.origin.W < 0.5 {
-		t.Errorf("origin %+v, want the container's place %+v", z.origin, want)
-	}
-	if len(z.stack) != 1 || z.stack[0].steps != 0 || z.stack[0].norm != z.origin {
-		t.Errorf("kept for the way back: %+v", z.stack)
-	}
-	domain, _ := tileLabel(t, a, "googlevideo.com")
-	started, ok := tt.Find(domain)
-	if !ok {
-		t.Fatalf("no tile %q among %q", domain, tt.Texts())
-	}
-	tt.Advance(100 * time.Millisecond)
-	if !z.active {
-		t.Errorf("100 ms in: %+v", *z)
-	}
-	settleZoom(tt)
-	rest, _ := tt.Find(domain)
-	if z.active || z.pending || started.W*started.H >= rest.W*rest.H {
-		t.Errorf("at rest: %+v, the tile from %+v to %+v", *z, started, rest)
-	}
-	// The group's domains: the large one, and the other as the rest.
-	if !tt.HasText("其他 1 个") || !tt.HasText("域名的份额") {
-		t.Errorf("the level below: %q", tt.Texts())
-	}
-	// The tiles of the level can be expanded in their turn.
-	expandTile(t, a, tt, "googlevideo.com")
-	if !tt.HasText("rr3---sn-abc.googlevideo.com") {
-		t.Errorf("the hosts of the domain: %q", tt.Texts())
-	}
-}
-
-// TestTreemapZoomOut goes back up, by Escape and by the breadcrumbs: the
-// level above zooms out about the tile it was looked into by, and Escape
+// TestTreemapZoomOut goes back up from the page of a name, by Escape and by
+// the breadcrumbs: the level above zooms back out, about its middle, as the
+// page was looked into from the list, which keeps no tile for it; and Escape
 // collapses a tile expanded in place before it leaves a level.
 func TestTreemapZoomOut(t *testing.T) {
 	a, tt := openTreemap(t)
 	z := &a.mapZoom
-	// detail looks into a name by its container's button, at once: the way
-	// in is kept all the same.
-	detail := func(name, shown string) {
+	click := func(name string) {
 		t.Helper()
-		expandTile(t, a, tt, name)
-		quietly(a, tt, func() {
-			if err := tt.Click("查看 " + shown + " 的明细"); err != nil {
-				t.Fatal(err)
-			}
-		})
-		if z.active || z.pending {
-			t.Fatalf("into %s: %+v", shown, *z)
+		if err := tt.Click(name); err != nil {
+			t.Fatal(err)
 		}
 	}
-	// zoomedOut is a zoom back out under way to steps choices, about origin,
-	// with kept ways in left. It runs to rest on its spring, the tile named
+	// zoomedOut is a zoom back out under way to steps choices, about the
+	// middle of the level. It runs to rest on its spring, the tile named
 	// moving with the level, or, with no tile named, is ended at once.
-	zoomedOut := func(when string, steps int, origin ui.Rect, kept int, tile string) {
+	zoomedOut := func(when string, steps int, tile string) {
 		t.Helper()
 		if len(a.steps) != steps || a.mapExp.active() {
 			t.Fatalf("%s: steps %+v, expanded %v", when, a.steps, a.mapExp.active())
 		}
-		if z.pending || !z.active || z.zoomIn || z.origin != origin || z.targetSteps != steps || len(z.stack) != kept {
-			t.Fatalf("%s: %+v, want a zoom out about %+v with %d kept", when, *z, origin, kept)
+		if z.pending || !z.active || z.zoomIn || z.origin != zoomCenter || z.targetSteps != steps || len(z.stack) != 0 {
+			t.Fatalf("%s: %+v, want a zoom out about the middle to %d choices", when, *z, steps)
 		}
 		if tile == "" {
 			quietly(a, tt, func() {})
@@ -1055,17 +1019,15 @@ func TestTreemapZoomOut(t *testing.T) {
 		}
 	}
 
-	// Two levels in, each by its container.
-	detail("📺 流媒体", "流媒体")
-	detail("googlevideo.com", "googlevideo.com")
-	if len(a.steps) != 2 || len(z.stack) != 2 || z.stack[0].steps != 0 || z.stack[1].steps != 1 {
-		t.Fatalf("two levels in: steps %+v, kept %+v", a.steps, z.stack)
+	// Two levels in, by the list: the hosts of a domain of a group.
+	listInto(t, a, tt, "流媒体", "googlevideo.com")
+	if a.by() != store.DimHost || !tt.HasText("主机名的份额") {
+		t.Fatalf("two levels in: steps %+v by %v", a.steps, a.by())
 	}
-	first, second := z.stack[0], z.stack[1]
 
-	// Escape goes back one level, about the tile of that level.
+	// Escape goes back one level.
 	escape(tt)
-	zoomedOut("Escape", 1, second.norm, 1, "googlevideo.com")
+	zoomedOut("Escape", 1, "googlevideo.com")
 	if !tt.HasText("域名的份额") {
 		t.Errorf("after Escape: %q", tt.Texts())
 	}
@@ -1073,47 +1035,44 @@ func TestTreemapZoomOut(t *testing.T) {
 	// With a tile expanded in place, Escape collapses it and stays.
 	expandTile(t, a, tt, "googlevideo.com")
 	quietly(a, tt, func() { escape(tt) })
-	if a.mapExp.active() || len(a.steps) != 1 || z.pending || z.active || len(z.stack) != 1 {
+	if a.mapExp.active() || len(a.steps) != 1 || !zoomIdle(z) {
 		t.Fatalf("Escape over an expanded tile: expanded %v, steps %+v, zoom %+v", a.mapExp.active(), a.steps, *z)
 	}
 
 	// The crumb of a level goes back to it.
-	detail("googlevideo.com", "googlevideo.com")
-	second = z.stack[1]
-	if err := tt.Click("返回策略组：流媒体"); err != nil {
-		t.Fatal(err)
-	}
-	zoomedOut("the crumb of the level above", 1, second.norm, 1, "")
+	listInto(t, a, tt, "googlevideo.com")
+	click("返回策略组：流媒体")
+	zoomedOut("the crumb of the level above", 1, "")
 
 	// The first crumb goes back to the top, past the levels between.
-	detail("googlevideo.com", "googlevideo.com")
-	if err := tt.Click("返回排行"); err != nil {
-		t.Fatal(err)
-	}
-	zoomedOut("the first crumb", 0, first.norm, 0, "📺 流媒体")
+	listInto(t, a, tt, "googlevideo.com")
+	click("返回排行")
+	zoomedOut("the first crumb", 0, "📺 流媒体")
 	if !tt.HasText("策略组的份额") || !tt.HasText("全球直连") {
 		t.Errorf("back at the top: %q", tt.Texts())
 	}
 
-	// The "明细" of a container nested in another goes two levels in at once:
-	// back one level there is no tile kept, and the level zooms out about its
-	// middle; the button goes back as Escape does.
+	// The page of the levels expanded in place, each a choice made at once
+	// (openPath): its crumbs are those levels, and the button goes back as
+	// Escape does.
 	nestIn(t, a, tt, "📺 流媒体", "googlevideo.com")
-	quietly(a, tt, func() {
-		if err := tt.Click("查看 googlevideo.com 的明细"); err != nil {
-			t.Fatal(err)
+	quietly(a, tt, func() { a.openPath(a.mapExp.frames) })
+	if len(a.steps) != 2 || a.steps[0] != (step{store.DimGroup, "📺 流媒体"}) || a.steps[1] != (step{store.DimDomain, "googlevideo.com"}) ||
+		a.mapExp.active() || a.form.Rank != rankMap || !zoomIdle(z) {
+		t.Fatalf("the page of the levels: steps %+v, expanded %+v, zoom %+v", a.steps, a.mapExp.frames, *z)
+	}
+	for _, s := range []string{"返回排行", "返回策略组：流媒体"} {
+		if _, ok := tt.Find(s); !ok {
+			t.Errorf("no crumb %q among %q", s, tt.Texts())
 		}
-	})
-	if len(a.steps) != 2 || len(z.stack) != 1 || z.stack[0].steps != 0 {
-		t.Fatalf("two levels in at once: steps %+v, kept %+v", a.steps, z.stack)
 	}
-	first = z.stack[0]
-	if err := tt.Click("返回上一层"); err != nil {
-		t.Fatal(err)
+	if !tt.HasText("域名：googlevideo.com") || !tt.HasText("主机名的份额") {
+		t.Errorf("the page of the levels: %q", tt.Texts())
 	}
-	zoomedOut("the button, with no tile kept", 1, zoomCenter, 1, "")
+	click("返回上一层")
+	zoomedOut("the button", 1, "")
 	escape(tt)
-	zoomedOut("Escape, to the top", 0, first.norm, 0, "")
+	zoomedOut("Escape, to the top", 0, "")
 
 	// At the top Escape has nowhere to go.
 	escape(tt)
@@ -1123,7 +1082,7 @@ func TestTreemapZoomOut(t *testing.T) {
 }
 
 // TestTreemapZoomReducedMotion is the zoom where less motion is asked for:
-// the levels change at once, in the frame of the click, and nothing moves.
+// the levels change at once, in the frame of the input, and nothing moves.
 func TestTreemapZoomReducedMotion(t *testing.T) {
 	a, tt := openTreemap(t)
 	a.calm = true
@@ -1138,21 +1097,13 @@ func TestTreemapZoomReducedMotion(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if len(a.steps) != 0 || a.mapExp.depth() != 2 || tt.FramePending() || len(z.stack) != 0 {
+	if len(a.steps) != 0 || a.mapExp.depth() != 2 || tt.FramePending() || !zoomIdle(z) {
 		t.Fatalf("expanded inside at once: steps %+v, levels %+v, frames asked for %v, zoom %+v", a.steps, a.mapExp.frames, tt.FramePending(), *z)
 	}
-	if err := tt.Click("查看 googlevideo.com 的明细"); err != nil {
-		t.Fatal(err)
-	}
-	if len(a.steps) != 2 || z.pending || z.active || z.drawKey != "" {
-		t.Fatalf("in at once: steps %+v, zoom %+v", a.steps, *z)
-	}
+	// The page of the domain, two levels in.
+	listInto(t, a, tt, "流媒体", "googlevideo.com")
 	if tt.FramePending() {
 		t.Error("frames are asked for after looking in with less motion")
-	}
-	// The way in is kept all the same, for when motion is back.
-	if len(z.stack) != 1 || z.stack[0].steps != 0 {
-		t.Errorf("kept: %+v", z.stack)
 	}
 	host, _ := tileLabel(t, a, "rr3---sn-abc.googlevideo.com")
 	at, ok := tt.Find(host)
@@ -1163,7 +1114,7 @@ func TestTreemapZoomReducedMotion(t *testing.T) {
 	}
 
 	escape(tt)
-	if len(a.steps) != 1 || z.pending || z.active {
+	if len(a.steps) != 1 || z.pending || z.active || z.drawKey != "" {
 		t.Fatalf("back at once: steps %+v, zoom %+v", a.steps, *z)
 	}
 	if tt.FramePending() {
@@ -1190,8 +1141,9 @@ func TestTreemapZoomReducedMotion(t *testing.T) {
 	}
 }
 
-// TestTreemapZoomCleanup is what ends the zoom and forgets the ways in:
-// the list, another range, a search, another page, and the window closing.
+// TestTreemapZoomCleanup is what ends a zoom under way and leaves nothing of
+// it: the list, another range, a search, another page, and the window
+// closing.
 func TestTreemapZoomCleanup(t *testing.T) {
 	a, tt := openTreemap(t)
 	z := &a.mapZoom
@@ -1201,76 +1153,52 @@ func TestTreemapZoomCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// into looks into the streaming group's largest domain from the top,
-	// two levels in, by the "明细" of its container nested in the group's.
-	// Moving, it leaves the zoom under way; else the levels change at once,
-	// and the way in is kept all the same.
-	into := func(moving bool) {
+	// out looks into the streaming group's largest domain from the list, two
+	// levels in, and goes back out a level by Escape: it leaves the zoom back
+	// out to the group's domains under way.
+	out := func() {
 		t.Helper()
 		quietly(a, tt, func() { a.back(0) })
-		nestIn(t, a, tt, "📺 流媒体", "googlevideo.com")
-		sub := "查看 googlevideo.com 的明细"
-		if !moving {
-			quietly(a, tt, func() { click(sub) })
-			if len(a.steps) != 2 || z.active || z.pending || len(z.stack) != 1 {
-				t.Fatalf("looked in: steps %+v, zoom %+v", a.steps, *z)
-			}
-			return
-		}
-		click(sub)
+		listInto(t, a, tt, "流媒体", "googlevideo.com")
+		escape(tt)
 		tt.Advance(50 * time.Millisecond)
-		if len(a.steps) != 2 || !z.active || len(z.stack) != 1 || z.drawKey == "" {
-			t.Fatalf("looked in: steps %+v, zoom %+v", a.steps, *z)
+		if len(a.steps) != 1 || !z.active || z.zoomIn || z.origin != zoomCenter || z.drawKey == "" || z.contextKey == "" {
+			t.Fatalf("on the way back out: steps %+v, zoom %+v", a.steps, *z)
 		}
 	}
 
 	// The list has no zoom: it ends the one under way, and coming back to
 	// the treemap starts without.
-	into(true)
+	out()
 	click("列表")
-	if !zoomIdle(z) || len(a.steps) != 2 {
+	if !zoomIdle(z) || len(a.steps) != 1 {
 		t.Errorf("in the list: zoom %+v, steps %+v", *z, a.steps)
 	}
 	click("树图")
 	if !zoomIdle(z) {
 		t.Errorf("back in the treemap: %+v", *z)
 	}
-	// Looked into elsewhere than the treemap, a level zooms out about the
-	// middle of the one above.
-	escape(tt)
-	if len(a.steps) != 1 || !z.active || z.zoomIn || z.origin != zoomCenter {
-		t.Errorf("Escape with no way in kept: steps %+v, zoom %+v", a.steps, *z)
-	}
 
 	// Another range lays the levels out anew.
-	into(false)
-	quietly(a, tt, func() { a.rangeName = rangeNames[range7Days] })
-	if !zoomIdle(z) || len(a.steps) != 2 {
+	out()
+	a.rangeName = rangeNames[range7Days]
+	tt.Frame()
+	if !zoomIdle(z) || len(a.steps) != 1 {
 		t.Errorf("after another range: zoom %+v, steps %+v", *z, a.steps)
 	}
 	quietly(a, tt, func() { a.rangeName = rangeNames[rangeToday] })
 
 	// So does a search.
-	into(false)
-	click("搜索主机名")
-	tt.Type("rr3")
+	out()
+	click("搜索域名")
+	tt.Type("goo")
 	tt.Frame()
-	if !zoomIdle(z) || a.query != "rr3" {
+	if !zoomIdle(z) || a.query != "goo" {
 		t.Errorf("after a search for %q: %+v", a.query, *z)
-	}
-	// Looking in from a search empties it, and the zoom is of what shows then.
-	quietly(a, tt, func() { a.back(0) })
-	click("搜索策略组")
-	tt.Type("流")
-	tt.Frame()
-	nestIn(t, a, tt, "📺 流媒体", "googlevideo.com")
-	quietly(a, tt, func() { click("查看 googlevideo.com 的明细") })
-	if a.query != "" || len(a.steps) != 2 || len(z.stack) != 1 {
-		t.Errorf("looked in from a search: query %q, steps %+v, zoom %+v", a.query, a.steps, *z)
 	}
 
 	// Another page leaves the ranking, and its zoom.
-	into(false)
+	out()
 	quietly(a, tt, func() { click("总览") })
 	if !zoomIdle(z) || z.contextKey != "" {
 		t.Errorf("on another page: %+v", *z)
@@ -1278,14 +1206,14 @@ func TestTreemapZoomCleanup(t *testing.T) {
 	quietly(a, tt, func() { click("排行") })
 
 	// The window closing forgets it with what the window showed.
-	into(true)
+	out()
 	a.forget()
 	if !zoomIdle(z) || z.contextKey != "" || z.targetKey != "" {
 		t.Errorf("after forget: %+v", *z)
 	}
 	tt.Frame()
 	tt.Frame()
-	if z.pending || z.active || len(a.steps) != 2 || a.data.key != a.question() {
+	if z.pending || z.active || len(a.steps) != 1 || a.data.key != a.question() {
 		t.Errorf("the window open again: zoom %+v, steps %+v, showing %q", *z, a.steps, a.data.key)
 	}
 }
@@ -1438,20 +1366,46 @@ func expSub(a *app, idx int) *mapData {
 	return a.mapExp.frames[idx].sub
 }
 
-// streamHost books traffic of another host of googlevideo.com to the ledger,
-// down bytes an hour today, through the streaming group's node as the rest.
-func streamHost(t *testing.T, a *app, host string, down int64) {
+// booked is traffic of a host booked to the ledger by book: down bytes an
+// hour today, of its domain, its own as the public suffixes have it where
+// domain is "".
+type booked struct {
+	kind                       tally.Kind
+	host, domain               string
+	node, group, rule, process string
+	down                       int64
+}
+
+// book books flows to the ledger.
+func book(t *testing.T, a *app, flows ...booked) {
 	t.Helper()
 	l := tally.Ledger{}
 	today := midnight(testNow)
-	for _, hour := range []int{9, 13, 14, 15} {
-		at := today.Add(time.Duration(hour) * time.Hour)
-		l[tally.Key{Hour: at.Unix(), Dims: tally.Dims{Kind: tally.Proxy, Host: host, Domain: tally.DomainOf(host),
-			Node: "香港 01", Group: "📺 流媒体", Rule: "RuleSet(youtube)", Process: "chrome.exe"}}] = tally.Count{Download: down, Conns: 1}
+	for _, f := range flows {
+		domain := f.domain
+		if domain == "" {
+			domain = tally.DomainOf(f.host)
+		}
+		for _, hour := range []int{9, 13, 14, 15} {
+			at := today.Add(time.Duration(hour) * time.Hour)
+			k := tally.Key{Hour: at.Unix(), Dims: tally.Dims{Kind: f.kind, Host: f.host, Domain: domain,
+				Node: f.node, Group: f.group, Rule: f.rule, Process: f.process}}
+			c := l[k]
+			c.Download += f.down
+			c.Conns++
+			l[k] = c
+		}
 	}
 	if err := a.st.Write(`pipe:Sparkle\mihomo`, l); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// streamHost books traffic of another host of googlevideo.com to the ledger,
+// down bytes an hour today, through the streaming group's node as the rest.
+func streamHost(t *testing.T, a *app, host string, down int64) {
+	t.Helper()
+	book(t, a, booked{tally.Proxy, host, "", "香港 01", "📺 流媒体", "RuleSet(youtube)", "chrome.exe", down})
 }
 
 // tileChroma is how far from gray the element labeled label shows, a tile:
@@ -1657,7 +1611,9 @@ func TestTreemapNestedExpand(t *testing.T) {
 	}
 	baidu, bili := subLabel(t, a, 0, "baidu.com"), subLabel(t, a, 0, "bilibili.com")
 	frame := containerLabel(t, a, "🎯 全球直连")
-	f.shows("one level", frame, baidu, bili, "收起 全球直连", "查看 全球直连 的明细", "收起")
+	// Its bar is all its chrome: its name, and the dimension of what is in it.
+	f.shows("one level", frame, baidu, bili, "收起 全球直连", "· 按域名")
+	f.hides("one level", "查看 全球直连 的明细", "收起", "上一个", "下一个")
 	before, _ := tt.Find(frame)
 	in1 := maps.Clone(exp.inner.lastRects)
 	inColor := tileChroma(t, tt, baidu)
@@ -1701,9 +1657,10 @@ func TestTreemapNestedExpand(t *testing.T) {
 		t.Errorf("two levels: its sibling is not gray: chroma %.1f, before %.1f, receded %v", gray, inColor, exp.inner.dimNow)
 	}
 	nested := nestedLabel(t, a)
-	f.shows("two levels", frame, nested, subLabel(t, a, 1, "www.bilibili.com"), baidu, "回到 全球直连", "查看 全球直连 的明细", "收起",
-		"收起 bilibili.com", "查看 bilibili.com 的明细", "收起内层", "内层上一个", "内层下一个")
-	f.hides("two levels", bili, "收起 全球直连")
+	f.shows("two levels", frame, nested, subLabel(t, a, 1, "www.bilibili.com"), baidu, "回到 全球直连", "收起 bilibili.com",
+		"· 按域名", "· 按主机名")
+	f.hides("two levels", bili, "收起 全球直连", "查看 全球直连 的明细", "查看 bilibili.com 的明细", "收起", "收起内层",
+		"上一个", "下一个", "内层上一个", "内层下一个")
 	in, _ := tt.Find(nested)
 	if in.W <= 0 || in.X < after.X || in.Y < after.Y || in.X+in.W > after.X+after.W || in.Y+in.H > after.Y+after.H {
 		t.Errorf("two levels: the nested container %+v is not inside the outer %+v", in, after)
@@ -1740,9 +1697,10 @@ func TestTreemapNestedExpand(t *testing.T) {
 	// hosts of the domain, the host clicked expanded there with its rules.
 	f.click(subLabel(t, a, 1, "d.pcs.baidu.com"))
 	f.levels("three levels", "🎯 全球直连", "baidu.com", "d.pcs.baidu.com")
-	f.shows("three levels", frame, "收起一层", "回到 全球直连", "回到 baidu.com", "查看 baidu.com 的明细", "收起",
-		nestedLabel(t, a), "收起 d.pcs.baidu.com", "查看 d.pcs.baidu.com 的明细", "收起内层", subLabel(t, a, 2, "GeoSite(cn)"))
-	f.hides("three levels", baidu, bili, "回到 d.pcs.baidu.com", "查看 全球直连 的明细", "收起 全球直连")
+	f.shows("three levels", frame, "回到 全球直连", "回到 baidu.com", nestedLabel(t, a), "收起 d.pcs.baidu.com",
+		subLabel(t, a, 2, "GeoSite(cn)"), "· 按主机名", "· 按规则")
+	f.hides("three levels", baidu, bili, "回到 d.pcs.baidu.com", "收起 全球直连", "收起一层", "收起", "收起内层",
+		"查看 全球直连 的明细", "查看 baidu.com 的明细", "查看 d.pcs.baidu.com 的明细", "上一个", "下一个")
 	if s := rectArea(exp.outer.lastRects[direct]); s < 0.70 || s > 0.82 {
 		t.Errorf("three levels: the outer tile takes %.2f of the treemap, want about %.2f", s, expandNestedOuterShare)
 	}
@@ -1757,7 +1715,7 @@ func TestTreemapNestedExpand(t *testing.T) {
 	escape(tt)
 	f.settle()
 	f.levels("Escape from three", "🎯 全球直连", "baidu.com")
-	f.shows("Escape from three", nestedLabel(t, a), subLabel(t, a, 1, "d.pcs.baidu.com"), bili, "回到 全球直连", "查看 全球直连 的明细")
+	f.shows("Escape from three", nestedLabel(t, a), subLabel(t, a, 1, "d.pcs.baidu.com"), bili, "回到 全球直连", "收起 baidu.com")
 	escape(tt)
 	f.settle()
 	f.levels("Escape from two", "🎯 全球直连")
@@ -1801,10 +1759,13 @@ func TestTreemapNestedExpand(t *testing.T) {
 	if exp.inner.focusID != "" || exp.innerContext != "" || len(exp.leafRects) != 0 {
 		t.Errorf("collapsed, the body keeps its motion: %q in %q, %d places", exp.inner.focusID, exp.innerContext, len(exp.leafRects))
 	}
-	// So does the outer container's close button.
+	// The outer container's bar is the way back a level at a time: to the
+	// tile alone, and then to none.
 	nestIn(t, a, tt, "🎯 全球直连", "bilibili.com")
-	f.click("收起")
-	f.levels("the outer close button, from two levels")
+	f.click("回到 全球直连")
+	f.levels("the outer bar, from two levels", "🎯 全球直连")
+	f.click("收起 全球直连")
+	f.levels("the outer bar, from one level")
 
 	// 8. A gray tile of the treemap takes the expansion from two levels: it
 	// is expanded alone, with nothing inside it.
@@ -1951,7 +1912,8 @@ func TestTreemapNestedDeep(t *testing.T) {
 	f.shows("two hosts in the domain", subLabel(t, a, 1, rr3), subLabel(t, a, 1, rr1))
 	f.click(subLabel(t, a, 1, rr3))
 	f.levels("a host of two", "📺 流媒体", "googlevideo.com", rr3)
-	f.shows("a host of two", subLabel(t, a, 1, rr1), nestedLabel(t, a), "收起一层", "回到 流媒体", "回到 googlevideo.com")
+	f.shows("a host of two", subLabel(t, a, 1, rr1), nestedLabel(t, a), "回到 流媒体", "回到 googlevideo.com")
+	f.hides("a host of two", "收起一层", "收起", "收起内层", "上一个", "下一个", "内层上一个", "内层下一个")
 	hosts := maps.Clone(exp.inner.lastRects)
 	if s := rectArea(hosts["p:"+rr3]); s < expandInnerTargetShare-0.04 || rectArea(hosts["p:"+rr1]) <= 0 {
 		t.Errorf("the host takes %.2f of the body, its sibling %+v", s, hosts["p:"+rr1])
@@ -1963,23 +1925,20 @@ func TestTreemapNestedDeep(t *testing.T) {
 	if got := rectArea(exp.inner.lastRects["p:"+rr1]); got < expandInnerTargetShare-0.04 || got <= rectArea(hosts["p:"+rr1]) {
 		t.Errorf("the sibling host takes %.2f of the body, %.2f as a sibling", got, rectArea(hosts["p:"+rr1]))
 	}
-	// The arrows and the nested container's steppers step it.
+	// The arrows step it: no container has steppers of its own.
 	f.key(ui.KeyRight)
 	f.levels("→ with three levels", "📺 流媒体", "googlevideo.com", rr3)
 	f.key(ui.KeyLeft)
 	f.levels("← with three levels", "📺 流媒体", "googlevideo.com", rr1)
-	f.click("内层下一个")
-	f.levels("the nested stepper on", "📺 流媒体", "googlevideo.com", rr3)
-	f.click("内层上一个")
-	f.levels("the nested stepper back", "📺 流媒体", "googlevideo.com", rr1)
-	// The outer container's steppers step the treemap's own tile, and what
-	// was expanded inside it goes.
-	f.click("下一个")
+	// Back at one level they step the treemap's own tile, and round again.
+	f.click("回到 流媒体")
+	f.levels("the first level of the trail", "📺 流媒体")
+	f.key(ui.KeyRight)
 	if exp.depth() != 1 || expKey(a, 0) == "📺 流媒体" || len(a.steps) != 0 || containers(tt) != 1 {
-		t.Fatalf("the outer stepper from three levels: %+v, steps %+v", exp.frames, a.steps)
+		t.Fatalf("→ with one level: %+v, steps %+v", exp.frames, a.steps)
 	}
-	f.click("上一个")
-	f.levels("the outer stepper back", "📺 流媒体")
+	f.key(ui.KeyLeft)
+	f.levels("← with one level", "📺 流媒体")
 
 	// As deep as there are dimensions: a group, a domain of it, a host, the
 	// rule, the node, and the processes inside that.
@@ -1996,8 +1955,10 @@ func TestTreemapNestedDeep(t *testing.T) {
 	}
 	back := func(i int) string { return "回到 " + exp.frames[i].name }
 	detail := func(i int) string { return "查看 " + exp.frames[i].name + " 的明细" }
-	f.shows("five levels", "收起一层", back(0), back(1), back(2), back(3), detail(3), detail(4), nestedLabel(t, a))
-	f.hides("five levels", back(4), detail(0), detail(1), detail(2))
+	// The outer bar is the trail of the levels above the deepest and no more;
+	// the nested one names the deepest, and says its tiles are processes.
+	f.shows("five levels", back(0), back(1), back(2), back(3), nestedLabel(t, a), "收起 "+exp.frames[4].name, "· 按进程")
+	f.hides("five levels", back(4), "收起一层", "收起", "收起内层", detail(0), detail(1), detail(2), detail(3), detail(4))
 	// No dimension is left to show inside a process: its tile stays as it is.
 	process := subLabel(t, a, 4, "BaiduNetdisk.exe")
 	if d, ok := a.nextExpandDim(exp.frames); ok {
@@ -2017,8 +1978,8 @@ func TestTreemapNestedDeep(t *testing.T) {
 		f.click(subLabel(t, a, exp.depth()-1, name))
 	}
 	f.levels("four levels again", path[:4]...)
-	// The last of the trail is the level the body shows the names of: as the
-	// step back beside it.
+	// The last of the trail is the level the body shows the names of: a click
+	// on it collapses the deepest alone, as Escape does.
 	f.click(back(2))
 	f.levels("the last level of the trail", path[:3]...)
 	f.click(subLabel(t, a, 2, "GeoSite(cn)"))
@@ -2026,21 +1987,21 @@ func TestTreemapNestedDeep(t *testing.T) {
 	f.levels("the first level of the trail", path[:1]...)
 	f.shows("the first level of the trail", subLabel(t, a, 0, "baidu.com"), subLabel(t, a, 0, "bilibili.com"), "收起 全球直连")
 
-	// The step back in the outer bar, the nested container's own name and
-	// close button, and the outer container's name with two levels: each
-	// collapses the deepest level alone.
+	// The last level of the outer bar's trail, the nested container's own
+	// bar, and the outer container's bar with two levels: each collapses the
+	// deepest level alone.
 	expandChild(t, a, tt, 0, "baidu.com")
 	expandChild(t, a, tt, 1, "d.pcs.baidu.com")
-	f.click("收起一层")
-	f.levels("the step back", path[:2]...)
+	f.click("回到 baidu.com")
+	f.levels("the last level of the trail, with three levels", path[:2]...)
 	expandChild(t, a, tt, 1, "d.pcs.baidu.com")
-	f.click("收起内层")
-	f.levels("the nested close button", path[:2]...)
+	f.click("收起 d.pcs.baidu.com")
+	f.levels("the nested container's bar, with three levels", path[:2]...)
 	f.click("收起 baidu.com")
-	f.levels("the nested container's name", path[:1]...)
+	f.levels("the nested container's bar, with two levels", path[:1]...)
 	expandChild(t, a, tt, 0, "baidu.com")
 	f.click("回到 全球直连")
-	f.levels("the outer container's name, with two levels", path[:1]...)
+	f.levels("the outer container's bar, with two levels", path[:1]...)
 
 	// A right click inside the container steps back a level, as Escape; on
 	// a gray tile of the treemap it collapses everything.
@@ -2063,9 +2024,13 @@ func TestTreemapNestedDeep(t *testing.T) {
 
 // TestTreemapNestedSameName expands a host inside the domain of its own
 // name: the two are tiles of different layers, each with its own identity,
-// and the trail and the containers tell them apart.
+// and the trail and the containers tell them apart. The domain has another
+// host as well, so that its hosts tell its traffic apart and are what shows
+// inside it: one host of its own name alone is skipped (loadMapLevel).
 func TestTreemapNestedSameName(t *testing.T) {
-	f := newNested(t)
+	f := newNested(t, func(a *app) {
+		book(t, a, booked{tally.Proxy, "api.github.com", "", "香港 01", "🚀 节点选择", "RuleSet(github)", "gh.exe", 12 << 20})
+	})
 	a, tt, exp := f.a, f.tt, f.exp
 	deeper := func() {
 		t.Helper()
@@ -2080,6 +2045,10 @@ func TestTreemapNestedSameName(t *testing.T) {
 	// On its way: the host goes on from where its tile stood in the domain's
 	// container, and the domain settles back from the whole of the body.
 	nestIn(t, a, tt, "🚀 节点选择", "github.com")
+	if got := exp.frames[1]; got.subDim != store.DimHost || got.skippedHost {
+		t.Fatalf("a domain of two hosts shows by %v, skipped its host %v", got.subDim, got.skippedHost)
+	}
+	f.shows("the hosts of the domain", subLabel(t, a, 1, "github.com"), subLabel(t, a, 1, "api.github.com"), "· 按主机名")
 	deeper()
 	escape(tt)
 	f.settle()
@@ -2164,34 +2133,37 @@ func TestTreemapNestedRest(t *testing.T) {
 	listed("the rest of the outer body, with three levels", store.DimHost, group, domain)
 }
 
-// TestTreemapNestedDetail is the "明细" of either container: the page of the
-// name it shows the inside of, every level expanded down to it a choice made
-// at once, zoomed into out of the container, and back out of by Escape and
-// by the breadcrumbs.
-func TestTreemapNestedDetail(t *testing.T) {
-	f := newNested(t)
+// TestTreemapNestedPathPage is the page of the levels expanded one inside
+// another, every one of them a choice made at once, as the rest of the
+// deepest opens it: in the list (listPath), as no container has a way to
+// the page of its name. Shown as a treemap, its crumbs are those levels, and
+// Escape and the crumbs go back up out of it, the level above zooming back
+// out about its middle, as the list kept no tile it was looked into from.
+func TestTreemapNestedPathPage(t *testing.T) {
+	// Rules of the host too small to stand apart: the rest of the nested
+	// container with three levels.
+	f := newNested(t, func(a *app) {
+		book(t, a,
+			booked{tally.Direct, "d.pcs.baidu.com", "", "DIRECT", "🎯 全球直连", "DOMAIN,d.pcs.baidu.com", "BaiduNetdisk.exe", 1 << 20},
+			booked{tally.Direct, "d.pcs.baidu.com", "", "DIRECT", "🎯 全球直连", "MATCH", "BaiduNetdisk.exe", 1 << 20})
+	})
 	a, tt, exp := f.a, f.tt, f.exp
 	z := &a.mapZoom
-	// into checks the page a "明细" went to, under way out of the container
-	// at origin, and lets it come to rest.
-	into := func(when string, by store.Dim, origin ui.Rect, steps ...step) {
+	click := func(label string) {
 		t.Helper()
-		if len(a.steps) != len(steps) || exp.active() {
-			t.Fatalf("%s: steps %+v, expanded %+v, want %+v", when, a.steps, exp.frames, steps)
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
 		}
-		for i := range steps {
-			if a.steps[i] != steps[i] {
-				t.Fatalf("%s: steps %+v, want %+v", when, a.steps, steps)
-			}
+	}
+	// out checks a zoom back out under way to steps choices, about the
+	// middle of the level, and lets it come to rest.
+	out := func(when string, steps int) {
+		t.Helper()
+		if len(a.steps) != steps || exp.active() {
+			t.Fatalf("%s: steps %+v, expanded %+v", when, a.steps, exp.frames)
 		}
-		if a.by() != by || !tt.HasText(dimNames[by]+"的份额") || a.form.Rank != rankMap {
-			t.Errorf("%s: listed by %v, want %v", when, a.by(), by)
-		}
-		if z.pending || !z.active || !z.zoomIn || z.targetSteps != len(steps) || len(z.stack) != 1 || z.stack[0].steps != 0 {
-			t.Fatalf("%s: zoom %+v", when, *z)
-		}
-		if !rectNear(z.origin, origin, 0.004) || z.color.A == 0 || z.stack[0].norm != z.origin {
-			t.Errorf("%s: out of %+v in %+v, want the container's place %+v", when, z.origin, z.color, origin)
+		if z.pending || !z.active || z.zoomIn || z.origin != zoomCenter || z.targetSteps != steps || len(z.stack) != 0 {
+			t.Fatalf("%s: zoom %+v, want one out about the middle to %d choices", when, *z, steps)
 		}
 		settleZoom(tt)
 		tt.Advance(drawInTime)
@@ -2200,92 +2172,45 @@ func TestTreemapNestedDetail(t *testing.T) {
 			t.Errorf("%s, at rest: zoom %+v, frames asked for %v", when, *z, tt.FramePending())
 		}
 	}
-	// top is back at the groups, at once.
-	top := func() {
-		t.Helper()
-		quietly(a, tt, func() { a.back(0); a.mapZoom.clear() })
-		if len(a.steps) != 0 || exp.active() {
-			t.Fatalf("back at the top: steps %+v, expanded %+v", a.steps, exp.frames)
-		}
-	}
-	place := func(frame, label string) ui.Rect {
-		t.Helper()
-		at, ok := tt.Find(label)
-		if !ok {
-			t.Fatalf("no %q among %q", label, tt.Texts())
-		}
-		return cellIn(at, treemapBox(t, a, tt, frame))
-	}
-	click := func(label string) {
-		t.Helper()
-		if err := tt.Click(label); err != nil {
-			t.Fatal(err)
-		}
-	}
 	group := step{store.DimGroup, "🎯 全球直连"}
 	domain := step{store.DimDomain, "baidu.com"}
 	host := step{store.DimHost, "d.pcs.baidu.com"}
 
-	// The outer container's, with two levels: the page of the treemap's tile.
-	frame, nested := nestIn(t, a, tt, "🎯 全球直连", "baidu.com")
-	outerAt, nestedAt := place(frame, frame), place(frame, nested)
-	if nestedAt.W >= outerAt.W || nestedAt.H >= outerAt.H || rectArea(outerAt) < 0.7 {
-		t.Fatalf("the nested container %+v is not within the outer %+v", nestedAt, outerAt)
-	}
-	click("查看 全球直连 的明细")
-	into("the outer 明细 with two levels", store.DimDomain, outerAt, group)
-	// Escape zooms back out to the groups, about the tile looked into.
-	escape(tt)
-	if len(a.steps) != 0 || !z.active || z.zoomIn || !rectNear(z.origin, outerAt, 0.004) || len(z.stack) != 0 {
-		t.Errorf("Escape from the page of the outer name: steps %+v, zoom %+v", a.steps, *z)
-	}
-	settleZoom(tt)
-
-	// The nested container's, with two levels: both are choices made.
-	top()
-	nestIn(t, a, tt, "🎯 全球直连", "baidu.com")
-	click("查看 baidu.com 的明细")
-	into("the nested 明细 with two levels", store.DimHost, nestedAt, group, domain)
-	// Escape zooms back out a level, with no tile kept for it there: the
-	// levels are a page's now, not expanded in place.
-	escape(tt)
-	if len(a.steps) != 1 || !z.active || z.zoomIn || z.origin != zoomCenter || exp.active() {
-		t.Errorf("Escape from the page of the nested name: steps %+v, zoom %+v", a.steps, *z)
-	}
-	settleZoom(tt)
-	// And again to the groups, about the nested container it was looked into by.
-	escape(tt)
-	if len(a.steps) != 0 || !z.active || z.zoomIn || !rectNear(z.origin, nestedAt, 0.004) || len(z.stack) != 0 {
-		t.Errorf("Escape again: steps %+v, zoom %+v, want it about %+v", a.steps, *z, nestedAt)
-	}
-	settleZoom(tt)
-
-	// Three levels: the outer container's is the page of the level above the
-	// deepest, the nested one's that of the deepest.
-	top()
-	frame, _ = nestIn(t, a, tt, "🎯 全球直连", "baidu.com")
-	expandChild(t, a, tt, 1, "d.pcs.baidu.com")
-	outerAt, nestedAt = place(frame, frame), place(frame, nestedLabel(t, a))
-	click("查看 baidu.com 的明细")
-	into("the outer 明细 with three levels", store.DimHost, outerAt, group, domain)
-
-	top()
+	// Three levels, in two containers: neither has a way to a page.
 	nestIn(t, a, tt, "🎯 全球直连", "baidu.com")
 	expandChild(t, a, tt, 1, "d.pcs.baidu.com")
-	click("查看 d.pcs.baidu.com 的明细")
-	into("the nested 明细 with three levels", store.DimRule, nestedAt, group, domain, host)
-	// The crumbs of its page are the levels that were expanded.
+	f.levels("three levels", "🎯 全球直连", "baidu.com", "d.pcs.baidu.com")
+	f.hides("three levels", "查看 全球直连 的明细", "查看 baidu.com 的明细", "查看 d.pcs.baidu.com 的明细")
+
+	// The rest of the deepest: its rules, on the page of the host, with every
+	// level a choice made, and no zoom kept on the way in.
+	click(restLabel(t, a, tt, 2))
+	tt.Frame()
+	if a.form.Rank != rankList || exp.active() || !zoomIdle(z) || a.by() != store.DimRule {
+		t.Fatalf("the rest of the deepest: form %d, expanded %+v, zoom %+v, by %v", a.form.Rank, exp.frames, *z, a.by())
+	}
+	if len(a.steps) != 3 || a.steps[0] != group || a.steps[1] != domain || a.steps[2] != host {
+		t.Fatalf("the rest of the deepest: steps %+v", a.steps)
+	}
+	quietly(a, tt, func() { click("树图") })
+	if !tt.HasText("规则的份额") || exp.active() || !zoomIdle(z) || a.data.key != a.question() {
+		t.Fatalf("the page as a treemap: %q, expanded %+v, zoom %+v", tt.Texts(), exp.frames, *z)
+	}
+	// Its crumbs are the levels that were expanded.
 	f.shows("the crumbs of the page", "返回排行", "返回策略组：全球直连", "返回域名：baidu.com")
 	if !tt.HasText("主机名：d.pcs.baidu.com") {
 		t.Errorf("the crumbs of the page: %q", tt.Texts())
 	}
-	click("返回排行")
-	if len(a.steps) != 0 || !z.active || z.zoomIn || !rectNear(z.origin, nestedAt, 0.004) || len(z.stack) != 0 {
-		t.Errorf("back to the top by the crumbs: steps %+v, zoom %+v, want it about %+v", a.steps, *z, nestedAt)
+
+	// Escape goes up a level, zooming out about its middle.
+	escape(tt)
+	out("Escape", 2)
+	if a.by() != store.DimHost || !tt.HasText("主机名的份额") {
+		t.Errorf("after Escape: by %v, %q", a.by(), tt.Texts())
 	}
-	settleZoom(tt)
-	tt.Advance(drawInTime)
-	tt.Frame()
+	// The first crumb goes back to the top, past the level between.
+	click("返回排行")
+	out("the first crumb", 0)
 	f.levels("back at the groups")
 }
 
@@ -2544,19 +2469,16 @@ func TestTreemapNestedCleanup(t *testing.T) {
 }
 
 // TestTreemapNestedOnDrilledPage expands tiles one inside another on the
-// page of a name looked into: the dimensions left below it are what shows
-// inside them, and Escape collapses them a level at a time before it steps
-// back up a level of the page, zooming out.
+// page of a name looked into, from the list, as the treemap's containers
+// have no way to it: the dimensions left below it are what shows inside
+// them, and Escape collapses them a level at a time before it steps back up
+// a level of the page, zooming out about its middle, as the list kept no
+// tile it was looked into from.
 func TestTreemapNestedOnDrilledPage(t *testing.T) {
 	a, tt := openTreemap(t)
 	exp, z := &a.mapExp, &a.mapZoom
-	// The page of the streaming group, by its "明细", at once.
-	expandTile(t, a, tt, "📺 流媒体")
-	quietly(a, tt, func() {
-		if err := tt.Click("查看 流媒体 的明细"); err != nil {
-			t.Fatal(err)
-		}
-	})
+	// The page of the streaming group, from the list, at once.
+	listInto(t, a, tt, "流媒体")
 	page := step{store.DimGroup, "📺 流媒体"}
 	on := func(when string, keys ...string) {
 		t.Helper()
@@ -2572,9 +2494,6 @@ func TestTreemapNestedOnDrilledPage(t *testing.T) {
 		}
 	}
 	on("the page of the group")
-	if z.active || z.pending || len(z.stack) != 1 {
-		t.Fatalf("the page of the group: zoom %+v", *z)
-	}
 
 	// A domain, a host inside it, and the rule inside that: the group is
 	// chosen already, and is not among them.
@@ -2591,24 +2510,438 @@ func TestTreemapNestedOnDrilledPage(t *testing.T) {
 		t.Errorf("no trail back to the host: %q", tt.Texts())
 	}
 
-	// Escape: a level at a time, with the zoom's way back kept meanwhile.
+	// Escape: a level at a time, with no zoom meanwhile.
 	for n := 2; n >= 0; n-- {
 		escape(tt)
 		tt.Advance(expandOpenSettle + 80*time.Millisecond)
 		tt.Frame()
 		on("Escape", []string{domain, host, rule}[:n]...)
-		if z.active || z.pending || len(z.stack) != 1 {
+		if !zoomIdle(z) {
 			t.Fatalf("Escape to %d levels: zoom %+v", n, *z)
 		}
 	}
 	// With none expanded it steps back up a level of the page, zooming out
-	// about the tile the page was looked into by.
+	// about its middle.
 	escape(tt)
-	if len(a.steps) != 0 || exp.active() || !z.active || z.zoomIn || len(z.stack) != 0 || z.origin == zoomCenter {
+	if len(a.steps) != 0 || exp.active() || !z.active || z.zoomIn || len(z.stack) != 0 || z.origin != zoomCenter {
 		t.Errorf("Escape with none expanded: steps %+v, expanded %+v, zoom %+v", a.steps, exp.frames, *z)
 	}
 	settleZoom(tt)
 	if z.active || !tt.HasText("策略组的份额") {
 		t.Errorf("back at the groups: zoom %+v", *z)
+	}
+}
+
+// TestTreemapZeroChromeButtons is the Minimal Depth Chrome of the expanded
+// containers: no button in a container's bar but the bar itself, flush left
+// and from one end of it to the other, which says what a click on it does
+// at its far end under the pointer alone; no way to a page of details; the
+// outer container receding behind the nested one; and the bar, Escape, the
+// arrows and the button over the treemap the ways about.
+func TestTreemapZeroChromeButtons(t *testing.T) {
+	f := newNested(t)
+	a, tt, exp := f.a, f.tt, f.exp
+	a.calm = true
+	directTile, directBytes := tileLabel(t, a, "🎯 全球直连")
+	frame := containerLabel(t, a, "🎯 全球直连")
+	// The buttons the containers had: none of them is left.
+	gone := []string{"上一个", "下一个", "内层上一个", "内层下一个", "收起一层", "收起", "收起内层"}
+	// noDetail checks that nothing the window shows speaks of a page of details.
+	noDetail := func(when string) {
+		t.Helper()
+		for _, s := range tt.Texts() {
+			if strings.Contains(s, "明细") {
+				t.Errorf("%s: %q shows", when, s)
+			}
+		}
+	}
+	// bar checks the bar of the container labeled frame, of the measures ch:
+	// the buttons in it are heads and no other, and one alone stretches from
+	// its padding at the left to its padding at the right, as high as the bar
+	// less a little. It returns the box of the first.
+	bar := func(when, frame string, ch *expandChrome, heads ...string) ui.Rect {
+		t.Helper()
+		fr, ok := tt.Find(frame)
+		if !ok {
+			t.Fatalf("%s: no container %q among %q", when, frame, tt.Texts())
+		}
+		strip := ui.Rect{X: fr.X, Y: fr.Y, W: fr.W, H: ch.frameBorder + ch.headerH}
+		var names []string
+		var boxes []ui.Rect
+		for _, n := range tt.AccessAll() {
+			b := n.Bounds
+			if n.Role != ui.RoleButton || b.W <= 0 || b.X < strip.X-0.5 || b.Y < strip.Y-0.5 ||
+				b.X+b.W > strip.X+strip.W+0.5 || b.Y+b.H > strip.Y+strip.H+0.5 {
+				continue
+			}
+			names = append(names, n.Name)
+			boxes = append(boxes, b)
+		}
+		if strings.Join(names, " | ") != strings.Join(heads, " | ") {
+			t.Fatalf("%s: the buttons in the bar of %q are %q, want %q", when, frame, names, heads)
+		}
+		b := boxes[0]
+		near := func(x, y float32) bool { return math.Abs(float64(x-y)) <= 1 }
+		if !near(b.X-fr.X, ch.frameBorder+ch.barL) || !near(b.H, ch.headerH-2) {
+			t.Errorf("%s: the bar's button %+v in the container %+v: not flush left, or not slim", when, b, fr)
+		}
+		if len(heads) == 1 && !near(fr.X+fr.W-(b.X+b.W), ch.frameBorder+ch.barR) {
+			t.Errorf("%s: the bar's button %+v does not reach the right of the container %+v", when, b, fr)
+		}
+		return b
+	}
+	// cue checks that the bar's button at r says cue at its far end while the
+	// pointer is over it, and at no other time.
+	cue := func(when string, r ui.Rect, cue string) {
+		t.Helper()
+		if _, ok := tt.Find(cue); ok {
+			t.Errorf("%s: %q shows with the pointer away", when, cue)
+		}
+		tt.Move(r.X+r.W/3, r.Y+r.H/2)
+		tt.Frame()
+		if at, ok := tt.Find(cue); !ok || math.Abs(float64(at.X+at.W-(r.X+r.W-4))) > 1.5 {
+			t.Errorf("%s: under the pointer, %q at %+v, want it at the right of %+v", when, cue, at, r)
+		}
+		tt.Move(0, 0)
+		tt.Frame()
+		if _, ok := tt.Find(cue); ok {
+			t.Errorf("%s: %q still shows with the pointer gone", when, cue)
+		}
+	}
+
+	// 1. One level: its bar is one button, which names it from the left.
+	f.click(directTile)
+	f.levels("one level", "🎯 全球直连")
+	noDetail("one level")
+	f.hides("one level", gone...)
+	head := bar("one level", frame, &outerChrome, "收起 全球直连")
+	cue("one level", head, "收起")
+	f.shows("one level", "· 按域名")
+	// What it says reads from the left: the far right is left to the cue.
+	if at, ok := tt.Find("· " + formatBytes(directBytes)); !ok || at.X < head.X+20 || at.X+at.W > head.X+head.W/2 {
+		t.Errorf("one level: its traffic at %+v in a bar at %+v", at, head)
+	}
+	// Its body stands close under the bar, inside the frame's padding: as
+	// body says, and as its tiles, each in its cell of half gaps, are laid
+	// out in.
+	fr, _ := tt.Find(frame)
+	top, left, right, bottom := float32(math.MaxFloat32), float32(math.MaxFloat32), float32(0), float32(0)
+	for _, key := range []string{"baidu.com", "bilibili.com"} {
+		r, ok := tt.Find(subLabel(t, a, 0, key))
+		if !ok {
+			t.Fatalf("one level: no tile of %q", key)
+		}
+		top, left = min(top, r.Y), min(left, r.X)
+		right, bottom = max(right, r.X+r.W), max(bottom, r.Y+r.H)
+	}
+	in := outerChrome.body(ui.Rect{X: fr.X - mapGap/2, Y: fr.Y - mapGap/2, W: fr.W + mapGap, H: fr.H + mapGap})
+	if !rectNear(ui.Rect{X: left, Y: top, W: right - left, H: bottom - top}, in, 1) {
+		t.Errorf("one level: the tiles inside span %v..%v by %v..%v, want %+v in the container %+v", left, right, top, bottom, in, fr)
+	}
+	if d := top - fr.Y; math.Abs(float64(d-(outerChrome.frameBorder+outerChrome.headerH+expandBodyTop))) > 1 {
+		t.Errorf("one level: the cells of the tiles start %v under the top of their container", d)
+	}
+
+	// 2. Two levels: one button in each bar. The outer one's goes back to it
+	// alone, and says so under the pointer.
+	f.click(subLabel(t, a, 0, "bilibili.com"))
+	f.levels("two levels", "🎯 全球直连", "bilibili.com")
+	nested := nestedLabel(t, a)
+	noDetail("two levels")
+	f.hides("two levels", gone...)
+	outer := bar("two levels, outer", frame, &outerChrome, "回到 全球直连")
+	inner := bar("two levels, nested", nested, &innerChrome, "收起 bilibili.com")
+	cue("two levels, outer", outer, "收起内层")
+	cue("two levels, nested", inner, "收起")
+	f.shows("two levels", "· 按域名", "· 按主机名")
+
+	// 3. Three levels: the outer bar is the trail and no more.
+	f.click(subLabel(t, a, 1, "www.bilibili.com"))
+	f.levels("three levels", "🎯 全球直连", "bilibili.com", "www.bilibili.com")
+	noDetail("three levels")
+	f.hides("three levels", gone...)
+	bar("three levels, outer", frame, &outerChrome, "回到 全球直连", "回到 bilibili.com")
+	bar("three levels, nested", nestedLabel(t, a), &innerChrome, "收起 www.bilibili.com")
+
+	// 4. The bars collapse a level at a time: the nested one's, the outer
+	// one's back to it alone, and then that of the tile alone.
+	f.click("收起 www.bilibili.com")
+	f.levels("the nested bar, from three", "🎯 全球直连", "bilibili.com")
+	f.click("回到 全球直连")
+	f.levels("the outer bar, from two", "🎯 全球直连")
+	f.click("收起 全球直连")
+	f.levels("the outer bar, from one")
+
+	// 5. The button over the treemap collapses every level at once.
+	nestIn(t, a, tt, "🎯 全球直连", "bilibili.com")
+	expandChild(t, a, tt, 1, "www.bilibili.com")
+	f.click("恢复全部比例")
+	f.levels("the true proportions")
+
+	// 6. The arrows step: the treemap's tile with one level, the deepest
+	// with two, round and back; Escape goes back up.
+	f.click(directTile)
+	f.key(ui.KeyRight)
+	if exp.depth() != 1 || expKey(a, 0) == "🎯 全球直连" || len(a.steps) != 0 {
+		t.Errorf("→ with one level: %+v", exp.frames)
+	}
+	f.key(ui.KeyLeft)
+	f.levels("← with one level", "🎯 全球直连")
+	expandChild(t, a, tt, 0, "bilibili.com")
+	f.key(ui.KeyRight)
+	f.levels("→ with two levels", "🎯 全球直连", "baidu.com")
+	f.key(ui.KeyLeft)
+	f.levels("← with two levels", "🎯 全球直连", "bilibili.com")
+	f.key(ui.KeyEscape)
+	f.levels("Escape from two", "🎯 全球直连")
+	f.key(ui.KeyEscape)
+	f.levels("Escape from one")
+
+	// 7. Depth: the outer container behind a nested one is fog, its rim and
+	// its shadow of no color; the nested one is the bright surface, a clean
+	// card by day; one looked into alone is in its tile's color.
+	for _, l := range []*look{&lightLook, &darkLook} {
+		color := l.proxy
+		// Gray, or as near as a cool shade of it is.
+		gray := func(c ui.Color) bool { return max(c.R, c.G, c.B)-min(c.R, c.G, c.B) <= 10 }
+		bg, rim, shadows := (&expandedSpec{color: color, receded: true}).surface(l)
+		if rim != l.line || bg == l.surface {
+			t.Errorf("dark %v: the outer container behind a nested one is %+v, rimmed %+v", l.dark, bg, rim)
+		}
+		for _, sh := range shadows {
+			if sh.color.A > 0 && !gray(sh.color) {
+				t.Errorf("dark %v: the outer container behind a nested one casts a shadow in color: %+v", l.dark, sh.color)
+			}
+		}
+		nbg, nrim, _ := (&expandedSpec{color: color, elevated: true}).surface(l)
+		if (!l.dark && nbg != l.surface) || nrim == l.line || nrim.A == 0 {
+			t.Errorf("dark %v: the nested container is %+v, rimmed %+v", l.dark, nbg, nrim)
+		}
+		obg, orim, oshadows := (&expandedSpec{color: color}).surface(l)
+		if obg == bg || obg == l.surface || orim == l.line || oshadows[0].color.A == 0 || gray(oshadows[0].color) {
+			t.Errorf("dark %v: the container looked into alone is %+v, rimmed %+v, casting %+v", l.dark, obg, orim, oshadows)
+		}
+	}
+}
+
+// TestTreemapAutoSkipIdenticalHost is a domain whose hosts come to one host
+// of its own name: it shows the next dimension that tells its traffic apart
+// instead, processes where they have names, else rules, and says so in its
+// bar; a domain with one host of another name shows that host. Below it,
+// hosts are not gone back to, and the level, once read, is not read again.
+func TestTreemapAutoSkipIdenticalHost(t *testing.T) {
+	const cloud, noProc = "daily-cloudcode-pa.googleapis.com", "no-proc.example.com"
+	f := newNested(t, func(a *app) {
+		ai := func(host, domain, rule, process string, down int64) booked {
+			return booked{tally.Proxy, host, domain, "美国 02", "🤖 AI 服务", rule, process, down}
+		}
+		book(t, a,
+			ai(cloud, "", "RuleSet(google)", "Antigravity.exe", 40<<20),
+			ai(cloud, "", "RuleSet(google)", "Code.exe", 16<<20),
+			// Processes too small to stand apart, the rest of them wide enough
+			// to keep the others whole.
+			ai(cloud, "", "RuleSet(google)", "tiny-a.exe", 768<<10),
+			ai(cloud, "", "RuleSet(google)", "tiny-b.exe", 768<<10),
+			ai(cloud, "", "RuleSet(google)", "tiny-c.exe", 768<<10),
+			ai(cloud, "", "RuleSet(google)", "tiny-d.exe", 768<<10),
+			// A host booked as its own domain, with no process told.
+			ai(noProc, noProc, "DOMAIN-SUFFIX,example.com", "", 24<<20))
+	})
+	a, tt, exp := f.a, f.tt, f.exp
+	// The levels change at once: how they move is other tests'.
+	a.calm = true
+	if d := tally.DomainOf(cloud); d != cloud {
+		t.Fatalf("%q is of the domain %q", cloud, d)
+	}
+	aiTile, _ := tileLabel(t, a, "🤖 AI 服务")
+
+	// The answers come when the test hands them over, as from a goroutine.
+	var answers []func()
+	a.update = func(fn func()) { answers = append(answers, fn) }
+	deliver := func() {
+		t.Helper()
+		for range 8 {
+			if len(answers) == 0 {
+				break
+			}
+			due := answers
+			answers = nil
+			for _, fn := range due {
+				fn()
+			}
+			tt.Frame()
+		}
+	}
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		deliver()
+		f.settle()
+	}
+	// keys is the names that show inside the level idx.
+	keys := func(idx int) map[string]bool {
+		out := map[string]bool{}
+		if m := expSub(a, idx); m != nil {
+			for k := range m.kinds {
+				for _, it := range m.kinds[k] {
+					out[it.Key] = true
+				}
+			}
+		}
+		return out
+	}
+	// still checks that the levels, read, ask for nothing more: frames go
+	// on, and asked again, the levels are of the answers they have.
+	still := func(when string) {
+		t.Helper()
+		for idx := range exp.frames {
+			if lvl := &exp.frames[idx]; lvl.loading || lvl.loadedKey != exp.wantKey(idx) {
+				t.Errorf("%s: level %d is read as %q, loading %v, wants %q", when, idx, lvl.loadedKey, lvl.loading, exp.wantKey(idx))
+			}
+		}
+		for range 3 {
+			tt.Frame()
+		}
+		a.loadMapSub()
+		if len(answers) != 0 || tt.FramePending() {
+			t.Errorf("%s: read again: %d answers due, frames asked for %v", when, len(answers), tt.FramePending())
+		}
+		answers = nil
+	}
+	// level checks the deepest level: the name, what shows inside it, and
+	// whether its host was skipped.
+	level := func(when, key string, by store.Dim, skipped bool) {
+		t.Helper()
+		lvl := &exp.frames[exp.depth()-1]
+		if lvl.key != key || lvl.dim != store.DimDomain || lvl.subDim != by || lvl.skippedHost != skipped || lvl.sub == nil {
+			t.Fatalf("%s: the deepest level is %+v, want %q by %v, skipped %v", when, *lvl, key, by, skipped)
+		}
+		if skipped && keys(exp.depth() - 1)[key] {
+			t.Errorf("%s: %q shows inside itself", when, key)
+		}
+	}
+
+	// 1. The domain asks for its hosts, and finds the one of its own name:
+	// its processes show in its place.
+	click(aiTile)
+	f.levels("the group", "🤖 AI 服务")
+	if err := tt.Click(subLabel(t, a, 0, cloud)); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if lvl := &exp.frames[1]; !lvl.loading || lvl.subDim != store.DimHost || lvl.skippedHost || !tt.HasText("正在读取主机名") {
+		t.Fatalf("waiting for the hosts: %+v", *lvl)
+	}
+	deliver()
+	f.settle()
+	f.levels("the domain of one host of its name", "🤖 AI 服务", cloud)
+	level("the domain of one host of its name", cloud, store.DimProcess, true)
+	f.shows("the domain of one host of its name", nestedLabel(t, a), subLabel(t, a, 1, "Antigravity.exe"), subLabel(t, a, 1, "Code.exe"), "· 按进程")
+	if got := keys(1); !got["Antigravity.exe"] || !got["Code.exe"] {
+		t.Errorf("the processes of the domain: %v", got)
+	}
+	still("the domain of one host of its name")
+
+	// 2. Below it no host is gone back to: down to the rules and the nodes,
+	// and with those no dimension is left.
+	if d, ok := a.nextExpandDim(exp.frames); !ok || d != store.DimRule {
+		t.Errorf("below the domain: %v, %v, want the rules", d, ok)
+	}
+	click(subLabel(t, a, 1, "Antigravity.exe"))
+	click(subLabel(t, a, 2, "RuleSet(google)"))
+	f.levels("down to the rule", "🤖 AI 服务", cloud, "Antigravity.exe", "RuleSet(google)")
+	if got := exp.frames[3]; got.dim != store.DimRule || got.subDim != store.DimNode {
+		t.Errorf("down to the rule: the deepest is %+v", got)
+	}
+	if d, ok := a.nextExpandDim(exp.frames); ok {
+		t.Errorf("below the node a dimension is left: %v", d)
+	}
+	click(subLabel(t, a, 3, "美国 02"))
+	f.levels("a node with no dimension left", "🤖 AI 服务", cloud, "Antigravity.exe", "RuleSet(google)")
+	still("four levels")
+
+	// 3. A domain of one host of another name shows that host.
+	click("回到 AI 服务")
+	f.levels("back at the group", "🤖 AI 服务")
+	click(subLabel(t, a, 0, "anthropic.com"))
+	level("a host of another name", "anthropic.com", store.DimHost, false)
+	f.shows("a host of another name", subLabel(t, a, 1, "api.anthropic.com"), "· 按主机名")
+	still("a host of another name")
+
+	// 4. A sibling asks for its hosts again, as the one before it would:
+	// skipped for processes, or, with none named, for rules.
+	click(subLabel(t, a, 0, cloud))
+	level("the sibling of one host of its name", cloud, store.DimProcess, true)
+	click(subLabel(t, a, 0, noProc))
+	level("one host of its name, no process", noProc, store.DimRule, true)
+	f.shows("one host of its name, no process", subLabel(t, a, 1, "DOMAIN-SUFFIX,example.com"), "· 按规则")
+	if got := keys(1); len(got) != 1 || !got["DOMAIN-SUFFIX,example.com"] {
+		t.Errorf("the rules of the domain with no process: %v", got)
+	}
+	if d, ok := a.nextExpandDim(exp.frames); !ok || d == store.DimHost || d == store.DimRule {
+		t.Errorf("below the domain with no process: %v, %v", d, ok)
+	}
+	still("one host of its name, no process")
+	// The arrows step the deepest among them, each as it is.
+	for i := range 3 {
+		f.key(ui.KeyRight)
+		deliver()
+		f.settle()
+		lvl := &exp.frames[exp.depth()-1]
+		switch lvl.key {
+		case "anthropic.com":
+			level(fmt.Sprintf("→ %d", i), lvl.key, store.DimHost, false)
+		case cloud:
+			level(fmt.Sprintf("→ %d", i), lvl.key, store.DimProcess, true)
+		case noProc:
+			level(fmt.Sprintf("→ %d", i), lvl.key, store.DimRule, true)
+		default:
+			t.Fatalf("→ %d: %+v", i, exp.frames)
+		}
+		still(fmt.Sprintf("→ %d", i))
+	}
+
+	// 5. The rest of its processes are in the list, by process: what its
+	// tile showed them by, not its hosts.
+	click(subLabel(t, a, 0, cloud))
+	level("the processes again", cloud, store.DimProcess, true)
+	if err := tt.Click(restLabel(t, a, tt, 1)); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	deliver()
+	if a.form.Rank != rankList || exp.active() || a.by() != store.DimProcess || len(a.steps) != 2 ||
+		a.steps[0] != (step{store.DimGroup, "🤖 AI 服务"}) || a.steps[1] != (step{store.DimDomain, cloud}) {
+		t.Fatalf("the rest of the processes: form %d, expanded %+v, steps %+v by %v", a.form.Rank, exp.frames, a.steps, a.by())
+	}
+
+	// 6. A domain of the treemap's own is skipped as well, and steps as one.
+	quietly(a, tt, func() { a.back(0) })
+	deliver()
+	quietly(a, tt, func() {
+		a.form.Rank = rankMap
+		if err := tt.Click("域名"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	deliver()
+	tt.Frame()
+	if a.by() != store.DimDomain || !tt.HasText("域名的份额") {
+		t.Fatalf("the domains: by %v, %q", a.by(), tt.Texts())
+	}
+	a.update = func(fn func()) { fn() }
+	expandTile(t, a, tt, cloud)
+	if got := exp.frames[0]; got.subDim != store.DimProcess || !got.skippedHost || keys(0)[cloud] {
+		t.Fatalf("a domain of the treemap: %+v", got)
+	}
+	if _, ok := tt.Find("· 按进程"); !ok {
+		t.Errorf("a domain of the treemap: its bar does not say its processes show: %q", tt.Texts())
+	}
+	f.key(ui.KeyRight)
+	if got := exp.frames[0]; exp.depth() != 1 || got.key == cloud || got.skippedHost == (got.subDim == store.DimHost) || got.loadedKey != exp.wantKey(0) {
+		t.Errorf("→ among the domains of the treemap: %+v", got)
 	}
 }

@@ -169,20 +169,19 @@ func TestRankingForms(t *testing.T) {
 	if a.mapExp.depth() != 1 || len(a.steps) != 0 || !tt.HasText("rr3---sn-abc.googlevideo.com") {
 		t.Errorf("expanded: depth=%d steps=%+v texts=%q", a.mapExp.depth(), a.steps, tt.Texts())
 	}
-	// Clicking "明细" in the expanded header enters the full drill-down page.
-	if err := tt.Click("查看 googlevideo.com 的明细"); err != nil {
+	// The container has no button to the page of the domain: a click on its
+	// bar collapses it, and the page stays the one it was.
+	if _, ok := tt.Find("查看 googlevideo.com 的明细"); ok {
+		t.Errorf("the container has a button to the page of its name: %q", tt.Texts())
+	}
+	if err := tt.Click("收起 googlevideo.com"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
+	tt.Advance(expandCloseSettle + 50*time.Millisecond)
 	tt.Frame()
-	if len(a.steps) != 1 || a.steps[0] != (step{store.DimDomain, "googlevideo.com"}) || a.by() != store.DimHost {
-		t.Errorf("steps %+v, by %v", a.steps, a.by())
-	}
-	if err := tt.Click("返回排行"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("域名"); err != nil {
-		t.Fatal(err)
+	if a.mapExp.active() || len(a.steps) != 0 || a.by() != store.DimDomain {
+		t.Errorf("collapsed: expanded %+v, steps %+v, by %v", a.mapExp.frames, a.steps, a.by())
 	}
 
 	// As a line each: when each was busy, read under the pointer.

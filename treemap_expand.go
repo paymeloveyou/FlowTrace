@@ -46,8 +46,16 @@ import (
 //     deepest: its header is the way back up, a trail of the levels above,
 //     and its body the names of the last of them, the deepest expanded
 //     among them.
-//   - Only a container's "明细" button leaves the page, for the full page of
-//     its name, on the Zoomable Treemap transition below.
+//   - A container has no buttons (Minimal Depth Chrome): its slim bar names
+//     it, flush left, and is itself what a click collapses, saying so at its
+//     far end under the pointer alone. The arrow keys step, Escape and a
+//     right click go back a level, and the button over the treemap collapses
+//     every level.
+//   - With a tile expanded inside it the outer container recedes into a calm
+//     fog, its rim and its bar quiet, and the nested one is the bright
+//     surface lifted off it: depth says which of the two is looked into.
+//   - A domain whose only host is of its own name shows the next dimension
+//     that tells its traffic apart instead of that host (loadMapLevel).
 
 const (
 	// expandTargetShare is the minimum share of the treemap area given to an
@@ -100,10 +108,24 @@ type expandLevel struct {
 	subAt     time.Time // data.at when sub was loaded
 	loading   bool
 	loadedKey string
+	// skippedHost is set for a domain whose hosts were asked for and came to
+	// the one host of its own name: subDim is the dimension read in its
+	// place, and hosts are not looked into below it either.
+	skippedHost bool
 }
 
 func newExpandLevel(dim store.Dim, key string, proxied bool, subDim store.Dim) expandLevel {
 	return expandLevel{dim: dim, key: key, name: displayName(dim, key), proxied: proxied, subDim: subDim}
+}
+
+// asks is the dimension a tile beside this one is asked for the names of:
+// what shows inside this one, or, where its host was skipped, hosts again,
+// as its neighbor may have several.
+func (f *expandLevel) asks() store.Dim {
+	if f.skippedHost {
+		return store.DimHost
+	}
+	return f.subDim
 }
 
 // expandAnim is the motion of one elastic layer of tiles: the treemap's own
@@ -288,7 +310,7 @@ func (e *mapExpand) stepTop(delta int) bool {
 	if !ok {
 		return false
 	}
-	e.focusTop(f.dim, next.key, next.proxied, f.subDim)
+	e.focusTop(f.dim, next.key, next.proxied, f.asks())
 	return true
 }
 
@@ -304,7 +326,7 @@ func (e *mapExpand) stepDeepest(delta int) bool {
 	if !ok {
 		return false
 	}
-	e.focusChild(f.dim, next.key, next.proxied, f.subDim)
+	e.focusChild(f.dim, next.key, next.proxied, f.asks())
 	return true
 }
 
@@ -473,17 +495,20 @@ func (ps *elasticPass) end() {
 
 // The treemap zooms between the levels of a drill-down (Zoomable Treemap):
 //
-//   - Looking into a name from the expanded container, by one of its child
-//     tiles or by its "明细" button, keeps where the tile clicked stood in the
+//   - Looking into a name with zoomInto keeps where its tile stood in the
 //     treemap, as shares of its box. Once the answer of the level below is in,
 //     that level unfolds out of the rectangle until it fills the box: a clip
 //     that opens from it, a short ride and scale of what is inside, a blur
 //     that clears, and a band of light in the tile's color across it.
 //   - Going back up, by the breadcrumbs or by Escape, the level above settles
-//     back from a little nearer, about the tile that was looked into from it.
+//     back from a little nearer, about the tile that was looked into from it,
+//     or about its middle where none is kept.
 //
 // Both run on springs of their own, crisper than the expansion's, and both
-// show at once where less motion is asked for.
+// show at once where less motion is asked for. The treemap's own tiles expand
+// in place and its containers have no way to the page of a name, so nothing
+// in it zooms in at present: the page of a name is reached from the list or
+// the overview, and what the treemap shows of the zoom is the way back out.
 
 var (
 	// zoomInSpring overshoots by a percent or two; zoomOutSpring returns
@@ -1070,15 +1095,43 @@ func (a *app) loadMapSub() {
 	}
 }
 
+// skipHostOrder is what shows inside a domain in the place of its one host
+// of its own name, the dimension that tells the most apart first.
+var skipHostOrder = [...]store.Dim{store.DimProcess, store.DimRule, store.DimNode, store.DimGroup}
+
+// skipHostFallbacks is the dimensions to read in the place of a domain's one
+// host of its own name, in the order to try them: those of skipHostOrder
+// that are not taken, as chosen, listed or expanded already.
+func skipHostFallbacks(taken func(store.Dim) bool) []store.Dim {
+	var out []store.Dim
+	for _, d := range skipHostOrder {
+		if !taken(d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // loadMapLevel reads what shows inside the level idx, which want says: the
 // names of its dimension inside, of the traffic of the names expanded down
 // to it, that left the way its tile's did.
+//
+// A domain whose hosts come to one host of its own name says nothing by it:
+// the tile inside would be the domain over again. The next dimension that
+// tells its traffic apart is read in its place, and is what the level shows
+// from then on (Smart Duplicate-Host Auto-Skip).
 func (a *app) loadMapLevel(idx int, want string) {
 	frames := a.mapExp.frames
 	frames[idx].loading = true
 	st := a.st
-	subDim := frames[idx].subDim
+	dim, key, subDim := frames[idx].dim, frames[idx].key, frames[idx].subDim
 	dataAt := a.data.at
+	// What to read in the place of the one host, said here: the goroutine
+	// reads no state of the window.
+	var fallbacks []store.Dim
+	if dim == store.DimDomain && subDim == store.DimHost {
+		fallbacks = skipHostFallbacks(a.expandTaken(frames[:idx+1]))
+	}
 
 	where := make(map[store.Dim]string, len(a.data.rankFilter.Where)+idx+1)
 	maps.Copy(where, a.data.rankFilter.Where)
@@ -1097,6 +1150,22 @@ func (a *app) loadMapLevel(idx int, want string) {
 	}
 	answer := func() {
 		rows, err := st.Top(f, subDim, rankLimit+1)
+		resolvedDim, skippedHost := subDim, false
+		if err == nil && dim == store.DimDomain && subDim == store.DimHost && len(rows) == 1 && rows[0].Name == key {
+			for _, cand := range fallbacks {
+				altRows, altErr := st.Top(f, cand, rankLimit+1)
+				if altErr != nil || len(altRows) == 0 {
+					continue
+				}
+				// Processes no kernel told are one row without a name, which
+				// tells nothing apart either: the rules or the nodes do.
+				if cand == store.DimProcess && len(altRows) == 1 && altRows[0].Name == "" {
+					continue
+				}
+				rows, resolvedDim, skippedHost = altRows, cand, true
+				break
+			}
+		}
 		var sub *mapData
 		var count int
 		if err == nil {
@@ -1104,7 +1173,7 @@ func (a *app) loadMapLevel(idx int, want string) {
 				rows = rows[:rankLimit]
 			}
 			count = len(rows)
-			sub = mapOf(subDim, rows, [2]int64{}, [2]int{})
+			sub = mapOf(resolvedDim, rows, [2]int64{}, [2]int{})
 		}
 		a.update(func() {
 			// The level may be another by now, or gone: the answer is of the
@@ -1114,8 +1183,13 @@ func (a *app) loadMapLevel(idx int, want string) {
 				return
 			}
 			got := &now.frames[idx]
+			if skippedHost {
+				got.subDim, got.skippedHost = resolvedDim, true
+			}
+			// What the level shows is said with the dimension it shows now: the
+			// one read in the place of its host is not asked for again.
 			got.loading = false
-			got.loadedKey = want
+			got.loadedKey = now.wantKey(idx)
 			got.subAt = dataAt
 			if err == nil {
 				got.sub = sub
@@ -1137,21 +1211,9 @@ type rankMapResult struct {
 	leafClick *mapItem // a tile in the nested container's body was clicked
 	lined     []string // hero tiles eligible for sparklines
 
-	openFull      bool // the outer container's "明细" button was clicked
-	innerOpenFull bool // the nested container's
-	collapsed     bool // collapse everything (outer header at one level, close button, right-click)
-	popped        bool // collapse the deepest level alone (nested header, close button, right-click)
-	popTo         int  // a level of the outer header's trail was clicked: keep this many (0: none was)
-	stepDelta     int  // -1 / +1 when the outer previous / next stepper was clicked
-	innerStep     int  // the nested container's
-
-	// Where a zoom into the level below starts from, as shares 0..1 of the
-	// treemap's box, and in which color: the container whose "明细" button
-	// was clicked, the outer one or the one nested in it.
-	focusRect       ui.Rect
-	focusColor      ui.Color
-	innerFocusRect  ui.Rect
-	innerFocusColor ui.Color
+	collapsed bool // collapse everything (the outer bar at one level, a right click)
+	popped    bool // collapse the deepest level alone (the nested bar, a right click)
+	popTo     int  // the outer bar, or a level of its trail, was clicked: keep this many (0: none was)
 }
 
 // rankTreemap renders the ranking treemap with Scheme C topology-preserving
@@ -1254,7 +1316,7 @@ func (a *app) rankTreemap(c *ui.Context, area ui.Element, m *mapData, lines map[
 				}
 			}
 			if focusItem != nil {
-				a.outerContainer(c, focusItem, focusCur, focusTarget, whole, w, h, &ps, len(exp.outer.order) > 1, &res)
+				a.outerContainer(c, focusItem, focusCur, focusTarget, whole, w, h, &ps, &res)
 			}
 			if zoom.sweeps() {
 				glassSweep(c, "zoom-sweep", zoom.color, zoom.sweepT).ZIndex(20)
@@ -1266,49 +1328,48 @@ func (a *app) rankTreemap(c *ui.Context, area ui.Element, m *mapData, lines map[
 }
 
 // expandChrome is the measures of an expanded container, round the tiles in
-// its body.
+// its body (Minimal Depth Chrome): a slim bar that is of the frame's own
+// surface, with no beam over it and no rule under it, and a hairline rim.
 type expandChrome struct {
 	headerH     float32 // its bar
-	accentH     float32 // the beam of light over the bar
-	innerPad    float32 // round the body's tiles
+	innerPad    float32 // beside the body's tiles and under them
 	frameBorder float32
 	frameRad    float32
 	barL, barR  float32 // the bar's padding, and the gap between what is in it
 	barGap      float32
-	glowY, glow float32 // the shadow in its color under it
-	halo        float32 // the ring in its color round it
 	minW, minH  float32 // the least its body's tiles are laid out in
 }
+
+// expandBodyTop is the gap between a container's bar and the tiles in its
+// body: the bar has no rule under it, and the tiles stand close under it.
+const expandBodyTop = 2
 
 var (
 	// outerChrome is the container of a tile of the treemap itself.
 	outerChrome = expandChrome{
-		headerH: 38, accentH: 3, innerPad: 7, frameBorder: 2, frameRad: innerRadius + 2,
-		barL: 12, barR: 8, barGap: 6, glowY: 14, glow: 34, halo: 2.5, minW: 120, minH: 80,
+		headerH: 24, innerPad: 5, frameBorder: 1, frameRad: innerRadius + 2,
+		barL: 8, barR: 6, barGap: 5, minW: 120, minH: 80,
 	}
 	// innerChrome is the compact one of a tile expanded in the outer
-	// container's body: a lower bar, a finer rim and tighter type, so that it
-	// stays airy and legible at its size.
+	// container's body: a lower bar and tighter type, so that it stays airy
+	// and legible at its size.
 	innerChrome = expandChrome{
-		headerH: 32, accentH: 2, innerPad: 5, frameBorder: 1.5, frameRad: innerRadius,
-		barL: 8, barR: 6, barGap: 4, glowY: 6, glow: 16, halo: 1.5, minW: 60, minH: 40,
+		headerH: 22, innerPad: 4, frameBorder: 1, frameRad: innerRadius,
+		barL: 7, barR: 5, barGap: 4, minW: 60, minH: 40,
 	}
 )
 
 // body is where the tiles in the body of a container stand whose cell is at
-// r: inside the cell's half gap, the frame's border, the beam, the bar with
-// the rule under it, and the body's padding.
+// r: inside the cell's half gap and the frame's border, under the bar and
+// the gap under it, and inside the body's padding at its sides and bottom.
 func (ch *expandChrome) body(r ui.Rect) ui.Rect {
 	side := mapGap/2 + ch.frameBorder + ch.innerPad
-	top := mapGap/2 + ch.frameBorder + ch.accentH + ch.headerH + 1 + ch.innerPad
+	top := mapGap/2 + ch.frameBorder + ch.headerH + expandBodyTop
 	return ui.Rect{X: r.X + side, Y: r.Y + top, W: r.W - 2*side, H: r.H - top - side}
 }
 
 // bodyFrame is the body of the outer container, for the tiles in it.
 type bodyFrame struct {
-	// at is the body at rest in the treemap's box, which is w by h.
-	at   ui.Rect
-	w, h float32
 	// lw and lh are what the body's tiles are laid out in: the body at rest,
 	// whatever its container's size on its way there, so that they keep
 	// their places in it.
@@ -1317,12 +1378,6 @@ type bodyFrame struct {
 	sx, sy float32
 	// enter is how far the body's container has unfolded, 0 to 1.
 	enter float32
-}
-
-// out is r of the body's layout as shares of the treemap's box.
-func (b *bodyFrame) out(r ui.Rect) ui.Rect {
-	kx, ky := b.at.W/b.lw, b.at.H/b.lh
-	return normRect(ui.Rect{X: b.at.X + r.X*kx, Y: b.at.Y + r.Y*ky, W: r.W * kx, H: r.H * ky}, b.w, b.h)
 }
 
 // expandedSpec is an expanded container among the tiles of a layer laid out
@@ -1343,12 +1398,50 @@ type expandedSpec struct {
 	// unfold is that the container opens out of its tile; else it is the
 	// tile, as large as that is in this frame.
 	unfold bool
+	// elevated is the container nested in another: the bright surface lifted
+	// off the outer one, which is looked into.
+	elevated bool
+	// receded is the outer container with a tile expanded inside it: a calm
+	// fog behind the nested one, its rim and its shadow without color.
+	receded bool
 }
 
-// expandedTile builds an expanded container: a luminous double rim, a beam
-// of light over its bar, which header fills, and under it its body, which
-// body fills given where its tiles stand at rest in the layer and how much
-// of that it shows at in this frame.
+// surface is what a container's frame is made of: its background, the color
+// of its hairline rim, and the shadows it casts, the widest first.
+//
+// One that is looked into is in its tile's color: faintly on its surface,
+// along its rim and in the soft shadow under it. The nested one is the
+// brighter of the two, a clean card of the surface's own color by day. The
+// outer one behind a nested one has none of the color: it is fog.
+func (s *expandedSpec) surface(l *look) (bg, rim ui.Color, shadows [2]shadow) {
+	color := s.color
+	white := ui.RGB(255, 255, 255)
+	switch {
+	case s.receded && l.dark:
+		return l.surface.Mix(l.base, 0.35), l.line, [2]shadow{{0, 2, 10, -2, ui.RGBA(0, 0, 0, 0.25)}}
+	case s.receded:
+		return l.base.Mix(l.surface, 0.55), l.line, [2]shadow{{0, 2, 10, -2, ui.RGBA(20, 22, 28, 0.06)}}
+	case s.elevated && l.dark:
+		return l.surface.Mix(color, 0.14), color.Mix(white, 0.18).Alpha(0.52), [2]shadow{{0, 8, 20, -4, color.Alpha(0.34)}}
+	case s.elevated:
+		return l.surface, color.Alpha(0.48), [2]shadow{{0, 8, 20, -4, color.Alpha(0.18)}, {0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.05)}}
+	case l.dark:
+		return l.surface.Mix(color, 0.10), color.Mix(white, 0.14).Alpha(0.42), [2]shadow{{0, 8, 22, -6, color.Alpha(0.28)}}
+	}
+	return l.surface.Mix(color, 0.035), color.Alpha(0.38), [2]shadow{{0, 8, 22, -6, color.Alpha(0.15)}, {0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.04)}}
+}
+
+// shadow is a shadow an element casts: how far it is moved, how far it is
+// blurred and spread, and its color. One without a color is none.
+type shadow struct {
+	x, y, blur, spread float32
+	color              ui.Color
+}
+
+// expandedTile builds an expanded container: a frame of one surface with a
+// hairline rim, its slim bar at the top, which header fills, and close under
+// it its body, which body fills given where its tiles stand at rest in the
+// layer and how much of that it shows at in this frame.
 //
 // A container that opens renders at its final target size (eliminating inner
 // text reflow) and unfolds from cur via GPU ClipInset, subtle spring
@@ -1360,7 +1453,6 @@ func (a *app) expandedTile(c *ui.Context, s expandedSpec, header func(), body fu
 	l := lookOf(c.Theme())
 	ch := s.chrome
 	color := s.color
-	hi := color.Mix(ui.RGB(255, 255, 255), 0.45)
 	clamped := clamp01(s.p)
 	cur, target := s.cur, s.target
 
@@ -1405,49 +1497,29 @@ func (a *app) expandedTile(c *ui.Context, s expandedSpec, header func(), body fu
 	}
 
 	cell.Children(func() {
-		white := ui.RGB(255, 255, 255)
-		bg := l.surface.Mix(color, 0.055)
-		rim := color
-		glowA, haloA := float32(0.32), float32(0.18)
-		if l.dark {
-			bg = l.surface.Mix(color, 0.13)
-			rim = color.Mix(white, 0.16)
-			glowA, haloA = 0.46, 0.26
-		}
+		bg, rim, shadows := s.surface(l)
 		frame := ui.Column(c.Key(s.frameKey)).Fill().Radius(ch.frameRad).Clip().
 			Background(bg).
 			Border(ch.frameBorder, rim).
-			Shadow(0, ch.glowY, ch.glow, -2, color.Alpha(glowA)).
-			Shadow(0, 0, 0, ch.halo, color.Alpha(haloA)).
-			InsetShadow(0, 1.5, 0, 0, white.Alpha(boolf(!l.dark, 0.65)+boolf(l.dark, 0.24))).
 			Label(s.label)
+		for _, sh := range shadows {
+			if sh.color.A > 0 {
+				frame.Shadow(sh.x, sh.y, sh.blur, sh.spread, sh.color)
+			}
+		}
 		if frame.RightClicked() {
 			rightClicked = true
 		}
 		frame.Children(func() {
-			// Luminous specular accent beam across the top rim.
-			ui.Box(c.Key("accent")).Height(ch.accentH).Draw(func(p *ui.Painter, r ui.Rect) {
-				p.FillGradient(r, ui.LinearGradient{
-					Angle: 90,
-					Stops: []ui.GradientStop{
-						{Color: color.Alpha(0), At: 0},
-						{Color: color.Alpha(0.95), At: 0.22},
-						{Color: hi, At: 0.50},
-						{Color: color.Alpha(0.95), At: 0.78},
-						{Color: color.Alpha(0), At: 1},
-					},
-				}, 0)
-			})
-
-			// Header with subtle node-colored top wash.
-			ui.Row(c.Key("bar")).Height(ch.headerH).Padding(0, ch.barR, 0, ch.barL).Gap(ch.barGap).AlignItems(ui.Center).
-				LinearGradient(ui.LinearGradient{Angle: 180, From: color.Alpha(0.11), To: color.Alpha(0)}).
+			// The bar is of the frame's own surface, with nothing over it and
+			// nothing under it: no toolbar, the top of the container.
+			ui.Row(c.Key("bar")).Height(ch.headerH).Padding(0, ch.barR, 0, ch.barL).Gap(ch.barGap).
+				Justify(ui.Start).AlignItems(ui.Center).
 				Children(header)
-			ui.Box(c).Height(1).Background(l.line)
 
 			// Body: the tiles inside, crystallizing out of soft optical blur as
 			// the spring unfolds.
-			inside := ui.Box(c.Key("body")).Grow(1).Basis(0).Padding(ch.innerPad)
+			inside := ui.Box(c.Key("body")).Grow(1).Basis(0).Padding(expandBodyTop, ch.innerPad, ch.innerPad, ch.innerPad)
 			if s.unfold && clamped < 0.96 {
 				if sigma := (1 - clamped) * 3.5; sigma > 0.15 {
 					inside.Blur(sigma)
@@ -1464,50 +1536,8 @@ func (a *app) expandedTile(c *ui.Context, s expandedSpec, header func(), body fu
 	return rightClicked
 }
 
-// roundButton is a small round button in a container's bar, size across,
-// with an icon half as large: filled where it is the one that closes.
-func roundButton(c *ui.Context, key any, icon *ui.SVG, size float32, label, tip string, filled bool) bool {
-	l := lookOf(c.Theme())
-	b := ui.ButtonBase(c.Key(key)).Size(size, size).Radius(size / 2).Center().Shrink(0).
-		Label(label).Tooltip(tip)
-	if filled {
-		b.Background(l.faint)
-	}
-	hot := b.Hovered()
-	if hot {
-		b.Background(l.hover)
-	}
-	clicked := b.Clicked()
-	b.Children(func() {
-		ink := l.mute
-		if hot {
-			ink = l.ink
-		}
-		ui.Icon(c, icon).Size(size/2, size/2).TextColor(ink)
-	})
-	return clicked
-}
-
-// detailButton is the "明细" button of a container's bar, h high: the way to
-// the full page of name, which the container's is.
-func detailButton(c *ui.Context, name string, ink ui.Color, h float32) bool {
-	l := lookOf(c.Theme())
-	b := ui.ButtonBase(c.Key("detail")).Height(h).Padding(0, 7, 0, 8).Radius(h / 2).
-		Row().Gap(2).AlignItems(ui.Center).Shrink(0).
-		Label("查看 " + name + " 的明细").Tooltip("进入 " + name + " 的完整明细页")
-	if b.Hovered() {
-		b.Background(l.hover)
-	}
-	clicked := b.Clicked()
-	b.Children(func() {
-		ui.Text(c, "明细").FontSize(11.5).FontWeight(500).TextColor(ink).NoWrap()
-		ui.Icon(c, iconChevronRight).Size(11, 11).TextColor(ink)
-	})
-	return clicked
-}
-
 // expandInk is the color of what a container says in its own color: its
-// icon, its share, its "明细".
+// icon and its share.
 func expandInk(l *look, color ui.Color) ui.Color {
 	if l.dark {
 		return color.Mix(l.ink, 0.55)
@@ -1515,13 +1545,89 @@ func expandInk(l *look, color ui.Color) ui.Color {
 	return color.Mix(l.ink, 0.22)
 }
 
+// expandMark is what stands before a container's name in its bar: its icon,
+// in ink, or with none a small dot in dot.
+func expandMark(c *ui.Context, icon *ui.SVG, ink, dot ui.Color) {
+	if icon != nil {
+		ui.Icon(c, icon).Size(12, 12).Shrink(0).TextColor(ink)
+		return
+	}
+	ui.Box(c).Size(5, 5).Radius(2.5).Shrink(0).Background(dot)
+}
+
+// expandBy says which dimension the tiles in a container's body are names
+// of, after what its bar says of the container itself.
+func expandBy(c *ui.Context, dim store.Dim) {
+	note(c, "· 按"+dimNames[dim]).FontSize(10.5).NoWrap().Shrink(0)
+}
+
+// slimHead is what a container's bar says and does, as one button across
+// it: flush left its mark, its name, its honest share, and where there is
+// room its traffic and the dimension of the tiles under it. It has no
+// buttons: a click on it is the way back, which it says at its far end
+// while the pointer is over it, and at no other time.
+type slimHead struct {
+	label, tip string
+	icon       *ui.SVG
+	markInk    ui.Color // of its icon
+	markDot    ui.Color // of its dot, with no icon
+	name       string
+	nameSize   float32
+	nameInk    ui.Color
+	share      string
+	shareInk   ui.Color
+	shareBold  bool
+	bytes      string    // "" with no room for it
+	by         store.Dim // of the tiles under it, where hasBy
+	hasBy      bool
+	cue        string // what a click does, said under the pointer
+}
+
+// build builds the bar's button, as high as the bar of ch less a little, and
+// reports a click and a right click on it.
+func (h *slimHead) build(c *ui.Context, ch *expandChrome) (clicked, rightClicked bool) {
+	l := lookOf(c.Theme())
+	// A ButtonBase centers what is in it: the bar reads from its left.
+	head := ui.ButtonBase(c.Key("head")).Grow(1).Basis(0).MinWidth(0).Height(ch.headerH-2).
+		Radius(5).Padding(0, 4).Row().Justify(ui.Start).Gap(5).AlignItems(ui.Center).
+		Label(h.label).Tooltip(h.tip)
+	hot := head.Hovered()
+	if hot {
+		head.Background(l.hover)
+	}
+	clicked, rightClicked = head.Clicked(), head.RightClicked()
+	head.Children(func() {
+		expandMark(c, h.icon, h.markInk, h.markDot)
+		ui.Text(c, h.name).FontSize(h.nameSize).FontWeight(600).TextColor(h.nameInk).
+			SingleLine().TruncateMiddle().Shrink(1).MinWidth(0)
+		// Its honest share, as plain figures: its tile is magnified, its
+		// share is not.
+		share := num(c, h.share).FontSize(10.5).TextColor(h.shareInk).Shrink(0)
+		if h.shareBold {
+			share.FontWeight(600)
+		}
+		if h.bytes != "" {
+			num(c, "· "+h.bytes).FontSize(10.5).TextColor(l.mute).Shrink(0)
+		}
+		if h.hasBy {
+			expandBy(c, h.by)
+		}
+		ui.Spacer(c).MinWidth(0)
+		if hot {
+			note(c, h.cue).FontSize(10.5).NoWrap().Shrink(0)
+		}
+	})
+	return clicked, rightClicked
+}
+
 // outerContainer is the expanded tile of the treemap itself, it, on its way
 // from cur to target in the treemap's box w by h. Its bar names it, with its
-// honest share, previous/next steppers, the way to its full page and a close
-// button; with levels expanded deeper than the one inside it, the bar is the
-// way back up through them instead. Its body shows the names of the level
-// above the deepest, the deepest expanded among them.
-func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, whole int64, w, h float32, ps *elasticPass, canStep bool, res *rankMapResult) {
+// honest share, and a click on it collapses it; with a tile expanded inside
+// it, the click collapses that one, and the container itself recedes behind
+// it. With levels expanded deeper than the one inside it, the bar is the way
+// back up through them instead. Its body shows the names of the level above
+// the deepest, the deepest expanded among them.
+func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, whole int64, w, h float32, ps *elasticPass, res *rankMapResult) {
 	l := lookOf(c.Theme())
 	exp := &a.mapExp
 	depth := exp.depth()
@@ -1529,11 +1635,16 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 	parIdx := max(depth-2, 0)
 	par := &exp.frames[parIdx]
 	color := a.nodeColor(l, it.Node, it.Proxied)
-	ink := expandInk(l, color)
 	bytes, share := formatBytes(it.Bytes), formatShare(it.Bytes, whole)
 	tw := target.W - mapGap
 	ch := &outerChrome
-	res.focusRect, res.focusColor = normRect(target, w, h), color
+	// With a tile expanded inside it, it is the one behind: what its bar
+	// says is quiet, and has none of its color.
+	receded := depth >= 2
+	markInk, markDot, nameInk, shareInk := expandInk(l, color), color, l.ink, expandInk(l, color)
+	if receded {
+		markInk, markDot, nameInk, shareInk = l.mute, l.mute.Alpha(0.7), l.mute, l.mute
+	}
 	// Inside the container a right click steps back one level, as Escape.
 	back := func() {
 		if depth >= 2 {
@@ -1544,32 +1655,19 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 	}
 
 	header := func() {
-		counted := func() {
-			if tw >= 430 && par.sub != nil && par.subCount > 0 {
-				note(c, fmt.Sprintf("· %d 个%s", par.subCount, dimNames[par.subDim])).FontSize(11).NoWrap().Shrink(0)
-			}
-		}
-		mark := func() {
-			if it.Icon != nil {
-				ui.Icon(c, it.Icon).Size(15, 15).Shrink(0).TextColor(ink)
-			} else {
-				glowDot(c, color)
-			}
-		}
+		hasBy := par.sub != nil && par.subCount > 0
 		if depth >= 3 {
-			// The way back up: a step, and the levels above the deepest,
-			// each of which a click returns to.
-			if roundButton(c, "up", iconChevronLeft, 24, "收起一层", "收起最里面展开的一层 (Esc)", false) {
-				res.popped = true
-			}
-			ui.Row(c.Key("trail")).Grow(1).Basis(0).MinWidth(0).Gap(1).AlignItems(ui.Center).Children(func() {
+			// The way back up: the levels above the deepest, each of which a
+			// click returns to. The last of them is the one the body shows the
+			// names of: a click on it collapses the deepest alone.
+			ui.Row(c.Key("trail")).Shrink(1).MinWidth(0).Gap(1).Justify(ui.Start).AlignItems(ui.Center).Children(func() {
 				for i := 0; i <= parIdx; i++ {
 					lvl := &exp.frames[i]
 					if i > 0 {
-						ui.Icon(c.Key(-i), iconChevronRight).Size(10, 10).Shrink(0).TextColor(l.mute)
+						ui.Icon(c.Key(-i), iconChevronRight).Size(9, 9).Shrink(0).TextColor(l.mute.Alpha(0.7))
 					}
-					crumb := ui.ButtonBase(c.Key(i)).Height(ch.headerH-8).Radius(7).Padding(0, 6).
-						Row().Gap(6).AlignItems(ui.Center).Shrink(1).MinWidth(0).
+					crumb := ui.ButtonBase(c.Key(i)).Height(ch.headerH-2).Radius(5).Padding(0, 5).
+						Row().Justify(ui.Start).Gap(5).AlignItems(ui.Center).Shrink(1).MinWidth(0).
 						Label("回到 " + lvl.name).Tooltip("回到" + dimNames[lvl.dim] + "：" + lvl.name)
 					if crumb.Hovered() {
 						crumb.Background(l.hover)
@@ -1582,73 +1680,41 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 					}
 					crumb.Children(func() {
 						if i == 0 {
-							mark()
+							expandMark(c, it.Icon, markInk, markDot)
 						}
-						name := ui.Text(c, lvl.name).FontSize(13).SingleLine().TruncateMiddle().Shrink(1).MinWidth(0)
+						name := ui.Text(c, lvl.name).FontSize(11.5).TextColor(nameInk).
+							SingleLine().TruncateMiddle().Shrink(1).MinWidth(0)
 						if i == parIdx {
 							name.FontWeight(600)
 						} else {
-							name.FontWeight(500).TextColor(l.mute)
+							name.FontWeight(500)
 						}
 					})
 				}
-				counted()
 			})
-		} else {
-			tip := "点击收起，恢复全部比例"
-			label := "收起 " + it.Name
-			if depth == 2 {
-				label, tip = "回到 "+it.Name, "收起里面展开的 "+exp.frames[1].name
+			if tw >= 380 && hasBy {
+				expandBy(c, par.subDim)
 			}
-			head := ui.ButtonBase(c.Key("head")).Grow(1).Basis(0).MinWidth(0).Height(ch.headerH-6).
-				Radius(7).Padding(0, 5).Row().Gap(7).AlignItems(ui.Center).
-				Label(label).Tooltip(tip)
-			if head.Hovered() {
-				head.Background(l.hover)
-			}
-			// With a tile expanded inside, its name is the way back to it
-			// alone; with none, it collapses.
-			switch clicked := head.Clicked(); {
-			case clicked && depth == 2:
-				res.popTo = 1
-			case clicked || head.RightClicked():
-				back()
-			}
-			head.Children(func() {
-				mark()
-				ui.Text(c, it.Name).FontSize(13.5).FontWeight(600).SingleLine().TruncateMiddle().Shrink(1).MinWidth(0)
-				// Honest global share pill so magnified area never misleads.
-				ui.Box(c).Padding(2, 7).Radius(99).Shrink(0).Background(color.Alpha(0.15)).Children(func() {
-					num(c, "占 "+share).FontSize(11).FontWeight(600).TextColor(ink)
-				})
-				num(c, bytes).FontSize(11.5).TextColor(l.mute).NoWrap()
-				counted()
-			})
+			return
 		}
-
-		// The arrow keys step the deepest level: the treemap's own tile only
-		// while nothing is expanded inside it.
-		if room := float32(320 + 100*boolf(depth >= 3, 1)); canStep && tw >= room {
-			prevTip, nextTip := "上一个 (←)", "下一个 (→)"
-			if depth >= 2 {
-				prevTip, nextTip = "上一个"+dimNames[exp.frames[0].dim], "下一个"+dimNames[exp.frames[0].dim]
-			}
-			if roundButton(c, "prev", iconChevronLeft, 24, "上一个", prevTip, false) {
-				res.stepDelta = -1
-			}
-			if roundButton(c, "next", iconChevronRight, 24, "下一个", nextTip, false) {
-				res.stepDelta = 1
-			}
+		head := slimHead{
+			label: "收起 " + it.Name, tip: "点击收起，恢复全部比例", cue: "收起",
+			icon: it.Icon, markInk: markInk, markDot: markDot,
+			name: it.Name, nameSize: 11.5, nameInk: nameInk,
+			share: share, shareInk: shareInk,
+			bytes: bytes, by: par.subDim, hasBy: tw >= 320 && hasBy,
 		}
-		if detailButton(c, par.name, ink, 24) {
-			res.openFull = true
+		if depth == 2 {
+			// With a tile expanded inside, its bar is the way back to it alone.
+			head.label, head.tip, head.cue = "回到 "+it.Name, "收起里面展开的 "+exp.frames[1].name, "收起内层"
 		}
-		closeTip := "收起 (Esc)"
-		if depth >= 2 {
-			closeTip = "全部收起，恢复全部比例"
-		}
-		if roundButton(c, "close", iconClose, 24, "收起", closeTip, true) {
+		switch clicked, rightClicked := head.build(c, ch); {
+		case clicked && depth == 2:
+			res.popTo = 1
+		case clicked:
 			res.collapsed = true
+		case rightClicked:
+			back()
 		}
 	}
 
@@ -1665,7 +1731,6 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 			})
 		default:
 			bf := bodyFrame{
-				at: at, w: w, h: h,
 				lw: max(at.W, ch.minW), lh: max(at.H, ch.minH),
 				sx: sx, sy: sy, enter: ps.unfolding(),
 			}
@@ -1679,6 +1744,7 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 		color: color, chrome: ch,
 		cur: cur, target: target, w: w, h: h, sx: 1, sy: 1,
 		p: ps.p, sweepT: ps.sweepT, unfold: ps.an.unfold,
+		receded: receded,
 	}
 	if a.expandedTile(c, spec, header, body) {
 		back()
@@ -1793,7 +1859,7 @@ func (a *app) expandBody(c *ui.Context, parIdx int, bf *bodyFrame, back func(), 
 			}
 		}
 		if focusItem != nil {
-			a.innerContainer(c, focusItem, focusCur, focusTarget, parIdx+1, whole, bf, &ps, len(exp.inner.order) > 1, res)
+			a.innerContainer(c, focusItem, focusCur, focusTarget, parIdx+1, whole, bf, &ps, res)
 		}
 	})
 	ps.end()
@@ -1802,11 +1868,11 @@ func (a *app) expandBody(c *ui.Context, parIdx int, bf *bodyFrame, back func(), 
 // innerContainer is the tile it expanded in the outer container's body, the
 // level idx, on its way from cur to target in the body's layout: a compact
 // container of its own, which unfolds from its tile as the outer one does
-// from its. Its bar names it, with its honest share of the level above,
-// previous/next steppers among its siblings, the way to its full page and a
-// close button; its body shows the names inside it, each of which a click
-// expands in its turn.
-func (a *app) innerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, idx int, whole int64, bf *bodyFrame, ps *elasticPass, canStep bool, res *rankMapResult) {
+// from its. It is the one looked into: the bright surface lifted off the
+// outer container. Its bar names it, with its honest share of the level
+// above, and a click on it collapses it; its body shows the names inside it,
+// each of which a click expands in its turn.
+func (a *app) innerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, idx int, whole int64, bf *bodyFrame, ps *elasticPass, res *rankMapResult) {
 	l := lookOf(c.Theme())
 	exp := &a.mapExp
 	lvl := &exp.frames[idx]
@@ -1816,50 +1882,20 @@ func (a *app) innerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, id
 	bytes, share := formatBytes(it.Bytes), formatShare(it.Bytes, whole)
 	tw := target.W - mapGap
 	ch := &innerChrome
-	res.innerFocusRect, res.innerFocusColor = bf.out(target), color
 
 	header := func() {
-		head := ui.ButtonBase(c.Key("head")).Grow(1).Basis(0).MinWidth(0).Height(ch.headerH-6).
-			Radius(6).Padding(0, 4).Row().Gap(6).AlignItems(ui.Center).
-			Label("收起 " + it.Name).Tooltip("点击收起这一层")
-		if head.Hovered() {
-			head.Background(l.hover)
+		// Its share is of the level it is a name of: what its tile said.
+		head := slimHead{
+			label: "收起 " + it.Name, tip: "点击收起这一层", cue: "收起",
+			icon: it.Icon, markInk: ink, markDot: color,
+			name: it.Name, nameSize: 11, nameInk: l.ink,
+			share: share, shareInk: ink, shareBold: true,
+			by: lvl.subDim, hasBy: tw >= 290 && lvl.sub != nil && lvl.subCount > 0,
 		}
-		if head.Clicked() || head.RightClicked() {
-			res.popped = true
+		if tw >= 210 {
+			head.bytes = bytes
 		}
-		head.Children(func() {
-			if it.Icon != nil {
-				ui.Icon(c, it.Icon).Size(13, 13).Shrink(0).TextColor(ink)
-			} else {
-				glowDot(c, color)
-			}
-			ui.Text(c, it.Name).FontSize(12.5).FontWeight(600).SingleLine().TruncateMiddle().Shrink(1).MinWidth(0)
-			// Its share of the level it is a name of: what its tile said.
-			if tw >= 190 {
-				ui.Box(c).Padding(1.5, 6).Radius(99).Shrink(0).Background(color.Alpha(0.15)).Children(func() {
-					num(c, "占 "+share).FontSize(10.5).FontWeight(600).TextColor(ink)
-				})
-			}
-			if tw >= 250 {
-				num(c, bytes).FontSize(11).TextColor(l.mute).NoWrap()
-			}
-			if tw >= 400 && lvl.sub != nil && lvl.subCount > 0 {
-				note(c, fmt.Sprintf("· %d 个%s", lvl.subCount, dimNames[lvl.subDim])).FontSize(10.5).NoWrap().Shrink(0)
-			}
-		})
-		if canStep && tw >= 260 {
-			if roundButton(c, "prev", iconChevronLeft, 22, "内层上一个", "上一个 (←)", false) {
-				res.innerStep = -1
-			}
-			if roundButton(c, "next", iconChevronRight, 22, "内层下一个", "下一个 (→)", false) {
-				res.innerStep = 1
-			}
-		}
-		if detailButton(c, it.Name, ink, 22) {
-			res.innerOpenFull = true
-		}
-		if roundButton(c, "close", iconClose, 22, "收起内层", "收起这一层 (Esc)", true) {
+		if clicked, rightClicked := head.build(c, ch); clicked || rightClicked {
 			res.popped = true
 		}
 	}
@@ -1907,6 +1943,7 @@ func (a *app) innerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, id
 		color: color, chrome: ch,
 		cur: cur, target: target, w: bf.lw, h: bf.lh, sx: bf.sx, sy: bf.sy,
 		p: ps.p, sweepT: ps.sweepT, unfold: ps.an.unfold,
+		elevated: true,
 	}
 	if a.expandedTile(c, spec, header, body) {
 		res.popped = true

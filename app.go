@@ -985,29 +985,60 @@ func (a *app) openPath(path []expandLevel) {
 	a.byIndex, a.selected, a.query = 0, -1, ""
 }
 
+// listPath lists the names inside the deepest of path, levels expanded in
+// place in the treemap: on the page of that name, as openPath opens it, by
+// the dimension its tile showed them by. That is the first left to list by,
+// but where the domain's one host was skipped for another.
+func (a *app) listPath(path []expandLevel) {
+	if len(path) == 0 {
+		return
+	}
+	by := path[len(path)-1].subDim
+	a.openPath(path)
+	a.form.Rank = rankList
+	for i, d := range a.dims() {
+		if d == by {
+			a.byIndex = i
+		}
+	}
+}
+
 // nextExpandDim is the first dimension left to look into below the names
 // expanded in place in the treemap: the one after those chosen on the way
 // in (a.steps), the one listed (a.by()), and those of frames, each the
 // dimension of a tile expanded and the one that shows inside it. With no
 // frames it is what shows inside a tile of the treemap itself; with frames,
-// what shows inside a tile of the deepest of them. A host is of one domain:
-// no domains to tell apart in it.
+// what shows inside a tile of the deepest of them.
 func (a *app) nextExpandDim(frames []expandLevel) (store.Dim, bool) {
-	by := a.by()
+	taken := a.expandTaken(frames)
 	for _, d := range drillDims {
+		if !taken(d) {
+			return d, true
+		}
+	}
+	return 0, false
+}
+
+// expandTaken says of a dimension whether it is looked into already on the
+// way down to the names inside frames: chosen on the way in (a.steps), the
+// one listed (a.by()), or that of a tile of frames or of what shows inside
+// it. A host is of one domain: no domains to tell apart in it. And a domain
+// whose one host of its own name was skipped (skippedHost) has had its hosts
+// looked into all the same: they are not gone back to below it.
+func (a *app) expandTaken(frames []expandLevel) func(store.Dim) bool {
+	by := a.by()
+	return func(d store.Dim) bool {
 		takes := func(x store.Dim) bool { return x == d || (x == store.DimHost && d == store.DimDomain) }
 		taken := takes(by)
 		for _, s := range a.steps {
 			taken = taken || takes(s.Dim)
 		}
 		for i := range frames {
-			taken = taken || takes(frames[i].dim) || takes(frames[i].subDim)
+			f := &frames[i]
+			taken = taken || takes(f.dim) || takes(f.subDim) || (f.skippedHost && takes(store.DimHost))
 		}
-		if !taken {
-			return d, true
-		}
+		return taken
 	}
-	return 0, false
 }
 
 // back returns to the n first choices.
