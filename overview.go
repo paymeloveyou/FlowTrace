@@ -542,7 +542,7 @@ func (a *app) quotaCard(c *ui.Context, q *quota.Report, half bool) ui.Element {
 					ui.LinearGradient{Angle: 90, Oklab: true, From: hi.Mix(color, 0.4), To: color}, 4)
 			})
 		} else {
-			note(c, "还不知道套餐总量：在“来源与设置”的“套餐与倍率”里填写，或同步订阅后，这里显示进度。")
+			note(c, "还不知道套餐总量：在“设置”的“套餐与倍率”里填写，或同步订阅后，这里显示进度。")
 		}
 		facts := quotaFacts(q, now)
 		if partial {

@@ -17,7 +17,7 @@ func (a *app) settings(c *ui.Context) {
 	l := lookOf(c.Theme())
 	d := &a.data
 	a.frame(c, true, func() {
-		pageTitle(c, "来源与设置")
+		pageTitle(c, "设置")
 	}, func() {
 		card(c).Children(func() {
 			group(c, "来源", "本机的 mihomo、sing-box 与 v2ray/xray 内核会被自动发现，不需要改动任何客户端的配置。")

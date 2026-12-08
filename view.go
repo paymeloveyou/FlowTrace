@@ -210,7 +210,7 @@ func (a *app) sidebar(c *ui.Context) {
 			a.navItem(c, pageHistory, iconHistory, "历史")
 			a.navItem(c, pageFlow, iconFlow, "流向")
 			a.navItem(c, pageRank, iconRank, "排行")
-			a.navItem(c, pageSettings, iconSettings, "来源与设置")
+			a.navItem(c, pageSettings, iconSettings, "设置")
 		})
 		ui.Spacer(c)
 		a.statusFoot(c)
@@ -248,20 +248,15 @@ func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 	})
 }
 
-// statusFoot shows a quiet, slim status strip at the foot of the sidebar:
-// connected kernels and live download/upload rates, without nested recessed
-// chrome or a duplicate sparkline.
+// statusFoot shows a slim status panel at the foot of the sidebar: connected
+// kernels and live download/upload rates, on the same liquid glass as the
+// cards of the pages (card), without a duplicate sparkline.
 func (a *app) statusFoot(c *ui.Context) {
 	l := lookOf(c.Theme())
 	live := a.col.Live(a.now())
-	bg := ui.RGBA(255, 255, 255, 0.56)
-	if l.dark {
-		bg = ui.RGBA(255, 255, 255, 0.045)
-	}
-	if c.Preferences().ReduceTransparency {
-		bg = specOf(glassKindSurface, l.dark).solid
-	}
-	ui.Column(c).Padding(8, 10).Gap(6).Radius(sidebarItemRadius).Background(bg).Border(1, l.line).Children(func() {
+	panel := ui.Column(c).Padding(8, 10).Gap(6).Radius(cardRadius).
+		Material(liquidGlass{Kind: glassKindSurface, HoverGlow: true})
+	glassShadow(panel, l, glassKindSurface).Children(func() {
 		connected := 0
 		for _, s := range a.data.status {
 			if !s.Connected {
