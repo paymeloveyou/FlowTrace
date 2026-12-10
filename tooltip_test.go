@@ -30,7 +30,7 @@ func TestTipper(t *testing.T) {
 	now := testNow
 	tip, changed := p.next(now)
 	want, _ := a.st.Totals(store.Filter{From: midnight(now), To: midnight(now).AddDate(0, 0, 1)})
-	if !changed || reads != 1 || !strings.HasPrefix(tip, appName+"\n今日 "+formatBytes(want.All().Bytes())+"\nSparkle  ↓ ") {
+	if !changed || reads != 1 || !strings.HasPrefix(tip, appName+"\n今天 "+formatBytes(want.All().Bytes())+"\nSparkle  ↓ ") {
 		t.Fatalf("first tooltip %q, changed %v, %d reads", tip, changed, reads)
 	}
 	for range 3 {
@@ -50,17 +50,17 @@ func TestTipper(t *testing.T) {
 	}
 	// Past midnight, the new day is read.
 	now = midnight(now).AddDate(0, 0, 1).Add(time.Minute)
-	if tip, changed := p.next(now); !changed || reads != 3 || !strings.Contains(tip, "今日 0 B") {
+	if tip, changed := p.next(now); !changed || reads != 3 || !strings.Contains(tip, "今天 0 B") {
 		t.Errorf("the next day: %q, changed %v, %d reads", tip, changed, reads)
 	}
 	// What could not be read is left out, and read again the next time.
 	fail = errors.New("busy")
 	gen++
-	if tip, _ := p.next(now); strings.Contains(tip, "今日") || reads != 4 {
+	if tip, _ := p.next(now); strings.Contains(tip, "今天") || reads != 4 {
 		t.Errorf("unreadable: %q, %d reads", tip, reads)
 	}
 	fail = nil
-	if tip, _ := p.next(now); !strings.Contains(tip, "今日") || reads != 5 {
+	if tip, _ := p.next(now); !strings.Contains(tip, "今天") || reads != 5 {
 		t.Errorf("readable again: %q, %d reads", tip, reads)
 	}
 	// No kernel: it waits.

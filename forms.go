@@ -51,7 +51,7 @@ var (
 	rankFormNames    = []string{"列表", "树图", "走势"}
 	clockFormNames   = []string{"钟面", "柱状"}
 	domainsFormNames = []string{"树图", "列表"}
-	spansFormNames   = []string{"按月", "按周", "星期几"}
+	spansFormNames   = []string{"按月", "按周", "按星期几"}
 )
 
 // flowPair is the two dimensions a flow goes between.

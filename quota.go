@@ -1005,7 +1005,7 @@ func planSummary(plan quota.Pool) string {
 // every device.
 func calibrationNote(plan quota.Pool, reported bool, now time.Time) string {
 	if !plan.Calibrated(now) {
-		return "套餐不是从今天开始或订阅不含流量头时，可在此填一次当前已用 GB 作为校准基线。"
+		return "套餐不是从今天开始，或订阅不报告已用量时，可以在这里填一次当前已用的 GB 数，作为校准起点。"
 	}
 	s := "已于 " + moment(plan.Baseline.RecordedAt, now) + " 校准为 " + gbOf(plan.Baseline.UsedBytes) + " GB"
 	switch {

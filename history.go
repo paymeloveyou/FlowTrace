@@ -62,6 +62,17 @@ func (a *app) selection() (from, to time.Time) {
 	return from, today
 }
 
+// calLabels is how wide the calendar's names of the days are, on its left.
+const calLabels = 26
+
+// calMaxRow is how high a day of the calendar is at the most, and
+// calMaxStretch how many times as wide as high at the most: the fewer the
+// weeks shown, the wider each, so that they fill the card.
+const (
+	calMaxRow     = 40
+	calMaxStretch = 2.5
+)
+
 // calendarCard is the calendar: weeks across, Monday to Sunday down.
 func (a *app) calendarCard(c *ui.Context) {
 	l := lookOf(c.Theme())
@@ -100,15 +111,24 @@ func (a *app) calendarCard(c *ui.Context) {
 		return lv
 	}
 
-	geom := func(w float32) (cell, left, top float32) {
-		left, top = 26, 20
-		cell = min((w-left)/float32(weeks), 30)
+	// The weeks fill the card across, whatever the span: a column is as
+	// wide as its share, and a row as high as a column is wide, up to
+	// calMaxRow; a column wider than calMaxStretch rows is kept to that,
+	// and the calendar stands in the middle.
+	geom := func(w float32) (colW, rowH, left, top float32) {
+		left, top = calLabels, 20
+		colW = max((w-left)/float32(weeks), 1)
+		rowH = min(colW, calMaxRow)
+		if colW > rowH*calMaxStretch {
+			colW = rowH * calMaxStretch
+			left += (w - calLabels - colW*float32(weeks)) / 2
+		}
 		return
 	}
 	hover := a.hotDay
 	from, to := a.selection()
 
-	card(c).Label("过去一年").Children(func() {
+	card(c).Label("每天的流量").Children(func() {
 		ui.Column(c).Gap(4).Children(func() {
 			kicker(c, "每天的流量")
 			if !hover.IsZero() {
@@ -133,12 +153,12 @@ func (a *app) calendarCard(c *ui.Context) {
 		if b.W <= 0 {
 			c.Invalidate()
 		}
-		cellNow, _, _ := geom(b.W)
-		grid.Height(20 + 7*max(cellNow, 10))
+		_, rowNow, _, _ := geom(b.W)
+		grid.Height(20 + 7*max(rowNow, 10))
 		hover := time.Time{}
 		if x, y, over := grid.PointerPosition(); over {
-			cell, left, top := geom(b.W)
-			col, row := int((x-left)/cell), int((y-top)/cell)
+			colW, rowH, left, top := geom(b.W)
+			col, row := int((x-left)/colW), int((y-top)/rowH)
 			if x >= left && y >= top && col < weeks && row < 7 {
 				if d := dayAt(col, row); !d.After(today) {
 					hover = d
@@ -166,20 +186,21 @@ func (a *app) calendarCard(c *ui.Context) {
 		from, to := a.selection()
 		drawn := a.drawn
 		grid.Draw(func(p *ui.Painter, r ui.Rect) {
-			cell, left, top := geom(r.W)
-			gap := max(cell*0.14, 1.5)
-			rad := min(cell*0.22, 4)
+			colW, rowH, left, top := geom(r.W)
+			least := min(colW, rowH)
+			gap := max(least*0.14, 1.5)
+			rad := min(least*0.22, 4)
 			// The months above, where each starts.
 			for col := range weeks {
 				if d := dayAt(col, 0); d.Day() <= 7 {
-					p.RichText(r.X+left+float32(col)*cell, r.Y, 0, ui.Span{Text: fmt.Sprintf("%d月", d.Month()), Size: 10, Color: l.mute})
+					p.RichText(r.X+left+float32(col)*colW, r.Y, 0, ui.Span{Text: fmt.Sprintf("%d月", d.Month()), Size: 10, Color: l.mute})
 				}
 			}
 			for i, name := range []string{"一", "三", "五", "日"} {
 				row := []int{0, 2, 4, 6}[i]
 				span := ui.Span{Text: name, Size: 10, Color: l.mute}
 				_, th := p.MeasureText(0, span)
-				p.RichText(r.X, r.Y+top+float32(row)*cell+(cell-gap-th)/2, 0, span)
+				p.RichText(r.X+left-calLabels, r.Y+top+float32(row)*rowH+(rowH-gap-th)/2, 0, span)
 			}
 			for col := range weeks {
 				// Drawing in, the weeks fill from the oldest to now.
@@ -189,7 +210,7 @@ func (a *app) calendarCard(c *ui.Context) {
 					if d.After(today) {
 						continue
 					}
-					box := ui.Rect{X: r.X + left + float32(col)*cell, Y: r.Y + top + float32(row)*cell, W: cell - gap, H: cell - gap}
+					box := ui.Rect{X: r.X + left + float32(col)*colW, Y: r.Y + top + float32(row)*rowH, W: colW - gap, H: rowH - gap}
 					chosen := !d.Before(from) && !d.After(to)
 					if d.Before(recorded) {
 						// Before the first record: no day of traffic, not a

@@ -302,7 +302,7 @@ func (a *app) quotaSettings(c *ui.Context) {
 		on := cfg.Enabled
 		option(c, "启用套餐配额与倍率折算",
 			"在总览里显示套餐的用量：代理流量按各节点的倍率折算后计入，直连和被拒绝的流量不计。"+
-				"mihomo 的 proxy-providers 报告了套餐流量时会自动显示，不需要开启。",
+				"代理客户端的订阅或 mihomo 的 proxy-providers 报告了套餐流量时会自动显示，不需要开启。",
 			&on, func() { a.enableQuota(on) })
 
 		a.quotaPools(c)
@@ -346,7 +346,7 @@ func (a *app) quotaSettings(c *ui.Context) {
 
 		ui.Column(c).Gap(gapItem).Children(func() {
 			ui.Row(c).Gap(gapItem).AlignItems(ui.End).Children(func() {
-				captioned(c, "订阅链接（可选，仅读流量头）", 1, func() {
+				captioned(c, "订阅链接（可选，只读取已用量和总量）", 1, func() {
 					field(c, ui.TextInput(c.Key("quota-url"), &a.quotaSubURL).Placeholder("https://…").Label("订阅链接"))
 				})
 				label := "同步"

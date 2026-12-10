@@ -570,7 +570,7 @@ func TestHistorySpans(t *testing.T) {
 
 	// An average day of the week: today, a Monday, is not over, and the
 	// one Monday before it on record is the average.
-	if err := tt.Click("星期几"); err != nil {
+	if err := tt.Click("按星期几"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()

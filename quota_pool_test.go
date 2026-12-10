@@ -101,7 +101,7 @@ func TestQuotaCalibration(t *testing.T) {
 	a, back := newQuotaApp(t)
 	w := newQuotaWindow(t, a)
 	tt := w.tt
-	const about = "套餐不是从今天开始或订阅不含流量头时，可在此填一次当前已用 GB 作为校准基线。"
+	const about = "套餐不是从今天开始，或订阅不报告已用量时，可以在这里填一次当前已用的 GB 数，作为校准起点。"
 
 	w.page(pageSettings)
 	w.click("启用套餐配额与倍率折算")
@@ -303,7 +303,7 @@ func TestQuotaCalibrationOfAFirstCycle(t *testing.T) {
 	if !q.Calibrated || q.EffectiveUsed != 190*gb || q.BilledBytes != counted || q.ProjectedBytes == 0 || !q.OverrunLikely {
 		t.Fatalf("the plan: %+v", q)
 	}
-	w.present("calibrated", "已校准 190 GB / 200 GB", "预计超额：约 "+formatBytes(q.ProjectedBytes))
+	w.present("calibrated", "已校准 190 GB / 200 GB", "按目前速度，周期末约 "+formatBytes(q.ProjectedBytes)+"，超出 "+formatBytes(q.ProjectedBytes-q.TotalBytes))
 	w.absent("calibrated", "才有记录")
 }
 

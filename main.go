@@ -369,7 +369,7 @@ func (p *tipper) next(now time.Time) (tip string, changed bool) {
 		p.day, p.at, p.read, p.total = today, g, err == nil, t
 	}
 	if p.read {
-		lines = append(lines, "今日 "+formatBytes(p.total.All().Bytes()))
+		lines = append(lines, "今天 "+formatBytes(p.total.All().Bytes()))
 	}
 	connected := false
 	for _, st := range p.status() {

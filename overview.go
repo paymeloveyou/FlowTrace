@@ -542,7 +542,7 @@ func (a *app) quotaCard(c *ui.Context, q *quota.Report, half bool) ui.Element {
 					ui.LinearGradient{Angle: 90, Oklab: true, From: hi.Mix(color, 0.4), To: color}, 4)
 			})
 		} else {
-			note(c, "还不知道套餐总量：在“设置”的“套餐与倍率”里填写，或同步订阅后，这里显示进度。")
+			note(c, "还不知道套餐总量。在“设置 → 套餐与倍率”里填写总量或同步订阅后，这里会显示进度。")
 		}
 		facts := quotaFacts(q, now)
 		if partial {
@@ -554,10 +554,11 @@ func (a *app) quotaCard(c *ui.Context, q *quota.Report, half bool) ui.Element {
 		heading := func() {
 			switch {
 			case q.ProjectedBytes <= 0 || partial:
-			case q.OverrunLikely:
-				ui.Text(c, "预计超额：约 "+formatBytes(q.ProjectedBytes)).FontSize(12).FontWeight(600).TextColor(c.Theme().Danger).NoWrap()
+			case q.OverrunLikely && q.ProjectedBytes > q.TotalBytes:
+				ui.Text(c, "按目前速度，周期末约 "+formatBytes(q.ProjectedBytes)+"，超出 "+formatBytes(q.ProjectedBytes-q.TotalBytes)).
+					FontSize(12).FontWeight(600).TextColor(c.Theme().Danger)
 			default:
-				note(c, "按当前速率预计周期末约 "+formatBytes(q.ProjectedBytes)).NoWrap()
+				note(c, "按目前速度，周期末约 "+formatBytes(q.ProjectedBytes)).NoWrap()
 			}
 		}
 		if half {

@@ -853,6 +853,40 @@ func TestHistory(t *testing.T) {
 	tt.SetDark(true)
 	tt.Frame()
 	snapshot(t, tt, "history-dark")
+	tt.SetDark(false)
+
+	// Fewer weeks fill the card across all the same, each wider; a day
+	// under the pointer is still the one drawn there.
+	for _, span := range []struct {
+		name  string
+		weeks int
+	}{{"半年", 26}, {"三个月", 13}} {
+		if err := tt.Click(span.name); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		grid, _ := tt.Find("每天的流量日历")
+		colW := (grid.W - calLabels) / float32(span.weeks)
+		rowH := min(colW, calMaxRow)
+		if colW > rowH*calMaxStretch {
+			t.Fatalf("%s: a column %v wide is more than %v rows high", span.name, colW, calMaxStretch)
+		}
+		// The last but one week's Thursday: the 3rd of December.
+		tt.Move(grid.X+calLabels+(float32(span.weeks-2)+0.5)*colW, grid.Y+20+3.5*rowH)
+		tt.Frame()
+		if !hasTextContaining(tt, "12 月 3 日 周四：") {
+			t.Errorf("%s: under the pointer: %q", span.name, tt.Texts())
+		}
+		tt.Move(10, 10)
+		tt.Frame()
+		snapshot(t, tt, "history-"+map[int]string{26: "half", 13: "quarter"}[span.weeks])
+	}
+	if err := tt.Click("全年"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.SetDark(true)
+	tt.Frame()
 
 	if err := tt.Click("在排行里查看这些日子"); err != nil {
 		t.Fatal(err)
@@ -1751,8 +1785,8 @@ func TestQuota(t *testing.T) {
 		t.Fatalf("the plan: %+v", q)
 	}
 	present("the overview", "套餐配额", "已折算 30.0 GB / 100 GB", "已用 30%", "套餐已用 30%", "本周期剩 25 天 · 1/1 重置",
-		"剩余 70.0 GB · 本机代理 24.0 GB → 折算 30.0 GB", "预计超额：约 "+formatBytes(q.ProjectedBytes))
-	absent("the overview", "服务端已用", "本机占比", "才有记录", "按当前速率预计")
+		"剩余 70.0 GB · 本机代理 24.0 GB → 折算 30.0 GB", "按目前速度，周期末约 "+formatBytes(q.ProjectedBytes)+"，超出 "+formatBytes(q.ProjectedBytes-q.TotalBytes))
+	absent("the overview", "服务端已用", "本机占比", "才有记录")
 	// Under the three cards of today, the month and the shares, as wide as
 	// the page.
 	card, _ := tt.Find("套餐配额")
@@ -1769,7 +1803,7 @@ func TestQuota(t *testing.T) {
 	// At the window's least size nothing of it is outside the window.
 	tt.SetSize(860, 1500)
 	tt.Frame()
-	for _, s := range []string{"套餐配额", "已折算 30.0 GB / 100 GB", "已用 30%", "本周期剩 25 天 · 1/1 重置", "预计超额：约 " + formatBytes(q.ProjectedBytes)} {
+	for _, s := range []string{"套餐配额", "已折算 30.0 GB / 100 GB", "已用 30%", "本周期剩 25 天 · 1/1 重置", "按目前速度，周期末约 " + formatBytes(q.ProjectedBytes) + "，超出 " + formatBytes(q.ProjectedBytes-q.TotalBytes)} {
 		if r, ok := tt.Find(s); !ok || r.X < sidebarWidth || r.X+r.W > 860 || r.W <= 0 {
 			t.Errorf("%q at %+v in a window 860 wide", s, r)
 		}
@@ -1913,8 +1947,8 @@ func TestQuota(t *testing.T) {
 	}
 	present("a provider's plan", "服务端已用 60.0 GB / 500 GB", "已用 12%", "本周期剩 25 天 · 1/1 重置 · 2027/3/1 到期",
 		"剩余 440 GB · 本机代理 24.0 GB → 折算 30.0 GB · 本机占比 50% · 来自订阅源 机场A",
-		"按当前速率预计周期末约 "+formatBytes(q.ProjectedBytes))
-	absent("a provider's plan", "已折算 30.0 GB /", "预计超额")
+		"按目前速度，周期末约 "+formatBytes(q.ProjectedBytes))
+	absent("a provider's plan", "已折算 30.0 GB /", "，超出")
 	snapshot(t, tt, "overview-quota-provider")
 	// It shows though the user counts no plan, and not once no kernel
 	// reports one either.
@@ -2024,7 +2058,7 @@ func TestQuotaOfAFirstCycle(t *testing.T) {
 	if !q.Active || q.ProjectedBytes == 0 || !a.data.first.Before(q.From) {
 		t.Fatalf("the plan: %+v, the first record %v", q, a.data.first)
 	}
-	if !hasTextContaining(tt, "按当前速率预计周期末约") || hasTextContaining(tt, "才有记录") {
+	if !hasTextContaining(tt, "按目前速度，周期末约") || hasTextContaining(tt, "才有记录") {
 		t.Errorf("a cycle within the records: %q", tt.Texts())
 	}
 	// The rule's rate shows beside the nodes it fits.
