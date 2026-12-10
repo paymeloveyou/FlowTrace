@@ -1,8 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"time"
 
+	"flowtrace/internal/quota"
+	"flowtrace/internal/sysproxy"
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 )
@@ -248,21 +251,32 @@ func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 	})
 }
 
-// statusFoot shows a slim status panel at the foot of the sidebar: connected
-// kernels and live download/upload rates, on the same liquid glass as the
-// cards of the pages (card), without a duplicate sparkline.
+// footPools is how many plans the sidebar's foot shows at the most.
+const footPools = 3
+
+// statusFoot shows a slim status panel at the foot of the sidebar, on the
+// same liquid glass as the cards of the pages (card): the kernels connected,
+// how this computer sends its traffic to them and the connections open, the
+// rate now each way; today's traffic and the share of it proxied; and each
+// plan's use of its quota, a thin bar, so that they are in sight on every
+// page.
 func (a *app) statusFoot(c *ui.Context) {
 	l := lookOf(c.Theme())
+	d := &a.data
 	live := a.col.Live(a.now())
 	panel := ui.Column(c).Padding(8, 10).Gap(6).Radius(cardRadius).
 		Material(liquidGlass{Kind: glassKindSurface, HoverGlow: true})
 	glassShadow(panel, l, glassKindSurface).Children(func() {
-		connected := 0
-		for _, s := range a.data.status {
+		connected, open, listed := 0, 0, false
+		for _, s := range d.status {
 			if !s.Connected {
 				continue
 			}
 			connected++
+			// One that counts by outbound has no connections to count.
+			if !s.Aggregate {
+				open, listed = open+s.Open, true
+			}
 			ui.Row(c.Key(s.Key)).Gap(6).AlignItems(ui.Center).Children(func() {
 				glowDot(c, l.good)
 				ui.Text(c, s.Name).FontSize(12).FontWeight(600).SingleLine().Grow(1).Basis(0).MinWidth(0)
@@ -278,13 +292,107 @@ func (a *app) statusFoot(c *ui.Context) {
 			})
 			return
 		}
+		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+			note(c, proxyModeShort(d.proxy.Mode)).FontSize(10.5).SingleLine().Shrink(1).MinWidth(0)
+			if listed {
+				ui.Spacer(c)
+				num(c, fmt.Sprintf("%d 个连接", open)).FontSize(10.5).TextColor(l.mute)
+			}
+		})
 		down, up := rateNow(live)
 		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 			rate(c, iconDown, formatRate(down), "下载速度")
 			ui.Spacer(c)
 			rate(c, iconUp, formatRate(up), "上传速度")
 		})
+
+		footRule(c)
+		all := d.today.All().Bytes()
+		ui.Row(c).Gap(gapItem).AlignItems(ui.Baseline).Label("今天 " + formatBytes(all)).Children(func() {
+			ui.Text(c, "今天").FontSize(11).TextColor(l.mute).NoWrap()
+			num(c, formatBytes(all)).FontSize(12).FontWeight(600)
+			ui.Spacer(c)
+			if all > 0 {
+				num(c, "代理 "+percent(float64(d.today.Proxy.Bytes())/float64(all))).FontSize(10.5).TextColor(l.mute)
+			}
+		})
+
+		var plans []*quota.Report
+		for i := range d.quotas {
+			// The one plan is shown once there is one; the pools of a plan
+			// always, as the overview shows them.
+			if q := &d.quotas[i]; (q.Active || len(d.quotas) > 1) && len(plans) < footPools {
+				plans = append(plans, q)
+			}
+		}
+		if len(plans) == 0 {
+			return
+		}
+		footRule(c)
+		for i, q := range plans {
+			a.footPlan(c.Key(fmt.Sprint("foot-plan", i)), q)
+		}
 	})
+}
+
+// footPlan is a plan in the sidebar's foot: its name and what is used of its
+// quota, and under them a thin bar in the colors of its card.
+func (a *app) footPlan(c *ui.Context, q *quota.Report) {
+	l := lookOf(c.Theme())
+	name := q.Name
+	if name == "" {
+		name = "套餐"
+	}
+	used := formatBytes(q.EffectiveUsed)
+	if q.TotalBytes > 0 {
+		used += " / " + formatBytes(q.TotalBytes)
+	}
+	label := name + " 已用 " + used
+	if q.TotalBytes > 0 {
+		label += "，" + percent(q.Ratio)
+	}
+	ui.Column(c).Gap(3).Label(label).Children(func() {
+		ui.Row(c).Gap(gapItem).AlignItems(ui.Baseline).Children(func() {
+			ui.Text(c, name).FontSize(11).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
+			ui.Spacer(c)
+			num(c, used).FontSize(10.5).TextColor(l.mute)
+		})
+		if q.TotalBytes <= 0 {
+			return
+		}
+		color, hi := quotaColors(c, q)
+		share, t := float32(min(q.Ratio, 1)), a.drawn
+		ui.Box(c).Height(4).Draw(func(p *ui.Painter, r ui.Rect) {
+			p.Fill(r, l.faint, 2)
+			if share <= 0 {
+				return
+			}
+			w := min(max(r.W*share*t, 4), r.W)
+			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H},
+				ui.LinearGradient{Angle: 90, Oklab: true, From: hi.Mix(color, 0.4), To: color}, 2)
+		})
+	})
+}
+
+// footRule is a hairline between the parts of the sidebar's foot.
+func footRule(c *ui.Context) {
+	ui.Box(c).Height(1).Background(lookOf(c.Theme()).line)
+}
+
+// proxyModeShort is how this computer sends its traffic to a proxy, in a
+// few words.
+func proxyModeShort(m sysproxy.Mode) string {
+	switch m {
+	case sysproxy.ModeSystemProxy:
+		return "系统代理"
+	case sysproxy.ModePAC:
+		return "PAC 脚本"
+	case sysproxy.ModeTUN:
+		return "虚拟网卡 (TUN)"
+	case sysproxy.ModeBoth:
+		return "系统代理 + TUN"
+	}
+	return "未设系统代理"
 }
 
 // glowDot is a dot whose color glows: a kernel that is connected.

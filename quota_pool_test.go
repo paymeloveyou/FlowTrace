@@ -371,6 +371,8 @@ func TestQuotaPools(t *testing.T) {
 		t.Fatalf("the first pool: %+v", p)
 	}
 	snapshot(t, tt, "settings-quota-pools")
+	// The sidebar's foot says each pool on every page, as its card does.
+	w.present("the foot", "默认 已用 24.0 GB / 100 GB，24%", "日本线 已用 6.00 GB / 50.0 GB，12%")
 
 	// The overview: a card for each, side by side, each counting the nodes
 	// of its own over its own cycle. 香港 and 美国 since the 1st: 10 × 2 +

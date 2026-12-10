@@ -492,15 +492,7 @@ func (a *app) quotaCard(c *ui.Context, q *quota.Report, half bool) ui.Element {
 	if q.Name != "" {
 		title += " · " + q.Name
 	}
-	color, hi := l.proxy, l.proxyHi
-	switch {
-	case q.TotalBytes > 0 && (q.Ratio >= 1 || q.OverrunLikely):
-		color = c.Theme().Danger
-		hi = color
-	case q.Ratio > 0.8:
-		color = c.Theme().Warning
-		hi = color
-	}
+	color, hi := quotaColors(c, q)
 	// What this computer carried is known only since its first record: of a
 	// cycle that began before it, the count is of a part, and says nothing
 	// of where the whole is heading. What the user said was used is of the
@@ -573,6 +565,20 @@ func (a *app) quotaCard(c *ui.Context, q *quota.Report, half bool) ui.Element {
 			heading()
 		})
 	})
+}
+
+// quotaColors is the color of a plan's bar and its light: of proxied
+// traffic while there is room, the warning's past four fifths of the quota,
+// the danger's once it is used up or heading past its end.
+func quotaColors(c *ui.Context, q *quota.Report) (color, hi ui.Color) {
+	l := lookOf(c.Theme())
+	switch {
+	case q.TotalBytes > 0 && (q.Ratio >= 1 || q.OverrunLikely):
+		return c.Theme().Danger, c.Theme().Danger
+	case q.Ratio > 0.8:
+		return c.Theme().Warning, c.Theme().Warning
+	}
+	return l.proxy, l.proxyHi
 }
 
 // ringLegend is how many lines the ring's legend has at the most: more

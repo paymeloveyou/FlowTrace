@@ -271,6 +271,11 @@ type data struct {
 	active    []string
 	hasActive bool
 
+	// What the sidebar's foot says on every page: today's traffic and the
+	// plans, the overview's own where it is the page.
+	today  store.Totals
+	quotas []quota.Report
+
 	ov   overviewData
 	hist historyData
 	flow flowData
@@ -446,12 +451,13 @@ func (a *app) rank(by store.Dim, rng int, steps ...step) {
 // once.
 func (a *app) question() string {
 	var b strings.Builder
-	b.WriteString(a.page)
+	// The plan as well, on every page: the sidebar's foot shows it, as does
+	// the overview's card. The ranking reads the rates as it draws, and asks
+	// nothing of them.
+	fmt.Fprintf(&b, "%s|q%d", a.page, a.quotaRev)
 	switch a.page {
 	case pageOverview:
-		// The plan as well: its card is of the answer. The ranking reads the
-		// rates as it draws, and asks nothing of them.
-		fmt.Fprintf(&b, "|%d|q%d", a.period, a.quotaRev)
+		fmt.Fprintf(&b, "|%d", a.period)
 	case pageFlow:
 		fmt.Fprintf(&b, "|%d|%d", a.flowPeriod, a.form.Flow)
 	case pageRank:
@@ -582,6 +588,12 @@ func (r request) run() data {
 	d.sources = known
 	d.first, d.hasFirst, err = r.st.Span()
 	note(err)
+	if r.page != pageOverview {
+		today := midnight(r.now)
+		d.today, err = r.st.Totals(store.Filter{From: today, To: today.AddDate(0, 0, 1)})
+		note(err)
+		d.quotas = r.plans(note)
+	}
 	if r.slots {
 		d.active, d.hasActive = r.activeNodes(note), true
 	}
@@ -589,6 +601,7 @@ func (r request) run() data {
 	switch r.page {
 	case pageOverview:
 		d.ov = r.overview(note)
+		d.today, d.quotas = d.ov.today, d.ov.quotas
 	case pageHistory:
 		d.hist = r.history(note)
 	case pageFlow:
