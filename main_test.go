@@ -1037,6 +1037,18 @@ func TestFormat(t *testing.T) {
 			t.Errorf("kernelVersion(%+v) = %q, want %q", s, got, want)
 		}
 	}
+	// The foot names the kernel a client runs, but not twice.
+	for s, want := range map[collector.Status]string{
+		{Name: "Sparkle", Version: "v1.19.34"}:                                  "mihomo v1.19.34",
+		{Name: "v2rayN", Kernel: collector.KernelXray, Version: "gRPC"}:         "xray gRPC",
+		{Name: "mihomo 127.0.0.1:9090", Version: "v1.19.34"}:                    "v1.19.34",
+		{Name: "sing-box", Kernel: collector.KernelSingBox, Version: "v1.14.8"}: "v1.14.8",
+		{Name: "Clash Party", Kernel: collector.KernelMihomo}:                   "mihomo",
+	} {
+		if got := footKernel(s); got != want {
+			t.Errorf("footKernel(%+v) = %q, want %q", s, got, want)
+		}
+	}
 	from, to, hourly := spanOf(rangeLastMonth, testNow, time.Time{}, time.Time{}, time.Time{})
 	if from.Format("2006-01-02") != "2026-11-01" || to.Format("2006-01-02") != "2026-12-01" || hourly {
 		t.Errorf("last month: %s to %s", from, to)
@@ -2089,5 +2101,30 @@ func TestQuotaOfAFirstCycle(t *testing.T) {
 	tt.Frame()
 	if !hasTextContaining(tt, "还不知道套餐总量") || hasTextContaining(tt, "套餐已用") || !hasTextContaining(tt, "本机已用 ") {
 		t.Errorf("a plan without a quota: %q", tt.Texts())
+	}
+}
+
+// TestFootKernel: the sidebar's foot names the kernel beside the client,
+// and under it where a long name leaves no room, each whole and within the
+// sidebar.
+func TestFootKernel(t *testing.T) {
+	for _, name := range []string{"Sparkle", "Clash Verge Rev"} {
+		a, back := newTestApp(t)
+		back.status[0].Name, back.status[0].Kernel = name, collector.KernelMihomo
+		tt := ui.NewTester(a.view, 1060, 740)
+		a.ask(true)
+		tt.Frame()
+		tt.Frame()
+		n, ok1 := tt.Find(name)
+		k, ok2 := tt.Find("mihomo v1.19.34")
+		if !ok1 || !ok2 {
+			t.Fatalf("%s: the name or the kernel is missing: %q", name, tt.Texts())
+		}
+		right := float32(sidebarWidth - sidebarPad)
+		wrapped := k.Y >= n.Y+n.H
+		if n.X+n.W > right+0.5 || k.X+k.W > right+0.5 || (k.X < n.X+n.W && !wrapped) || wrapped != (name != "Sparkle") {
+			t.Errorf("%s: the name at %+v and the kernel at %+v", name, n, k)
+		}
+		snapshot(t, tt, "foot-"+strings.ReplaceAll(strings.ToLower(name), " ", "-"))
 	}
 }

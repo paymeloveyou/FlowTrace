@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
+	"flowtrace/internal/collector"
 	"flowtrace/internal/quota"
 	"flowtrace/internal/sysproxy"
 	"github.com/egoist/mygo/plugins/glass"
@@ -254,6 +256,16 @@ func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 // footPools is how many plans the sidebar's foot shows at the most.
 const footPools = 3
 
+// footPadX is the sidebar's foot's margin within its glass, each side, and
+// footInner how wide what it says may be.
+const (
+	footPadX  = 10
+	footInner = sidebarWidth - 2*sidebarPad - 2*footPadX
+	// footDot is how far a kernel's name stands from the foot's edge: its
+	// dot, and the gap after it.
+	footDot = 8 + 6
+)
+
 // statusFoot shows a slim status panel at the foot of the sidebar, on the
 // same liquid glass as the cards of the pages (card): the kernels connected,
 // how this computer sends its traffic to them and the connections open, the
@@ -264,7 +276,7 @@ func (a *app) statusFoot(c *ui.Context) {
 	l := lookOf(c.Theme())
 	d := &a.data
 	live := a.col.Live(a.now())
-	panel := ui.Column(c).Padding(8, 10).Gap(6).Radius(cardRadius).
+	panel := ui.Column(c).Padding(8, footPadX).Gap(6).Radius(cardRadius).
 		Material(liquidGlass{Kind: glassKindSurface, HoverGlow: true})
 	glassShadow(panel, l, glassKindSurface).Children(func() {
 		connected, open, listed := 0, 0, false
@@ -277,11 +289,23 @@ func (a *app) statusFoot(c *ui.Context) {
 			if !s.Aggregate {
 				open, listed = open+s.Open, true
 			}
-			ui.Row(c.Key(s.Key)).Gap(6).AlignItems(ui.Center).Children(func() {
-				glowDot(c, l.good)
-				ui.Text(c, s.Name).FontSize(12).FontWeight(600).SingleLine().Grow(1).Basis(0).MinWidth(0)
-				if s.Version != "" {
-					ui.Text(c, s.Version).FontSize(10.5).TextColor(l.mute).NoWrap()
+			// The kernel beside the client's name, or under it, after the
+			// dot, where the two take more room than there is; a name longer
+			// than the foot is cut.
+			kernel := footKernel(s)
+			nameW, _ := c.MeasureText(0, ui.Span{Text: s.Name, Size: 12, Weight: 600})
+			kernelW, _ := c.MeasureText(0, ui.Span{Text: kernel, Size: 10.5})
+			under := kernel != "" && footDot+nameW+6+kernelW > footInner
+			ui.Column(c.Key(s.Key)).Gap(1).Children(func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					glowDot(c, l.good)
+					ui.Text(c, s.Name).FontSize(12).FontWeight(600).SingleLine().Grow(1).Basis(0).MinWidth(0)
+					if kernel != "" && !under {
+						ui.Text(c, kernel).FontSize(10.5).TextColor(l.mute).NoWrap()
+					}
+				})
+				if under {
+					ui.Text(c, kernel).FontSize(10.5).TextColor(l.mute).SingleLine().Margin(0, 0, 0, footDot)
 				}
 			})
 		}
@@ -372,6 +396,19 @@ func (a *app) footPlan(c *ui.Context, q *quota.Report) {
 				ui.LinearGradient{Angle: 90, Oklab: true, From: hi.Mix(color, 0.4), To: color}, 2)
 		})
 	})
+}
+
+// footKernel is the kernel beside the name of a source in the sidebar's
+// foot, and its version: the client is named, the kernel it runs is not
+// otherwise. A source named after its kernel has the version alone.
+func footKernel(s collector.Status) string {
+	kernel := kernelVersion(s)
+	if s.Version != "" {
+		if name := strings.TrimSuffix(kernel, " "+s.Version); strings.HasPrefix(strings.ToLower(s.Name), strings.ToLower(name)) {
+			return s.Version
+		}
+	}
+	return kernel
 }
 
 // footRule is a hairline between the parts of the sidebar's foot.
