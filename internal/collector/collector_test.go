@@ -216,13 +216,25 @@ func TestCollectsAndSurvivesARestartOfTheKernel(t *testing.T) {
 // first byte.
 func TestKernelThatStartsLaterIsCountedInFull(t *testing.T) {
 	h := start(t)
-	time.Sleep(10 * time.Millisecond) // the first look finds nothing
+	// The first look finds nothing.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		h.c.mu.Lock()
+		scanned := h.c.scanned
+		h.c.mu.Unlock()
+		if scanned {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the collector did not look in time")
+		}
+	}
 	f := &fake{key: "late", up: 70, dn: 80, conns: []kernel.Conn{conn("a", 70, 80)}}
 	h.mu.Lock()
 	h.local["late"] = f
 	h.mu.Unlock()
 	h.c.rescan <- struct{}{}
-	f.await(t, func() bool { return f.reads > 0 })
+	// The read after the first: the first is booked by then.
+	f.await(t, func() bool { return f.reads > 1 })
 	if got := h.total(t); got.Upload != 70 || got.Download != 80 {
 		t.Fatalf("booked %+v, want 70 up 80 down", got)
 	}

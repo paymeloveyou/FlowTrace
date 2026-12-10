@@ -13,9 +13,9 @@ type fakeProcs struct {
 	products map[string]string
 }
 
-func (f fakeProcs) path(pid uint32) string       { return f.paths[pid] }
-func (f fakeProcs) parent(pid uint32) uint32     { return f.parents[pid] }
-func (f fakeProcs) product(path string) string   { return f.products[path] }
+func (f fakeProcs) path(pid uint32) string     { return f.paths[pid] }
+func (f fakeProcs) parent(pid uint32) uint32   { return f.parents[pid] }
+func (f fakeProcs) product(path string) string { return f.products[path] }
 
 func p(parts ...string) string { return filepath.Join(parts...) }
 
@@ -38,18 +38,24 @@ func TestAppName(t *testing.T) {
 			// A program in the kernel's own folder whose file names nothing,
 			// started by the client above it.
 			50: p("F:", "App", "core", "mihomo.exe"), 51: p("F:", "App", "core", "launcher.exe"), 52: p("F:", "App", "App.exe"),
+			// FlClash's file names its product as its project, "clash".
+			70: p("D:", "FlClash", "FlClashCore.exe"), 71: p("D:", "FlClash", "FlClash.exe"),
+			// A lower-case name that is not its program's stays as it is.
+			80: p("D:", "x", "mihomo.exe"), 81: p("D:", "x", "launch.exe"),
 		},
-		parents: map[uint32]uint32{10: 11, 11: 12, 20: 21, 21: 22, 30: 31, 40: 41, 50: 51, 51: 52, 60: 61},
+		parents: map[uint32]uint32{10: 11, 11: 12, 20: 21, 21: 22, 30: 31, 40: 41, 50: 51, 51: 52, 60: 61, 70: 71, 80: 81},
 		products: map[string]string{
-			p(party, "Clash Party.exe"):                         "Clash Party",
-			p(win, "svchost.exe"):                               "Microsoft® Windows® Operating System",
-			p(verge, "clash-verge-service.exe"):                 "Clash Verge Service",
-			p(v2rayn, "v2rayN.exe"):                             "v2rayN",
+			p(party, "Clash Party.exe"):                             "Clash Party",
+			p(win, "svchost.exe"):                                   "Microsoft® Windows® Operating System",
+			p(verge, "clash-verge-service.exe"):                     "Clash Verge Service",
+			p(v2rayn, "v2rayN.exe"):                                 "v2rayN",
 			p("C:", "Program Files", "PowerShell", "7", "pwsh.exe"): "PowerShell",
-			p("F:", "App", "App.exe"):                           "  App  ",
+			p("F:", "App", "App.exe"):                               "  App  ",
+			p("D:", "FlClash", "FlClash.exe"):                       "clash",
+			p("D:", "x", "launch.exe"):                              "nekobox",
 		},
 	}
-	for pid, want := range map[uint32]string{10: "Clash Party", 20: "", 30: "v2rayN", 40: "", 50: "App", 60: "", 0: ""} {
+	for pid, want := range map[uint32]string{10: "Clash Party", 20: "", 30: "v2rayN", 40: "", 50: "App", 60: "", 70: "FlClash", 80: "nekobox", 0: ""} {
 		if got := appName(procs, pid); got != want {
 			t.Errorf("appName(%d) = %q, want %q", pid, got, want)
 		}

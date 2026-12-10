@@ -307,6 +307,10 @@ var configFiles = []struct{ env, rel string }{
 	{"", "data/sing-box/config.json"},
 	{"APPDATA", "karing/karing/service_core.json"},
 	{"APPDATA", "Hiddify/hiddify/data/current-config.json"},
+	// FlClash's settings hold what it last set, and the config its kernel
+	// was started with only what it was started with.
+	{"APPDATA", "com.follow/clash/shared_preferences.json"},
+	{"APPDATA", "com.follow/clash/config.yaml"},
 }
 
 // configSecret is the secret written for a port of a process in the config
@@ -358,6 +362,9 @@ func readController(path string) (addr, secret string) {
 
 // parseController is readController of what a file holds.
 func parseController(path string, b []byte) (addr, secret string) {
+	if strings.EqualFold(filepath.Base(path), "shared_preferences.json") {
+		return flclashController(b)
+	}
 	if strings.EqualFold(filepath.Ext(path), ".json") {
 		var c struct {
 			Experimental struct {
@@ -389,6 +396,44 @@ func parseController(path string, b []byte) (addr, secret string) {
 			secret = value
 		}
 	}
+	return addr, secret
+}
+
+// flclashController is the API's address and secret in FlClash's settings:
+// a JSON string under "flutter.config", in which they are the
+// "external-controller" and "secret" of the config it gives its kernel.
+func flclashController(b []byte) (addr, secret string) {
+	var prefs struct {
+		Config string `json:"flutter.config"`
+	}
+	var config any
+	if json.Unmarshal(b, &prefs) != nil || json.Unmarshal([]byte(prefs.Config), &config) != nil {
+		return "", ""
+	}
+	var walk func(v any) bool
+	walk = func(v any) bool {
+		switch v := v.(type) {
+		case map[string]any:
+			if a, ok := v["external-controller"].(string); ok {
+				addr = a
+				secret, _ = v["secret"].(string)
+				return true
+			}
+			for _, e := range v {
+				if walk(e) {
+					return true
+				}
+			}
+		case []any:
+			for _, e := range v {
+				if walk(e) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	walk(config)
 	return addr, secret
 }
 

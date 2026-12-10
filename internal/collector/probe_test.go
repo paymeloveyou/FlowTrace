@@ -189,6 +189,11 @@ func TestParseController(t *testing.T) {
 		{"config.yaml", "mixed-port: 7890\r\nexternal-controller: 127.0.0.1:9090 # api\r\nsecret: \"s e\"\r\nproxies:\r\n  - name: a\r\n    secret: nope\r\n", "127.0.0.1:9090", "s e"},
 		{"config.yaml", "external-controller: ':9097'\nsecret: plain # comment\n", ":9097", "plain"},
 		{"config.json", `not json`, "", ""},
+		{`C:\Users\a\AppData\Roaming\com.follow\clash\shared_preferences.json`,
+			`{"flutter.version":1,"flutter.config":"{\"appSetting\":{},\"patchClashConfig\":{\"mixed-port\":7890,\"external-controller\":\"127.0.0.1:9090\",\"secret\":\"k3y\"}}"}`,
+			"127.0.0.1:9090", "k3y"},
+		{"shared_preferences.json", `{"flutter.config":"{\"patchClashConfig\":{\"external-controller\":\"\",\"secret\":\"k3y\"}}"}`, "", "k3y"},
+		{"shared_preferences.json", `{"flutter.version":1}`, "", ""},
 	} {
 		addr, secret := parseController(tc.path, []byte(tc.body))
 		if addr != tc.addr || secret != tc.secret {

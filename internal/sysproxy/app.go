@@ -44,10 +44,22 @@ func appName(procs appProc, pid uint32) string {
 		}
 		name := strings.TrimSpace(procs.product(path))
 		if name != "" && !strings.Contains(strings.ToLower(name), "service") {
-			return name
+			return displayName(name, path)
 		}
 	}
 	return ""
+}
+
+// displayName is what an application is called, by the product its file
+// names and the program's file. Some name the product as their project is
+// named, in lower case and as part of the program's name (FlClash.exe's
+// "clash", Hiddify.exe's "hiddify"): the program's name says it better.
+func displayName(product, path string) string {
+	exe := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	if product == strings.ToLower(product) && strings.Contains(strings.ToLower(exe), product) {
+		return exe
+	}
+	return product
 }
 
 // within reports whether a path is in a folder or one under it, as Windows
