@@ -373,6 +373,22 @@ func (a *app) quotaSettings(c *ui.Context) {
 			for _, line := range found {
 				note(c, line)
 			}
+			// The subscriptions of the clients that run and keep no plan of
+			// theirs, as v2rayN, to ask with a click: their addresses are not
+			// shown, and kept only once one is chosen.
+			if plan.SubURL == "" {
+				for i, l := range unusedLinks(a.data.links, cfg) {
+					if i == maxLinks {
+						break
+					}
+					ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+						note(c, linkLabel(l)).Grow(1).Basis(0).MinWidth(0)
+						if button(c.Key(fmt.Sprintf("quota-link-%d", i)), "用它同步", nil, rowHeight).Disabled(a.quotaSyncing).Clicked() {
+							a.useLink(l)
+						}
+					})
+				}
+			}
 		})
 
 		ui.Column(c).Gap(gapItem).Children(func() {

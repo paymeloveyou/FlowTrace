@@ -187,6 +187,9 @@ type app struct {
 	quotaTotalGB  string
 	quotaResetDay string
 	quotaSubURL   string
+	// links reads the subscriptions of the clients that keep no plan of
+	// theirs (quota.DiscoverClientLinks): none are when it is nil.
+	links         *clientLinks
 	quotaRulePat  string
 	quotaRuleMult string
 	quotaSyncing  bool   // the subscription is being asked
@@ -299,6 +302,7 @@ type data struct {
 	// Settings.
 	manual []collector.Manual
 	subs   []kernel.SubscriptionInfo // the quotas the kernels' proxy providers report
+	links  []quota.ClientLink        // the subscriptions of the clients that keep no plan
 	dbSize int64
 	err    string
 }
@@ -542,6 +546,7 @@ type request struct {
 	lines   []string     // rows to read the lines of, besides the first
 	quota   quota.Config // the plan, as it was when the question was asked
 	slots   bool         // read the proxy nodes that carry most as well
+	links   *clientLinks
 }
 
 func (a *app) request() request {
@@ -554,6 +559,7 @@ func (a *app) request() request {
 		rng: a.rangeIndex(), from: a.customFrom, to: a.customTo,
 		source: a.source, by: a.by(), steps: append([]step(nil), a.steps...),
 		path: a.path, sources: a.data.sources, pair: a.form.pair(), quota: a.quotaCfg,
+		links: a.links,
 	}
 	if a.inViewKey == r.key {
 		r.lines = append([]string(nil), a.inView...)
@@ -612,6 +618,7 @@ func (r request) run() data {
 	case pageSettings:
 		d.manual = r.col.Manual()
 		d.subs = r.col.Subscriptions()
+		d.links = r.links.get(r.now)
 		if fi, err := os.Stat(r.path); err == nil {
 			d.dbSize = fi.Size()
 		}

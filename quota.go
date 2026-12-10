@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"flowtrace/internal/kernel"
@@ -1015,4 +1016,66 @@ func calibrationNote(plan quota.Pool, reported bool, now time.Time) string {
 		return s + "（一次性套餐，一直有效）"
 	}
 	return s + "（跨过下个重置日自动清零）"
+}
+
+// linksEvery is how often the subscriptions of the clients that keep no
+// plan are read anew: the settings page asks for them each time it is read.
+const linksEvery = 30 * time.Second
+
+// clientLinks is the subscriptions of the clients that keep no plan of
+// theirs, as read lately. It may be asked from several goroutines.
+type clientLinks struct {
+	read  func() []quota.ClientLink
+	mu    sync.Mutex
+	at    time.Time
+	links []quota.ClientLink
+}
+
+// get is the subscriptions, read anew when they were read longer than
+// linksEvery before now. A nil clientLinks has none.
+func (l *clientLinks) get(now time.Time) []quota.ClientLink {
+	if l == nil || l.read == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.at.IsZero() || now.Sub(l.at) >= linksEvery || now.Before(l.at) {
+		l.links, l.at = l.read(), now
+	}
+	return l.links
+}
+
+// maxLinks is how many subscriptions of the clients are offered at the most.
+const maxLinks = 3
+
+// unusedLinks is the subscriptions of the clients that no plan asks yet.
+func unusedLinks(links []quota.ClientLink, cfg quota.Config) []quota.ClientLink {
+	used := map[string]bool{cfg.SubURL: true}
+	for _, p := range cfg.Pools {
+		used[p.SubURL] = true
+	}
+	var out []quota.ClientLink
+	for _, l := range links {
+		if !used[l.URL] {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// useLink asks the subscription a client holds what is left of the plan
+// chosen, as though its address were typed in: it is kept with the plan
+// once the user chose it so.
+func (a *app) useLink(l quota.ClientLink) {
+	a.quotaSubURL = l.URL
+	a.syncQuota()
+}
+
+// linkLabel is how a subscription a client holds is told, without its
+// address.
+func linkLabel(l quota.ClientLink) string {
+	if l.Name == "" {
+		return "在 " + l.Client + " 里找到一个订阅"
+	}
+	return "在 " + l.Client + " 里找到订阅「" + l.Name + "」"
 }

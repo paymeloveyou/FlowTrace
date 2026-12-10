@@ -2053,6 +2053,33 @@ func TestQuota(t *testing.T) {
 		t.Errorf("the subscription removed: %+v", cfg)
 	}
 	absent("the subscription removed", "订阅报告：")
+
+	// A client that runs holds the subscription, and keeps nothing of its
+	// plan: it is offered, without its address, and asked with a click.
+	reads := 0
+	a.links = &clientLinks{read: func() []quota.ClientLink {
+		reads++
+		return []quota.ClientLink{{Client: "v2rayN", Name: "import_sub", URL: address}, {Client: "Throne", URL: "https://t.example.com/sub?token=s3cr3t-2"}}
+	}}
+	page(pageOverview)
+	page(pageSettings)
+	present("a client's subscriptions", "在 v2rayN 里找到订阅「import_sub」", "在 Throne 里找到一个订阅", "用它同步")
+	for _, s := range tt.Texts() {
+		if strings.Contains(s, "s3cr3t") {
+			t.Errorf("a client's subscription shows its token: %q", s)
+		}
+	}
+	snapshot(t, tt, "settings-quota-client-links")
+	n := len(asked)
+	click("用它同步")
+	if cfg := keptQuota(t, a); len(asked) != n+1 || asked[n] != address || cfg.SubURL != address || cfg.CachedSub != answer {
+		t.Fatalf("a client's subscription used: asked %q, kept %+v", asked, cfg)
+	}
+	present("a client's subscription used", "订阅报告：已用 80.0 GB / 100 GB，2027/3/1 到期（订阅链接同步于 12/7 15:30）")
+	absent("a client's subscription used", "在 v2rayN 里找到订阅「import_sub」", "在 Throne 里找到一个订阅")
+	if reads != 1 {
+		t.Errorf("the clients were read %d times in a moment", reads)
+	}
 }
 
 // TestQuotaOfAFirstCycle is the plan on a computer whose records began in

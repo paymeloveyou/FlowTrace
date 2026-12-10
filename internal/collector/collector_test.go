@@ -467,6 +467,7 @@ func TestOpenLocal(t *testing.T) {
 		`verge-mihomo`:                   {`pipe:verge-mihomo`, "verge-mihomo", KernelMihomo},
 		`sing-box:pipe:Hiddify\sing-box`: {`pipe:Hiddify\sing-box`, "Hiddify", KernelSingBox},
 		`sing-box:tcp:127.0.0.1:9090`:    {"singbox:127.0.0.1:9090", "127.0.0.1:9090", KernelSingBox},
+		`mihomo:tcp:127.0.0.1:9097`:      {"tcp:127.0.0.1:9097", "127.0.0.1:9097", KernelMihomo},
 		`v2ray:tcp:127.0.0.1:10085`:      {"v2ray:127.0.0.1:10085", "127.0.0.1:10085", KernelV2Ray},
 	} {
 		src := OpenLocal(id)
@@ -477,20 +478,17 @@ func TestOpenLocal(t *testing.T) {
 	}
 }
 
-// What the kernels' packages find is listed for OpenLocal, a pipe both
-// take for theirs once, as sing-box's.
+// What the prober found is listed as it is, and the APIs package v2ray
+// found after it.
 func TestListLocal(t *testing.T) {
 	got := listLocal(
-		[]string{`Sparkle\mihomo`, "clash-sing-box", "verge-mihomo"},
-		[]string{`pipe:Hiddify\sing-box`, "pipe:clash-sing-box", "tcp:127.0.0.1:9090"},
-		[]string{"tcp:127.0.0.1:10085", "tcp:127.0.0.1:9090"})
-	want := []string{`mihomo:Sparkle\mihomo`, "mihomo:verge-mihomo",
-		`sing-box:pipe:Hiddify\sing-box`, "sing-box:pipe:clash-sing-box", "sing-box:tcp:127.0.0.1:9090",
-		"v2ray:tcp:127.0.0.1:10085", "v2ray:tcp:127.0.0.1:9090"}
+		[]string{`mihomo:Sparkle\mihomo`, "sing-box:tcp:127.0.0.1:9090"},
+		[]string{"tcp:127.0.0.1:10085"})
+	want := []string{`mihomo:Sparkle\mihomo`, "sing-box:tcp:127.0.0.1:9090", "v2ray:tcp:127.0.0.1:10085"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("listed %q, want %q", got, want)
 	}
-	if got := listLocal(nil, nil, nil); len(got) != 0 {
+	if got := listLocal(nil, nil); len(got) != 0 {
 		t.Errorf("listed %q of nothing", got)
 	}
 }

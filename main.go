@@ -133,6 +133,7 @@ func main() {
 
 	s := &shell{st: st, col: col, own: own}
 	s.app = newApp(st, col, path)
+	s.app.links = &clientLinks{read: quota.DiscoverClientLinks}
 	s.app.update = func(fn func()) {
 		mygo.RunOnMain(func() {
 			fn()

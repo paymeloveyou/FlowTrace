@@ -27,15 +27,36 @@ import (
 // larger one is none of the files looked for, and is left alone.
 const clientFileMost = 2 << 20
 
-// clientFile is where a client keeps its profiles, under the directory of
-// the user's settings: paths, with slashes, of which each that is there is
-// read, the first going before the others. flclash is whether it is
-// FlClash's file, which is JSON; the others are YAML. formerly is what the
-// client was called before, under which what it said may have been kept.
+// The folders a client's file is looked for under.
+const (
+	// inConfig is the directory of the user's settings (os.UserConfigDir).
+	inConfig = iota
+	// inLocal is the directory of what is the user's on this computer
+	// alone: %LOCALAPPDATA% on Windows (os.UserCacheDir).
+	inLocal
+	// inProgram is the folder a running copy of the client's program is in,
+	// and the one above it: a portable client keeps its data beside itself.
+	inProgram
+)
+
+// clientPath is a place a client keeps its profiles in: a folder of the
+// above, a path with slashes under it, and what reads the file there into
+// the profiles in use that say something of a plan.
+type clientPath struct {
+	in   int
+	path string
+	read func(path string) []clientProfile
+}
+
+// clientFile is a client whose profiles are read: where it keeps them, of
+// which each place that is there is read, the first going before the
+// others; what the names of its programs hold, in lowercase letters and
+// digits alone, to tell it runs; and what it was called before, under which
+// what it said may have been kept.
 type clientFile struct {
 	client   string
-	paths    []string
-	flclash  bool
+	paths    []clientPath
+	programs []string
 	formerly []string
 }
 
@@ -43,11 +64,40 @@ type clientFile struct {
 // subscriptions are listed in. Where a client keeps its files elsewhere on
 // Windows than on other systems, both places are looked in.
 var clientFiles = []clientFile{
-	{client: "Sparkle", paths: []string{"sparkle/profile.yaml"}},
-	{client: "Clash Party", paths: []string{"mihomo-party/profile.yaml"}, formerly: []string{"Mihomo Party"}},
-	{client: "Clash Verge Rev", paths: []string{"io.github.clash-verge-rev.clash-verge-rev/profiles.yaml"}},
-	{client: "Clash Nyanpasu", paths: []string{"clash-nyanpasu/profiles.yaml", "Clash Nyanpasu/config/profiles.yaml", "Clash Nyanpasu/profiles.yaml"}},
-	{client: "FlClash", paths: []string{"com.follow.clash/config.json", "com.follow/clash/config.json"}, flclash: true},
+	{client: "Sparkle", programs: []string{"sparkle"},
+		paths: []clientPath{{inConfig, "sparkle/profile.yaml", yamlFile}}},
+	{client: "Clash Party", programs: []string{"clashparty", "mihomoparty"}, formerly: []string{"Mihomo Party"},
+		paths: []clientPath{{inConfig, "mihomo-party/profile.yaml", yamlFile}}},
+	{client: "Clash Verge Rev", programs: []string{"clashverge", "vergemihomo"},
+		paths: []clientPath{{inConfig, "io.github.clash-verge-rev.clash-verge-rev/profiles.yaml", yamlFile}}},
+	{client: "Clash Nyanpasu", programs: []string{"nyanpasu"}, paths: []clientPath{
+		{inConfig, "clash-nyanpasu/profiles.yaml", yamlFile},
+		{inConfig, "Clash Nyanpasu/config/profiles.yaml", yamlFile},
+		{inConfig, "Clash Nyanpasu/profiles.yaml", yamlFile},
+		{inProgram, ".config/clash-nyanpasu/profiles.yaml", yamlFile},
+	}},
+	{client: "FlClash", programs: []string{"flclash"}, paths: []clientPath{
+		{inConfig, "com.follow/clash/database.sqlite", flclashDatabase},
+		{inConfig, "com.follow.clash/database.sqlite", flclashDatabase},
+		{inConfig, "com.follow.clash/config.json", flclashFile},
+		{inConfig, "com.follow/clash/config.json", flclashFile},
+	}},
+	{client: "GUI.for.Clash", programs: []string{"guiforclash"}, paths: []clientPath{
+		{inLocal, "GUI.for.Clash/subscribes.yaml", guiSubscribes},
+		{inProgram, "data/subscribes.yaml", guiSubscribes},
+		{inProgram, "subscribes.yaml", guiSubscribes},
+	}},
+	{client: "GUI.for.SingBox", programs: []string{"guiforsingbox"}, paths: []clientPath{
+		{inLocal, "GUI.for.SingBox/subscribes.yaml", guiSubscribes},
+		{inProgram, "data/subscribes.yaml", guiSubscribes},
+		{inProgram, "subscribes.yaml", guiSubscribes},
+	}},
+	{client: "Hiddify", programs: []string{"hiddify"}, paths: []clientPath{
+		{inConfig, "Hiddify/hiddify/db.sqlite", hiddifyDatabase},
+		{inProgram, "hiddify_portable_data/db.sqlite", hiddifyDatabase},
+	}},
+	{client: "Karing", programs: []string{"karing"},
+		paths: []clientPath{{inConfig, "karing/karing/karing_subscribe.json", karingFile}}},
 }
 
 // clientJoin stands between a client's name and its profile's in what a
@@ -71,37 +121,48 @@ func ClientSource(source string) bool {
 	return false
 }
 
+// clientPlaces is where the clients' files are looked for: the folders of
+// the user's, and the folders the programs of the clients that run are in,
+// by the index of each client in clientFiles. running is whether any client
+// runs: then only those that run are read, as the plan of a client the user
+// left is not the one in use.
+type clientPlaces struct {
+	config, local string
+	programs      map[int][]string
+	running       bool
+}
+
 // DiscoverClientSubs lists what the clients on this computer last heard of
 // the plans of the subscriptions they use, each called by its client and
-// its profile: "Sparkle · 机场". It reads the clients' files, and changes
-// nothing.
+// its profile: "Sparkle · 机场". Of the clients that run, only those are;
+// with none running, every client whose files are there. It reads the
+// clients' files, and changes nothing.
 func DiscoverClientSubs() []kernel.SubscriptionInfo {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return nil
-	}
-	return discoverClientSubsIn(dir)
+	places := runningClients()
+	places.config, _ = os.UserConfigDir()
+	places.local, _ = os.UserCacheDir()
+	return discoverClientSubs(places)
 }
 
 // discoverClientSubsIn is DiscoverClientSubs for the clients whose files
-// are under configDir.
+// are under configDir, as though none ran.
 func discoverClientSubsIn(configDir string) []kernel.SubscriptionInfo {
 	if configDir == "" {
 		return nil
 	}
+	return discoverClientSubs(clientPlaces{config: configDir, local: configDir})
+}
+
+// discoverClientSubs is DiscoverClientSubs of the places given.
+func discoverClientSubs(places clientPlaces) []kernel.SubscriptionInfo {
 	var out []kernel.SubscriptionInfo
 	listed := map[string]bool{}
-	for _, f := range clientFiles {
-		for _, path := range f.paths {
-			raw, ok := readClientFile(filepath.Join(configDir, filepath.FromSlash(path)))
-			if !ok {
-				continue
-			}
-			current, profiles := yamlProfiles(raw)
-			if f.flclash {
-				current, profiles = flclashProfiles(raw)
-			}
-			for _, p := range activeProfiles(current, profiles) {
+	for i, f := range clientFiles {
+		if _, runs := places.programs[i]; places.running && !runs {
+			continue
+		}
+		for _, path := range places.paths(i, f) {
+			for _, p := range path.read(path.path) {
 				name := f.client
 				if profile := profileName(p.name); profile != "" {
 					name += clientJoin + profile
@@ -115,6 +176,73 @@ func discoverClientSubsIn(configDir string) []kernel.SubscriptionInfo {
 		}
 	}
 	return out
+}
+
+// paths is where the files of a client are, full paths each with what reads
+// it, in the order they go in.
+func (places clientPlaces) paths(i int, f clientFile) []clientPath {
+	var out []clientPath
+	for _, p := range f.paths {
+		var dirs []string
+		switch p.in {
+		case inConfig:
+			dirs = []string{places.config}
+		case inLocal:
+			dirs = []string{places.local}
+		case inProgram:
+			dirs = places.programs[i]
+		}
+		for _, dir := range dirs {
+			if dir != "" {
+				out = append(out, clientPath{p.in, filepath.Join(dir, filepath.FromSlash(p.path)), p.read})
+			}
+		}
+	}
+	return out
+}
+
+// programKey is the name of a program as clientFile.programs are written:
+// its lowercase letters and digits alone.
+func programKey(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// clientOfProgram is the index in clientFiles of the client a program is
+// one of, by its name: -1 for none.
+func clientOfProgram(name string) int {
+	key := programKey(name)
+	for i, f := range clientFiles {
+		for _, p := range f.programs {
+			if strings.Contains(key, p) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// yamlFile reads the profile.yaml or profiles.yaml of a client of mihomo.
+func yamlFile(path string) []clientProfile {
+	raw, ok := readClientFile(path)
+	if !ok {
+		return nil
+	}
+	return activeProfiles(yamlProfiles(raw))
+}
+
+// flclashFile reads the config.json FlClash kept its profiles in before.
+func flclashFile(path string) []clientProfile {
+	raw, ok := readClientFile(path)
+	if !ok {
+		return nil
+	}
+	return activeProfiles(flclashProfiles(raw))
 }
 
 // readClientFile reads a client's file, opened to be read alone. ok is
@@ -502,7 +630,9 @@ const yamlFlowMost = 64
 // yamlProfiles reads a client's profile.yaml or profiles.yaml: the
 // profiles in use, as the key current names them, one or a list, and every
 // entry of items with what its subscription said of its plan, under its key
-// extra. A profile's address, under its key url, is of no key read here.
+// extra, or under a key subscription deeper in it, as Clash Nyanpasu writes
+// it now (config: source: subscription:). A profile's address, under its
+// key url, is of no key read here.
 func yamlProfiles(raw []byte) (current []string, profiles []clientProfile) {
 	lines := strings.Split(strings.TrimPrefix(string(raw), utf8BOM), "\n")
 	const (
@@ -516,12 +646,15 @@ func yamlProfiles(raw []byte) (current []string, profiles []clientProfile) {
 	// column extraKey, while inExtra. A column not yet seen is -1.
 	itemsDash, itemKey, extraKey := -1, -1, -1
 	inExtra := false
+	// The key subscription, deeper in an entry, stands in column subAt, and
+	// the keys of its mapping in column subKey; subAt is -1 outside it.
+	subAt, subKey := -1, -1
 	var item *clientProfile
 	done := func() {
 		if item != nil {
 			profiles = append(profiles, *item)
 		}
-		item, inExtra = nil, false
+		item, inExtra, subAt = nil, false, -1
 	}
 	// flow is the members of the flow collection a value starts, followed
 	// over the lines after line i where it does not end on its own; i is
@@ -543,7 +676,7 @@ func yamlProfiles(raw []byte) (current []string, profiles []clientProfile) {
 	}
 	// entry reads a key of an entry of items.
 	entry := func(key, value string, i *int) {
-		inExtra = false
+		inExtra, subAt = false, -1
 		switch key {
 		case "id":
 			item.id = yamlScalar(value)
@@ -658,6 +791,29 @@ func yamlProfiles(raw []byte) (current []string, profiles []clientProfile) {
 				}
 				if l.indent == extraKey && l.keyed {
 					item.usage(l.key, yamlScalar(l.value))
+				}
+			case l.indent > itemKey:
+				switch {
+				case subAt >= 0 && l.indent > subAt:
+					if subKey < 0 {
+						subKey = l.indent
+					}
+					if l.indent == subKey && l.keyed {
+						item.usage(l.key, yamlScalar(l.value))
+					}
+				case l.keyed && l.key == "subscription":
+					subAt, subKey = -1, -1
+					if l.value == "" {
+						subAt = l.indent
+						break
+					}
+					for _, member := range flow(l.value, &i) {
+						if k, v, ok := yamlKeyValue(member); ok {
+							item.usage(k, yamlScalar(v))
+						}
+					}
+				default:
+					subAt = -1
 				}
 			}
 		}

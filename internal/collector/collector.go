@@ -107,25 +107,20 @@ func DiscoverLocal() []string {
 }
 
 // discoverLocal is DiscoverLocal with what is known of the system proxy,
-// in a snapshot of the system's processes and their ports. The kernels are
-// found by their names; the program the system proxy points to is asked as
-// well when it is named after none of them, as a kernel someone renamed.
+// in a snapshot of the system's processes and their ports. A mihomo and a
+// sing-box are found by what they answer (prober); a v2ray and an Xray,
+// whose API is gRPC, by their names, and the program the system proxy
+// points to is asked as one as well when it is named after no other kernel.
 func discoverLocal(snap *sysproxy.Snapshot, proxy sysproxy.State) []string {
-	singboxes, v2rays := singbox.DiscoverFrom(snap), v2ray.DiscoverFrom(snap)
+	v2rays := v2ray.DiscoverFrom(snap)
 	if proxy.ProxyEnabled && proxy.OwnerPID != 0 {
-		owner := map[uint32]bool{proxy.OwnerPID: true}
-		// A program named after a kernel is asked as that kernel alone: the
-		// ports of a mihomo are not asked, minute after minute, whether they
-		// are a sing-box's or an Xray's.
-		is := processKernel(proxy.OwnerProcess)
-		if is == "" || is == KernelSingBox {
-			singboxes = append(singboxes, singbox.DiscoverPIDsFrom(snap, owner)...)
-		}
-		if is == "" || is == KernelV2Ray {
-			v2rays = append(v2rays, v2ray.DiscoverPIDsFrom(snap, owner)...)
+		// The ports of a program named after a mihomo or a sing-box are not
+		// asked, minute after minute, whether they are an Xray's.
+		if is := processKernel(proxy.OwnerProcess); is == "" || is == KernelV2Ray {
+			v2rays = append(v2rays, v2ray.DiscoverPIDsFrom(snap, map[uint32]bool{proxy.OwnerPID: true})...)
 		}
 	}
-	return listLocal(mihomo.Discover(), singboxes, v2rays)
+	return listLocal(local.find(context.Background(), snap, proxy), v2rays)
 }
 
 // processKernel is the kernel a program is by its name, and none when it
@@ -151,22 +146,10 @@ func processKernel(exe string) string {
 	return ""
 }
 
-// listLocal names what the kernels' packages found for OpenLocal.
-func listLocal(pipes, singboxes, v2rays []string) []string {
-	var found []string
-	theirs := map[string]bool{}
-	for _, desc := range singboxes {
-		theirs[desc] = true
-	}
-	for _, pipe := range pipes {
-		// A pipe named after both kernels (clash-sing-box) is sing-box's.
-		if !theirs["pipe:"+pipe] {
-			found = append(found, KernelMihomo+":"+pipe)
-		}
-	}
-	for _, desc := range singboxes {
-		found = append(found, KernelSingBox+":"+desc)
-	}
+// listLocal adds to the controllers the prober found, named for OpenLocal
+// already, the APIs package v2ray found.
+func listLocal(found, v2rays []string) []string {
+	found = slices.Clone(found)
 	for _, desc := range v2rays {
 		found = append(found, KernelV2Ray+":"+desc)
 	}
@@ -174,9 +157,13 @@ func listLocal(pipes, singboxes, v2rays []string) []string {
 }
 
 // OpenLocal opens a controller DiscoverLocal listed. A name without a
-// kernel is a pipe of mihomo's.
+// kernel is a pipe of mihomo's. A controller at a port is given the secret
+// it was found to take.
 func OpenLocal(id string) kernel.Source {
 	if desc, ok := strings.CutPrefix(id, KernelSingBox+":"); ok {
+		if addr, tcp := strings.CutPrefix(desc, "tcp:"); tcp {
+			return singbox.NewTCP(addr, local.secret(id))
+		}
 		if c := singbox.NewLocal(desc); c != nil {
 			return c
 		}
@@ -188,7 +175,11 @@ func OpenLocal(id string) kernel.Source {
 		}
 		return nil
 	}
-	if c := mihomo.NewLocal(strings.TrimPrefix(id, KernelMihomo+":")); c != nil {
+	desc := strings.TrimPrefix(id, KernelMihomo+":")
+	if addr, tcp := strings.CutPrefix(desc, "tcp:"); tcp {
+		return mihomo.NewTCP(addr, local.secret(KernelMihomo+":"+desc))
+	}
+	if c := mihomo.NewLocal(desc); c != nil {
 		return c
 	}
 	return nil

@@ -41,6 +41,15 @@ func PipeServer(path string) uint32 {
 	return pid
 }
 
+// ProcessPath is the full path of a process's program: "" for one that
+// does not run, or that this user may not ask about.
+func ProcessPath(pid uint32) string {
+	if pid == 0 {
+		return ""
+	}
+	return winProcs{}.path(pid)
+}
+
 // winProcs is appProc of the processes that run now.
 type winProcs struct {
 	parents map[uint32]uint32
