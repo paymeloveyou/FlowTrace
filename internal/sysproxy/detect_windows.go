@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"slices"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -127,18 +128,125 @@ func readListeners(v6 bool) []listener {
 }
 
 // readProcesses is the name of the program each process that runs runs,
-// as mihomo.exe, by the process's ID.
+// as mihomo.exe, by the process's ID: of each process this user may ask the
+// least about, which a client's that runs as administrator grants too.
+// The processes are walked one by one, not listed whole by the system as
+// it lists their threads too, which takes it a hundred times as long. The
+// walk meets those that ended too, while another program holds them open:
+// they are left out.
 func readProcesses() map[uint32]string {
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
+	if ntGetNextProcess.Find() != nil {
 		return nil
 	}
-	defer windows.CloseHandle(snap)
-	var e windows.ProcessEntry32
-	e.Size = uint32(unsafe.Sizeof(e))
 	procs := make(map[uint32]string, 256)
-	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		procs[e.ProcessID] = windows.UTF16ToString(e.ExeFile[:])
+	var h windows.Handle
+	for {
+		var next windows.Handle
+		ret, _, _ := ntGetNextProcess.Call(uintptr(h), windows.PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, uintptr(unsafe.Pointer(&next)))
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		if ret != 0 {
+			return procs
+		}
+		h = next
+		if !running(h) {
+			continue
+		}
+		if pid, err := windows.GetProcessId(h); err == nil {
+			if name := imageName(pid); name != "" {
+				procs[pid] = name
+			}
+		}
 	}
-	return procs
+}
+
+// running reports whether a process opened has not ended.
+func running(h windows.Handle) bool {
+	var code uint32
+	return windows.GetExitCodeProcess(h, &code) == nil && code == stillActive
+}
+
+// stillActive is the exit code of a process that has not ended.
+const stillActive = 259
+
+var ntGetNextProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtGetNextProcess")
+
+// systemProcessIDInformation is what the system is asked the program of
+// one process by: its path as the kernel writes it, \Device\...\mihomo.exe.
+const systemProcessIDInformation = 88
+
+// processName is the name of the program a process runs, as mihomo.exe:
+// "" for one that does not run. The system tells it of any process, whoever
+// it runs as, and of one that ended while another program holds it open
+// too: such a one is asked whether it ended, when this user may ask.
+func processName(pid uint32) string {
+	name := imageName(pid)
+	if name == "" {
+		return ""
+	}
+	if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid); err == nil {
+		defer windows.CloseHandle(h)
+		if !running(h) {
+			return ""
+		}
+	}
+	return name
+}
+
+// imageName is the name of the program of a process, as mihomo.exe: "" for
+// one that is no more. One that ended is not told from one that runs.
+func imageName(pid uint32) string {
+	if pid == 0 {
+		return ""
+	}
+	buf := make([]uint16, 512)
+	for {
+		info := struct {
+			pid  uintptr
+			name windows.NTUnicodeString
+		}{pid: uintptr(pid)}
+		info.name.MaximumLength = uint16(len(buf) * 2)
+		info.name.Buffer = &buf[0]
+		err := windows.NtQuerySystemInformation(systemProcessIDInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil)
+		if err == windows.STATUS_INFO_LENGTH_MISMATCH && len(buf) < 1<<15-1 {
+			buf = make([]uint16, 1<<15-1)
+			continue
+		}
+		if err != nil {
+			return ""
+		}
+		path := windows.UTF16ToString(buf[:info.name.Length/2])
+		return path[strings.LastIndexByte(path, '\\')+1:]
+	}
+}
+
+// upAdapters is the names of the network adapters that are up, but the
+// loopback, as net.Interfaces names them. Their addresses are not read,
+// which takes the system twice as long as the rest.
+func upAdapters() []string {
+	const skip = windows.GAA_FLAG_SKIP_UNICAST | windows.GAA_FLAG_SKIP_ANYCAST |
+		windows.GAA_FLAG_SKIP_MULTICAST | windows.GAA_FLAG_SKIP_DNS_SERVER
+	// The list is asked for into a buffer the size the system says it
+	// takes; it may grow in between.
+	size := uint32(15 << 10)
+	for range 4 {
+		buf := make([]byte, size)
+		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, skip, 0, first, &size)
+		if err == windows.ERROR_BUFFER_OVERFLOW {
+			continue
+		}
+		if err != nil {
+			return nil
+		}
+		var names []string
+		for a := first; a != nil; a = a.Next {
+			if a.OperStatus == windows.IfOperStatusUp && a.IfType != windows.IF_TYPE_SOFTWARE_LOOPBACK {
+				names = append(names, windows.UTF16PtrToString(a.FriendlyName))
+			}
+		}
+		return names
+	}
+	return nil
 }

@@ -19,7 +19,7 @@ func AppName(pid uint32) string {
 	if pid == 0 {
 		return ""
 	}
-	return appName(newWinProcs(), pid)
+	return appName(winProcs{}, pid)
 }
 
 // PipeServer is the process that serves a named pipe, \\.\pipe\name: 0 when
@@ -50,25 +50,9 @@ func ProcessPath(pid uint32) string {
 	return winProcs{}.path(pid)
 }
 
-// winProcs is appProc of the processes that run now.
-type winProcs struct {
-	parents map[uint32]uint32
-}
-
-func newWinProcs() winProcs {
-	parents := map[uint32]uint32{}
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return winProcs{parents}
-	}
-	defer windows.CloseHandle(snap)
-	var e windows.ProcessEntry32
-	e.Size = uint32(unsafe.Sizeof(e))
-	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		parents[e.ProcessID] = e.ParentProcessID
-	}
-	return winProcs{parents}
-}
+// winProcs is appProc of the processes that run now, each asked about
+// alone.
+type winProcs struct{}
 
 // path is the full path of a process's program. Only the least of access is
 // asked for, which a client that runs as administrator grants too.
@@ -89,8 +73,8 @@ func (winProcs) path(pid uint32) string {
 // parent is the process that started one: 0 when it no longer runs, or
 // when the number it had is another's now, started after the one it
 // started.
-func (p winProcs) parent(pid uint32) uint32 {
-	up := p.parents[pid]
+func (winProcs) parent(pid uint32) uint32 {
+	up := parentID(pid)
 	if up == 0 {
 		return 0
 	}
@@ -100,6 +84,21 @@ func (p winProcs) parent(pid uint32) uint32 {
 		return 0
 	}
 	return up
+}
+
+// parentID is the number of the process that started one, as the process
+// keeps it: 0 when it cannot be told.
+func parentID(pid uint32) uint32 {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(h)
+	var info windows.PROCESS_BASIC_INFORMATION
+	if windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil) != nil {
+		return 0
+	}
+	return uint32(info.InheritedFromUniqueProcessId)
 }
 
 // started is when a process started, as a FILETIME counts.

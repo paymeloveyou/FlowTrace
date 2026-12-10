@@ -70,7 +70,7 @@ type answer struct {
 // probing is the processes of a system as the search reads them:
 // *sysproxy.Snapshot.
 type probing interface {
-	PIDs(match func(name string) bool) map[uint32]bool
+	ListeningPIDs(match func(name string) bool) map[uint32]bool
 	ProcessName(pid uint32) string
 	ProcessListeners(pid uint32) []string
 }
@@ -143,7 +143,7 @@ func (p *prober) find(ctx context.Context, sys probing, proxy sysproxy.State) []
 		askPipes = append(askPipes, name)
 	}
 
-	pids := sys.PIDs(mayBeCore)
+	pids := sys.ListeningPIDs(mayBeCore)
 	if proxy.ProxyEnabled && proxy.OwnerPID != 0 && processKernel(proxy.OwnerProcess) != KernelV2Ray {
 		// The program the system proxy points to, whatever its name; but the
 		// ports of a v2ray or an Xray are asked by package v2ray, as gRPC.

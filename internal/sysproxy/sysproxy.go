@@ -232,14 +232,10 @@ func ClassifyMode(proxyEnabled bool, pacURL string, tuns []string) Mode {
 // detectTUNs is the virtual adapters of proxy kernels that are up, in the
 // order of their names.
 func detectTUNs() []string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
 	var tuns []string
-	for _, i := range ifaces {
-		if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 && IsProxyTUN(i.Name) {
-			tuns = append(tuns, i.Name)
+	for _, name := range upAdapters() {
+		if IsProxyTUN(name) {
+			tuns = append(tuns, name)
 		}
 	}
 	sort.Strings(tuns)

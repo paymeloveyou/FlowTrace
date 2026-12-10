@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -45,5 +46,32 @@ func TestPortOwner(t *testing.T) {
 	}
 	if got := TakeSnapshot().ProcessName(0xfffffffc); got != "" {
 		t.Errorf("a process that is none is %q", got)
+	}
+}
+
+// The adapters that are up are those net.Interfaces says are, by the same
+// names, the loopback left out.
+func TestUpAdapters(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, i := range ifaces {
+		if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 {
+			want = append(want, i.Name)
+		}
+	}
+	got := upAdapters()
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("up: %q, net.Interfaces says %q", got, want)
+	}
+}
+
+func BenchmarkDetectTUNs(b *testing.B) {
+	for b.Loop() {
+		detectTUNs()
 	}
 }

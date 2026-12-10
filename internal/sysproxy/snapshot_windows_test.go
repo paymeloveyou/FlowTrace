@@ -5,10 +5,13 @@ package sysproxy
 import (
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 // A snapshot finds this process and its ports as the system tells them,
@@ -36,6 +39,13 @@ func TestSnapshot(t *testing.T) {
 	}
 	if got := snap.PIDs(func(string) bool { return false }); len(got) != 0 {
 		t.Errorf("processes named nothing: %v", got)
+	}
+	listening := snap.ListeningPIDs(func(name string) bool { return strings.EqualFold(name, filepath.Base(exe)) })
+	if !listening[self] {
+		t.Errorf("this process, which listens on %s, is not among those that listen: %v", first.Addr(), listening)
+	}
+	if got := snap.ListeningPIDs(func(string) bool { return false }); len(got) != 0 {
+		t.Errorf("listening processes named nothing: %v", got)
 	}
 	ports := snap.ProcessListeners(self)
 	if !slices.Contains(ports, first.Addr().String()) {
@@ -72,5 +82,69 @@ func TestSnapshot(t *testing.T) {
 	// Detect finds what DetectFrom of a snapshot of now does.
 	if a, b := Detect(), DetectFrom(TakeSnapshot()); a.Mode != b.Mode || a.OwnerPID != b.OwnerPID || a.OwnerProcess != b.OwnerProcess || a.ProxyServer != b.ProxyServer {
 		t.Errorf("Detect %+v, DetectFrom %+v", a, b)
+	}
+}
+
+// The processes walked one by one are named as each is asked about alone,
+// and among them is this one, and the one that started it.
+func TestProcesses(t *testing.T) {
+	self := uint32(os.Getpid())
+	procs := readProcesses()
+	if procs[self] == "" {
+		t.Fatalf("this process is not among the %d read", len(procs))
+	}
+	for pid, name := range procs {
+		if got := processName(pid); got != name && got != "" {
+			t.Errorf("process %d is %q walked, %q asked about alone", pid, name, got)
+		}
+	}
+	if got := parentID(self); got != uint32(os.Getppid()) {
+		t.Errorf("this process was started by %d, the system says %d", got, os.Getppid())
+	}
+	if got := processName(0xfffffffc); got != "" {
+		t.Errorf("a process that does not run is %q", got)
+	}
+
+	// A process that ended is not running, though this one holds it open.
+	cmd := exec.Command(os.Getenv("ComSpec"), "/c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := uint32(cmd.Process.Pid)
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if imageName(pid) == "" {
+		t.Skip("the system forgot the process that ended at once")
+	}
+	if name, ok := readProcesses()[pid]; ok {
+		t.Errorf("the process that ended is among those that run, as %q", name)
+	}
+	if got := processName(pid); got != "" {
+		t.Errorf("the process that ended is %q", got)
+	}
+}
+
+func BenchmarkReadProcesses(b *testing.B) {
+	for b.Loop() {
+		readProcesses()
+	}
+}
+
+func BenchmarkProcessName(b *testing.B) {
+	self := uint32(os.Getpid())
+	for b.Loop() {
+		processName(self)
+	}
+}
+
+func BenchmarkListeningPIDs(b *testing.B) {
+	for b.Loop() {
+		TakeSnapshot().ListeningPIDs(func(string) bool { return true })
 	}
 }

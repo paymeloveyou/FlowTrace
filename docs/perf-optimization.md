@@ -191,3 +191,32 @@ Before finishing, run and report **exact before-vs-after numbers** for:
 5. `CGO_ENABLED=0 go build ./...`
 6. `GOOS=linux go vet ./internal/... ./cmd/...` & `GOOS=darwin go build ./internal/...`
 7. `git diff go.mod go.sum` (confirm zero new dependencies!).
+
+---
+
+## 4. Round 2: Process and Adapter Reads (Measured)
+
+After round 1, the running app still spent 2.5-3% of one core whether its window was visible or minimized. Thread CPU times and an A/B against a build without the 1 s live tick showed the UI draws about 1.25 frames a second at ~1 ms each; nearly all the rest was `CreateToolhelp32Snapshot`, called once per 5 s sync and once per 30 s client-plan read. On a machine with ~500 processes and ~10,000 threads, it costs ~90 ms of CPU per call, because the system lists every thread with the processes. `NtQuerySystemInformation(SystemProcessInformation)` costs the same (71 ms) for the same reason.
+
+What replaced it (`internal/sysproxy`):
+
+| Read | Before | After |
+|---|---|---|
+| Listing processes (`readProcesses`, used by `PIDs`) | Toolhelp, 88-91 ms | `NtGetNextProcess` walk, 0.85 ms |
+| One process's program (`ProcessName`) | a lookup in the full list | `SystemProcessIdInformation` (class 88) plus an exit-code check, 1.5 µs, cached per snapshot |
+| Kernels to probe (`prober`, `v2ray`) | `PIDs(match)` over every process | `ListeningPIDs(match)`: only the PIDs in the IPv4 TCP table, since only their ports are probed |
+| A kernel's parent (`AppName`) | a full Toolhelp snapshot | `NtQueryInformationProcess(ProcessBasicInformation)` on that process |
+| Adapters that are up (`detectTUNs`) | `net.Interfaces()`, 5.0 ms | `GetAdaptersAddresses` that skips addresses and DNS, 1.6 ms |
+
+Caveats, all covered by tests:
+- `NtGetNextProcess` also returns processes that have exited but are still held open by another program (221 of 558 on the Win10 test bed). Class 88 names them too. Both paths check `GetExitCodeProcess == STILL_ACTIVE`; without that check, clients closed long ago counted as running and their plans showed.
+- The walk sees only processes this user may open with `PROCESS_QUERY_LIMITED_INFORMATION`. That includes the user's elevated processes (checked from a non-elevated process on Win10). It excludes SYSTEM services unless FlowTrace runs as administrator. That is why kernels are found through `ListeningPIDs`, which sees every listener whoever runs it.
+
+Measured on the app itself, in steady state with the same window state and frame count (`FlowTrace` built from the commit before and after):
+
+| | Window visible | Minimized | Win10 test bed, in the tray |
+|---|---|---|---|
+| Before | 2.55% of one core | 3.02% | 2.24% |
+| After | 0.42% | 0.27% | 0.34% |
+
+Kernel discovery (`collector.DiscoverLocal`) went from 101-110 ms to 7-8 ms locally and from 38 ms to 15 ms on Win10. Results matched exactly on both machines, elevated or not.

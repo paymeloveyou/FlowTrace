@@ -60,9 +60,11 @@ func NewLocal(desc string) *Client {
 	return NewTCP(strings.TrimPrefix(desc, "tcp:"))
 }
 
-// processes is the IDs of the running processes named as the kernels are.
+// processes is the IDs of the processes named as the kernels are that
+// listen on a port this computer reaches at a loopback address: only such
+// a port is asked whether it is the API.
 func processes(snap *sysproxy.Snapshot) map[uint32]bool {
-	return snap.PIDs(looksLikeV2RayCore)
+	return snap.ListeningPIDs(looksLikeV2RayCore)
 }
 
 // listener is a port a process listens on, by the loopback address that

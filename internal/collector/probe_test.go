@@ -58,10 +58,10 @@ type fakeSystem struct {
 	ports map[uint32][]string
 }
 
-func (f fakeSystem) PIDs(match func(string) bool) map[uint32]bool {
+func (f fakeSystem) ListeningPIDs(match func(string) bool) map[uint32]bool {
 	pids := map[uint32]bool{}
 	for pid, name := range f.names {
-		if match(name) {
+		if match(name) && len(f.ports[pid]) > 0 {
 			pids[pid] = true
 		}
 	}
