@@ -30,11 +30,13 @@ const clientFileMost = 2 << 20
 // clientFile is where a client keeps its profiles, under the directory of
 // the user's settings: paths, with slashes, of which each that is there is
 // read, the first going before the others. flclash is whether it is
-// FlClash's file, which is JSON; the others are YAML.
+// FlClash's file, which is JSON; the others are YAML. formerly is what the
+// client was called before, under which what it said may have been kept.
 type clientFile struct {
-	client  string
-	paths   []string
-	flclash bool
+	client   string
+	paths    []string
+	flclash  bool
+	formerly []string
 }
 
 // clientFiles are the clients whose profiles are read, in the order their
@@ -42,7 +44,7 @@ type clientFile struct {
 // Windows than on other systems, both places are looked in.
 var clientFiles = []clientFile{
 	{client: "Sparkle", paths: []string{"sparkle/profile.yaml"}},
-	{client: "Mihomo Party", paths: []string{"mihomo-party/profile.yaml"}},
+	{client: "Clash Party", paths: []string{"mihomo-party/profile.yaml"}, formerly: []string{"Mihomo Party"}},
 	{client: "Clash Verge Rev", paths: []string{"io.github.clash-verge-rev.clash-verge-rev/profiles.yaml"}},
 	{client: "Clash Nyanpasu", paths: []string{"clash-nyanpasu/profiles.yaml", "Clash Nyanpasu/config/profiles.yaml", "Clash Nyanpasu/profiles.yaml"}},
 	{client: "FlClash", paths: []string{"com.follow.clash/config.json", "com.follow/clash/config.json"}, flclash: true},
@@ -60,8 +62,10 @@ const utf8BOM = "\xef\xbb\xbf"
 // provider or the subscription's own address.
 func ClientSource(source string) bool {
 	for _, f := range clientFiles {
-		if source == f.client || strings.HasPrefix(source, f.client+clientJoin) {
-			return true
+		for _, client := range append([]string{f.client}, f.formerly...) {
+			if source == client || strings.HasPrefix(source, client+clientJoin) {
+				return true
+			}
 		}
 	}
 	return false

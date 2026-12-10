@@ -56,10 +56,10 @@ func (c clients) want(when string, want ...kernel.SubscriptionInfo) {
 	}
 }
 
-// What Sparkle and Mihomo Party write: a list of profiles indented under
+// What Sparkle and Clash Party (once Mihomo Party) write: a list of profiles indented under
 // items, each with what its subscription said under extra, and the one in
 // use named by current, wherever in the file it stands.
-func TestClientSubsOfSparkleAndMihomoParty(t *testing.T) {
+func TestClientSubsOfSparkleAndClashParty(t *testing.T) {
 	c := newClients(t)
 	c.want("no client at all")
 	if got := discoverClientSubsIn(""); got != nil {
@@ -107,7 +107,7 @@ current: 19d4f00aa11
 	airport := kernel.SubscriptionInfo{Provider: `Sparkle · 机场 A: "Pro"`, Upload: 1 << 30, Download: 50 << 30, Total: 200 << 30, Expire: 1798732800}
 	c.want("Sparkle", airport)
 
-	// The same of Mihomo Party, with current first and the plan on one
+	// The same of Clash Party, with current first and the plan on one
 	// line, its numbers as a client may write them.
 	c.write("mihomo-party/profile.yaml", `current: 'p2'
 items:
@@ -120,8 +120,8 @@ items:
     url: https://two.example.com/sub?token=s3cret-4
     extra: {upload: 1.0E9, "download": '2000000000', total: 100000000000.0, expire: 0, plan: pro}
 `)
-	party := kernel.SubscriptionInfo{Provider: "Mihomo Party · It's mine", Upload: 1e9, Download: 2e9, Total: 1e11}
-	c.want("Sparkle and Mihomo Party", airport, party)
+	party := kernel.SubscriptionInfo{Provider: "Clash Party · It's mine", Upload: 1e9, Download: 2e9, Total: 1e11}
+	c.want("Sparkle and Clash Party", airport, party)
 
 	// Without a profile in use, the one profile that says something is it.
 	c.write("sparkle/profile.yaml", `items:
@@ -176,7 +176,7 @@ items:
 `)
 	c.write("mihomo-party/profile.yaml", "current: x\nitems:\n  - id: x\n    extra: {total: 9}\n")
 	c.want("used without a quota, and no names",
-		kernel.SubscriptionInfo{Provider: "Sparkle", Upload: 5, Download: 6}, kernel.SubscriptionInfo{Provider: "Mihomo Party", Total: 9})
+		kernel.SubscriptionInfo{Provider: "Sparkle", Upload: 5, Download: 6}, kernel.SubscriptionInfo{Provider: "Clash Party", Total: 9})
 }
 
 // What Clash Verge Rev and Clash Nyanpasu write: the entries of items at
@@ -442,7 +442,7 @@ tail: 1
 	}
 	// What a subscription read from a client's file is called.
 	for source, client := range map[string]bool{
-		"Sparkle": true, "Sparkle · 机场": true, "Mihomo Party · x": true, "Clash Verge Rev · x": true, "Clash Nyanpasu": true, "FlClash · 1": true,
+		"Sparkle": true, "Sparkle · 机场": true, "Mihomo Party · x": true, "Clash Party · x": true, "Clash Party": true, "Clash Verge Rev · x": true, "Clash Nyanpasu": true, "FlClash · 1": true,
 		"": false, "机场A": false, "Sparkle2": false, "Sparkle Pro · x": false, "subscription": false, "sparkle · x": false,
 	} {
 		if got := ClientSource(source); got != client {

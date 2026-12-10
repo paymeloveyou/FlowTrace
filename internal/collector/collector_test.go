@@ -1290,7 +1290,7 @@ func TestClientSubscriptions(t *testing.T) {
 
 	sparkle := kernel.SubscriptionInfo{Provider: "Sparkle · 机场", Upload: 2 * gb, Download: 40 * gb, Total: 200 * gb, Expire: 1798732800}
 	// The kernel's own subscription, as its client keeps it under another name.
-	party := kernel.SubscriptionInfo{Provider: "Mihomo Party · airport", Upload: gb, Download: 30 * gb, Total: 100 * gb, Expire: 1798732800}
+	party := kernel.SubscriptionInfo{Provider: "Clash Party · airport", Upload: gb, Download: 30 * gb, Total: 100 * gb, Expire: 1798732800}
 	// Called as a provider of the kernel's is, with other numbers.
 	named := kernel.SubscriptionInfo{Provider: "备用", Download: 9 * gb, Total: 90 * gb}
 	// Listed twice by the files, the second time with other numbers.
@@ -1421,5 +1421,66 @@ func TestClientSubscriptions(t *testing.T) {
 	idle.readClientSubs()
 	if got := idle.Subscriptions(); !reflect.DeepEqual(got, []kernel.SubscriptionInfo{sparkle}) {
 		t.Errorf("the clients alone: %+v", got)
+	}
+}
+
+// A kernel found on this computer is called after the application that runs
+// it, asked once when it is found; one no application is known for keeps
+// the name it gives itself.
+func TestLocalKernelCalledAfterItsApp(t *testing.T) {
+	party := &fake{key: `pipe:MihomoParty\mihomo-admin-LiHang-11936`}
+	bare := &fake{key: "tcp:127.0.0.1:9090"}
+	srcs := map[string]*fake{"party": party, "bare": bare}
+	var mu sync.Mutex
+	asked := map[string]int{}
+	opens := 0
+	h := openStore(t)
+	h.run(t, Options{
+		Local: func() []string { return []string{"party", "bare"} },
+		Open: func(name string) kernel.Source {
+			mu.Lock()
+			opens++
+			mu.Unlock()
+			return plain{srcs[name], KernelMihomo}
+		},
+		AppName: func(_ *sysproxy.Snapshot, key string) string {
+			mu.Lock()
+			defer mu.Unlock()
+			asked[key]++
+			if key == party.key {
+				return "Clash Party"
+			}
+			return ""
+		},
+	})
+	party.await(t, func() bool { return party.reads > 1 })
+	bare.await(t, func() bool { return bare.reads > 1 })
+	// Looked for again: found as they were, and not asked of again.
+	h.c.SetManual(nil)
+	party.await(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return opens >= 4
+	})
+	names := map[string]string{}
+	for _, s := range h.c.Status() {
+		names[s.Key] = s.Name
+	}
+	if names[party.key] != "Clash Party" || names[bare.key] != bare.key {
+		t.Errorf("names %q", names)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if asked[party.key] != 1 || asked[bare.key] != 1 {
+		t.Errorf("asked %v, want once each", asked)
+	}
+}
+
+func TestLocalAppNameOfKeys(t *testing.T) {
+	// Nothing listens or serves at these: no application, and no fuss.
+	for _, key := range []string{"", "pipe", `pipe:FlowTraceTest\none`, "tcp:127.0.0.1:1", "tcp:localhost:1", "tcp:10.0.0.1:9090", "tcp:127.0.0.1:x", "v2ray:[::1]:1"} {
+		if got := LocalAppName(sysproxy.TakeSnapshot(), key); got != "" {
+			t.Errorf("LocalAppName(%q) = %q", key, got)
+		}
 	}
 }

@@ -8,8 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/netip"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -88,6 +91,11 @@ type Options struct {
 	// (quota.DiscoverClientSubs). It is asked now and then, as the clients
 	// write their files anew. No file is read when it is not set.
 	ClientSubs func() []kernel.SubscriptionInfo
+	// AppName names a kernel found on this computer after the application
+	// that runs it ("Clash Party"), by its source's key: "" leaves it called
+	// as it calls itself. It is LocalAppName when neither Local nor Open is
+	// set, and asked once of each kernel, when it is found.
+	AppName func(snap *sysproxy.Snapshot, key string) string
 }
 
 // DiscoverLocal lists the controllers of every kernel found on this
@@ -184,6 +192,33 @@ func OpenLocal(id string) kernel.Source {
 		return c
 	}
 	return nil
+}
+
+// LocalAppName is the application that runs the kernel behind a source's
+// key, as its file names it: the process serving a pipe (pipe:...), or
+// listening at a loopback address (tcp:127.0.0.1:9090, and the like of
+// sing-box and v2ray). What names a client gives its pipes and its folders
+// says less: Clash Party still serves MihomoParty\mihomo-admin-....
+func LocalAppName(snap *sysproxy.Snapshot, key string) string {
+	kind, rest, ok := strings.Cut(key, ":")
+	if !ok {
+		return ""
+	}
+	if kind == "pipe" {
+		return sysproxy.AppName(sysproxy.PipeServer(`\\.\pipe\` + rest))
+	}
+	host, port, err := net.SplitHostPort(rest)
+	if err != nil {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(host); host != "localhost" && (err != nil || !ip.IsLoopback()) {
+		return ""
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return ""
+	}
+	return sysproxy.AppName(snap.PortOwner(uint16(n)))
 }
 
 // DialManual opens a controller added by hand, as the kernel it is.
@@ -290,6 +325,9 @@ func New(opt Options) (*Collector, error) {
 		// The collector's own search takes the system proxy it has just
 		// read, rather than read it again.
 		opt.Local, opt.Open, local = DiscoverLocal, OpenLocal, discoverLocal
+		if opt.AppName == nil {
+			opt.AppName = LocalAppName
+		}
 	case opt.Local == nil:
 		// Whoever opens them takes the names of mihomo's pipes.
 		opt.Local = mihomo.Discover
@@ -420,6 +458,11 @@ func (c *Collector) sync(ctx context.Context) {
 			// since: all it has carried is new.
 			w = &worker{src: src, tracker: newTracker(), fresh: c.scanned}
 			w.status = Status{Key: key, Name: src.Name(), Kernel: kernelOf(src)}
+			if c.opt.AppName != nil {
+				if name := c.opt.AppName(snap, key); name != "" {
+					w.status.Name = name
+				}
+			}
 			c.workers[key] = w
 		} else {
 			src.Close()
