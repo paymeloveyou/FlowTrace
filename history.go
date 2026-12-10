@@ -65,13 +65,8 @@ func (a *app) selection() (from, to time.Time) {
 // calLabels is how wide the calendar's names of the days are, on its left.
 const calLabels = 26
 
-// calMaxRow is how high a day of the calendar is at the most, and
-// calMaxStretch how many times as wide as high at the most: the fewer the
-// weeks shown, the wider each, so that they fill the card.
-const (
-	calMaxRow     = 40
-	calMaxStretch = 2.5
-)
+// calMaxCell is how large a day of the calendar is at the most.
+const calMaxCell = 30
 
 // calendarCard is the calendar: weeks across, Monday to Sunday down.
 func (a *app) calendarCard(c *ui.Context) {
@@ -111,18 +106,14 @@ func (a *app) calendarCard(c *ui.Context) {
 		return lv
 	}
 
-	// The weeks fill the card across, whatever the span: a column is as
-	// wide as its share, and a row as high as a column is wide, up to
-	// calMaxRow; a column wider than calMaxStretch rows is kept to that,
-	// and the calendar stands in the middle.
+	// A day is as large whatever the span: as the year's weeks across the
+	// card make it, up to calMaxCell. The fewer weeks of a shorter span
+	// stand in the middle of the card, with as much room on either side.
 	geom := func(w float32) (colW, rowH, left, top float32) {
-		left, top = calLabels, 20
-		colW = max((w-left)/float32(weeks), 1)
-		rowH = min(colW, calMaxRow)
-		if colW > rowH*calMaxStretch {
-			colW = rowH * calMaxStretch
-			left += (w - calLabels - colW*float32(weeks)) / 2
-		}
+		top = 20
+		colW = min(max((w-calLabels)/float32(historyWeeks), 1), calMaxCell)
+		rowH = colW
+		left = calLabels + max(w-calLabels-colW*float32(weeks), 0)/2
 		return
 	}
 	hover := a.hotDay

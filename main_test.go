@@ -855,8 +855,8 @@ func TestHistory(t *testing.T) {
 	snapshot(t, tt, "history-dark")
 	tt.SetDark(false)
 
-	// Fewer weeks fill the card across all the same, each wider; a day
-	// under the pointer is still the one drawn there.
+	// Fewer weeks keep the year's days as large, in the middle of the
+	// card; a day under the pointer is still the one drawn there.
 	for _, span := range []struct {
 		name  string
 		weeks int
@@ -866,13 +866,13 @@ func TestHistory(t *testing.T) {
 		}
 		tt.Frame()
 		grid, _ := tt.Find("每天的流量日历")
-		colW := (grid.W - calLabels) / float32(span.weeks)
-		rowH := min(colW, calMaxRow)
-		if colW > rowH*calMaxStretch {
-			t.Fatalf("%s: a column %v wide is more than %v rows high", span.name, colW, calMaxStretch)
+		cell := min((grid.W-calLabels)/float32(historyWeeks), calMaxCell)
+		left := calLabels + (grid.W-calLabels-cell*float32(span.weeks))/2
+		if want := 20 + 7*max(cell, 10); math.Abs(float64(grid.H-want)) > 0.01 {
+			t.Errorf("%s: the calendar is %v high, as the year's would be %v", span.name, grid.H, want)
 		}
 		// The last but one week's Thursday: the 3rd of December.
-		tt.Move(grid.X+calLabels+(float32(span.weeks-2)+0.5)*colW, grid.Y+20+3.5*rowH)
+		tt.Move(grid.X+left+(float32(span.weeks-2)+0.5)*cell, grid.Y+20+3.5*cell)
 		tt.Frame()
 		if !hasTextContaining(tt, "12 月 3 日 周四：") {
 			t.Errorf("%s: under the pointer: %q", span.name, tt.Texts())
