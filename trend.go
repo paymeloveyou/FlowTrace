@@ -398,8 +398,8 @@ func (a *app) trendTogether(c *ui.Context, li *listing, canOpen bool) (seen, mis
 						continue
 					}
 					y := lines[k][hover].Y
-					p.FillPath((&ui.Path{}).Circle(hx, y, 4.5), l.surface)
-					p.FillPath((&ui.Path{}).Circle(hx, y, 3), layers[k].color)
+					fillCircle(p, hx, y, 4.5, l.surface)
+					fillCircle(p, hx, y, 3, layers[k].color)
 				}
 			}
 		})

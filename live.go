@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -174,7 +175,8 @@ type liveState struct {
 	// last time at painted, without the view being built for each step.
 	phase   map[liveBandKey]float32
 	painted time.Time
-	stops   []ui.GradientStop // of a light, kept from one to the next
+	stops   []ui.GradientStop // of a slab of a light, kept from one to the next
+	trail   []liveTrailStop   // of a light, kept from one to the next
 	// links are the bands of each stage by their ends, filled again at
 	// each build: the view is built at every frame while cards glide.
 	links [2]map[[2]*liveNode]*liveLink
@@ -808,23 +810,23 @@ func (a *app) liveBand(p *ui.Painter, l *look, stage int, k *liveLink, x0, x1, t
 		}
 	}
 	shape := flowLink{Y0: top + k.y0, Y1: top + k.y1, H: k.h}
-	p.FillPathGradient(band(x0, x1, shape), ui.LinearGradient{Angle: 90, From: from.Alpha(alpha), To: to.Alpha(alpha), Oklab: true})
+	// In slabs (fillBand), not as a path: a band's thickness follows its
+	// rate, which changes at every read, and its ends follow the cards as
+	// they glide, at every frame.
+	fillBand(p, x0, x1, shape, from.Alpha(alpha), to.Alpha(alpha))
 	if !lights {
 		return
 	}
 	// The lights: the more traffic, the more of them on the way at once.
 	n := 1 + int(clamp01(float32(math.Log10(max(k.rate, 1)/8192)/2.5))*3)
 	const length = liveLight
-	mid := (x0 + x1) / 2
 	y0, y1 := shape.Y0+k.h/2, shape.Y1+k.h/2
+	middle := bandCurve{x0, y0, x1, y1}
 	hi := k.to.hi
 	// A light runs within its band: where the band slopes it is thinner
-	// across than it is high.
+	// across than it is high, and the light no higher than the band.
 	width := max(k.h*0.6, min(k.h, 2), 1.5)
-	var path ui.Path
-	path.MoveTo(x0, y0)
-	path.CubeTo(mid, y0, mid, y1, x1, y1)
-	path.Cap(ui.ButtCap)
+	high := max(k.h, width)
 	curve := a.live.curve(x0, y0, x1, y1)
 	for j := range n {
 		at := phase + float32(j)/float32(n)
@@ -837,36 +839,96 @@ func (a *app) liveBand(p *ui.Painter, l *look, stage int, k *liveLink, x0, x1, t
 		}
 		// Brightest in the middle of its way.
 		glow := 0.45 + 0.55*float32(math.Sin(math.Pi*float64(clamp01(head-length/2))))
-		// One stroke, from its tail to a little past its head, of what
-		// shows of it on the band: a head with a tail that fades, along it
-		// from left to right, as the band runs. The stroke is trimmed by
-		// length and its gradient runs in x, across the stroke's box and
-		// half its width beyond on either side: each stop goes where its
-		// place along the curve is in x.
+		// What shows of it on the band, from its tail to a little past its
+		// head: a head with a tail that fades, along it from left to right,
+		// as the band runs. Its brightness is told at its ends and at each
+		// step of its trail, where they are along the curve in x.
 		from, to := head-length, head+length*liveLead
 		shown0, shown1 := max(from, 0), min(to, 1)
 		if shown1-shown0 < 1e-3 {
 			continue
 		}
-		left := curve.xAt(shown0) - width/2
-		span := curve.xAt(shown1) + width/2 - left
-		stop := func(at, alpha float32) ui.GradientStop {
-			return ui.GradientStop{Color: hi.Alpha(alpha * glow), At: (curve.xAt(at) - left) / span}
-		}
-		stops := append(a.live.stops[:0], stop(shown0, liveGlowAt((shown0-from)/(to-from))))
+		trail := append(a.live.trail[:0], liveTrailStop{curve.xAt(shown0), glow * liveGlowAt((shown0-from)/(to-from))})
 		for _, s := range liveTrail {
 			if at := from + s.at*(to-from); at > shown0 && at < shown1 {
-				stops = append(stops, stop(at, s.alpha))
+				trail = append(trail, liveTrailStop{curve.xAt(at), glow * s.alpha})
 			}
 		}
-		stops = append(stops, stop(shown1, liveGlowAt((shown1-from)/(to-from))))
+		trail = append(trail, liveTrailStop{curve.xAt(shown1), glow * liveGlowAt((shown1-from)/(to-from))})
+		// Its tail, where it is on the band, comes in over a few DIPs: the
+		// slabs it is drawn in end upright rather than across the band,
+		// which a sharp tail would show where the band slopes.
+		if shown0 > 0 && len(trail) > 1 {
+			soft := min(liveTailSoft, (trail[len(trail)-1].x-trail[0].x)/4)
+			if t0, t1 := trail[0], trail[1]; t0.x+soft < t1.x {
+				x := t0.x + soft
+				trail = slices.Insert(trail, 1, liveTrailStop{x, t0.alpha + (t1.alpha-t0.alpha)*(x-t0.x)/(t1.x-t0.x)})
+			}
+			trail[0].alpha = 0
+		}
+		a.live.trail = trail
+		a.liveLight(p, middle, trail, width, high, hi)
+	}
+}
+
+// liveTrailStop is how bright a light is at x, from 0 to 1.
+type liveTrailStop struct{ x, alpha float32 }
+
+// liveLight draws a light along the middle of a band, as bright along it as
+// its trail tells, in hi: in slabs (slab), short enough to follow the
+// curve, each as high as the light is thick across where it slopes, but
+// never higher than high. Their colors change as the trail's between its
+// stops, which a slab's gradient takes as its own where they fall in it.
+func (a *app) liveLight(p *ui.Painter, middle bandCurve, trail []liveTrailStop, width, high float32, hi ui.Color) {
+	first, last := trail[0].x, trail[len(trail)-1].x
+	brightness := func(x float32) float32 {
+		if x <= first {
+			return trail[0].alpha
+		}
+		for i := 1; i < len(trail); i++ {
+			if a, b := trail[i-1], trail[i]; x <= b.x {
+				return a.alpha + (b.alpha-a.alpha)*clamp01((x-a.x)/max(b.x-a.x, 1e-6))
+			}
+		}
+		return trail[len(trail)-1].alpha
+	}
+	// A slab, a few pixels wide, is as thick as the light is at its middle,
+	// and lies as far over the light's middle line as under it: where the
+	// light grows thicker or thinner across it, each of its edges is off
+	// by a quarter of that at most.
+	thick := func(x float32) (middleY, h float32) {
+		y, slope := middle.yAt(x)
+		return y, min(width*float32(math.Sqrt(float64(1+slope*slope))), high)
+	}
+	n := min(max(int(math.Ceil(float64((last-first)*p.Scale()/3))), 1), 32)
+	xa := pixelX(p, first)
+	ca, ha := thick(xa)
+	for i := 1; i <= n; i++ {
+		xb := pixelX(p, first+(last-first)*float32(i)/float32(n))
+		if xb <= xa {
+			continue
+		}
+		cb, hb := thick(xb)
+		w, h := xb-xa, (ha+hb)/2
+		stops := append(a.live.stops[:0], ui.GradientStop{Color: hi.Alpha(brightness(xa)), At: 0})
+		for _, s := range trail {
+			if s.x > xa && s.x < xb {
+				stops = append(stops, ui.GradientStop{Color: hi.Alpha(s.alpha), At: (s.x - xa) / w})
+			}
+		}
+		stops = append(stops, ui.GradientStop{Color: hi.Alpha(brightness(xb)), At: 1})
 		a.live.stops = stops
-		p.StrokePathGradient(path.Trim(shown0, shown1), width, ui.LinearGradient{Angle: 90, Stops: stops})
+		slab(p, xa, xb, ca-h/2, cb-h/2, h, ui.LinearGradient{Angle: 90, Stops: stops})
+		xa, ca, ha = xb, cb, hb
 	}
 }
 
 // liveLead is how far past its head a light reaches, in its length.
 const liveLead = 0.1
+
+// liveTailSoft is how many DIPs the tail of a light comes in over, where it
+// is on its band.
+const liveTailSoft = 3
 
 // liveTrail is how bright a light is along it, from its tail (0) to as far
 // past its head as it reaches (1): as five strokes of a tail that fades

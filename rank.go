@@ -843,7 +843,7 @@ func (a *app) rankTrend(c *ui.Context, li *listing, fresh bool) {
 						if hover >= 0 {
 							at := pts[hover]
 							p.Line(at.X, r.Y, at.X, base, 1, l.mute.Alpha(0.5))
-							p.FillPath((&ui.Path{}).Circle(at.X, at.Y, 3), color)
+							fillCircle(p, at.X, at.Y, 3, color)
 						}
 					})
 					ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {

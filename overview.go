@@ -204,23 +204,37 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 			dp[i] = ui.Point{X: xAt(i), Y: mid - float32(down[i])/s}
 			upPts[i] = ui.Point{X: xAt(i), Y: mid + float32(up[i])/s}
 		}
-		traceArea(p, dp, mid, l.live, 0.26, t)
-		traceArea(p, upPts, mid, l.liveUp, 0.24, t)
-		p.Line(area.X, mid, area.X+area.W, mid, 1, l.line)
+		// Its marks change at every second, so none is a path, whose mask
+		// would be rasterized anew each time (see fillCircle): the lines go
+		// through points along their curves, and the areas and the halo
+		// are filled in columns under and around them. Drawing in, all of
+		// it goes as far as the line has reached.
+		var downs, ups []ui.Point
+		until := area.X + area.W + 1
 		if n > 1 && t > 0 {
-			glowStroke(p, curve(dp).Trim(0, t), 1.8, l.live, l.halo)
-			p.StrokePath(curve(upPts).Trim(0, t), 1.4, l.liveUp)
+			if t < 1 {
+				until = reach(dp, t)
+			}
+			downs, ups = splinePoints(nil, dp, until, 1.5), splinePoints(nil, upPts, until, 1.5)
+			fadeColumns(p, downs, mid, l.live, 0.26)
+			fadeColumns(p, ups, mid, l.liveUp, 0.24)
+		}
+		p.Line(area.X, mid, area.X+area.W, mid, 1, l.line)
+		if len(downs) > 0 {
+			haloColumns(p, downs, 1.8*5, l.live.Alpha(l.halo))
+			polyline(p, splinePoints(downs, dp, until, 4), 1.8, l.live)
+			polyline(p, splinePoints(ups, upPts, until, 4), 1.4, l.liveUp)
 			if k := tail(t); k > 0 {
 				end := dp[n-1]
-				p.FillPath((&ui.Path{}).Circle(end.X, end.Y, 9*k), l.live.Alpha(l.halo))
-				p.FillPath((&ui.Path{}).Circle(end.X, end.Y, 3.5*k), l.live)
+				fillCircle(p, end.X, end.Y, 9*k, l.live.Alpha(l.halo))
+				fillCircle(p, end.X, end.Y, 3.5*k, l.live)
 			}
 		}
 		if hover >= 0 {
 			x := xAt(hover)
 			p.Line(x, area.Y-8, x, area.Y+area.H, 1, l.mute.Alpha(0.5))
-			p.FillPath((&ui.Path{}).Circle(x, dp[hover].Y, 3.5), l.live)
-			p.FillPath((&ui.Path{}).Circle(x, upPts[hover].Y, 3), l.liveUp)
+			fillCircle(p, x, dp[hover].Y, 3.5, l.live)
+			fillCircle(p, x, upPts[hover].Y, 3, l.liveUp)
 		}
 		label := func(x, y float32, s string, end bool) {
 			span := ui.Span{Text: s, Size: 11, Color: l.mute}
@@ -345,7 +359,7 @@ func (a *app) todayCard(c *ui.Context) {
 			traceArea(p, pts, r.Y+r.H, l.ink, 0.2, t)
 			glowStroke(p, curve(pts).Trim(0, t), 1.6, l.ink, l.halo)
 			end := pts[len(pts)-1]
-			p.FillPath((&ui.Path{}).Circle(end.X, end.Y, 3*tail(t)), l.ink)
+			fillCircle(p, end.X, end.Y, 3*tail(t), l.ink)
 		})
 		ui.Row(c).Children(func() {
 			note(c, "0 时").FontSize(11)
@@ -425,7 +439,7 @@ func (a *app) monthCard(c *ui.Context) {
 					glowStroke(p, curve(pts).Trim(0, t), 1.8, l.ink, l.halo)
 				}
 				e := pts[len(pts)-1]
-				p.FillPath((&ui.Path{}).Circle(e.X, e.Y, 3*tail(t)), l.ink)
+				fillCircle(p, e.X, e.Y, 3*tail(t), l.ink)
 			}
 		})
 		ui.Row(c).Gap(gapItem).Children(func() {
