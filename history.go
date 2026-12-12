@@ -224,6 +224,15 @@ func (a *app) calendarCard(c *ui.Context) {
 				_, th := p.MeasureText(0, span)
 				p.RichText(r.X+left-calLabels, r.Y+top+float32(row)*rowH+(rowH-gap-th)/2, 0, span)
 			}
+			// Under the days chosen, a wash of the proxy's hue, out to the
+			// middle of the gaps around them.
+			if edgeFrom <= edgeTo && drawn >= 0.02 {
+				for _, b := range washBoxes(edgeFrom, edgeTo) {
+					x0, y0 := r.X+left+float32(b[0])*colW-gap/2, r.Y+top+float32(b[1])*rowH-gap/2
+					x1, y1 := r.X+left+float32(b[2])*colW-gap/2, r.Y+top+float32(b[3])*rowH-gap/2
+					p.Fill(ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}, l.proxy.Alpha(calWash*drawn), 0)
+				}
+			}
 			for col := range weeks {
 				// Drawing in, the weeks fill from the oldest to now.
 				show := stagger(drawn, col, weeks, 0.6)
@@ -237,13 +246,9 @@ func (a *app) calendarCard(c *ui.Context) {
 					chosen := i >= edgeFrom && i <= edgeTo
 					if d.Before(recorded) {
 						// Before the first record: no day of traffic, not a
-						// day of none. Chosen, its outline is darker.
-						edge := l.faint
-						if chosen {
-							edge = l.mute.Alpha(0.45)
-						}
+						// day of none, chosen or not.
 						if show >= 0.02 {
-							p.Stroke(box, edge.Alpha(show), rad, 1)
+							p.Stroke(box, l.faint.Alpha(show), rad, 1)
 						}
 					} else {
 						t, _ := h.day(d)
@@ -260,9 +265,6 @@ func (a *app) calendarCard(c *ui.Context) {
 					}
 				}
 			}
-			if edgeFrom <= edgeTo && drawn >= 0.02 {
-				daysEdge(p, r.X+left, r.Y+top, colW, rowH, gap, edgeFrom, edgeTo, l.proxy.Alpha(drawn))
-			}
 		})
 		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 			note(c, "按住拖动可以选一段日子。开始记录前的日子只画轮廓，不当作 0。").FontSize(11).Grow(1).Basis(0)
@@ -275,37 +277,23 @@ func (a *app) calendarCard(c *ui.Context) {
 	})
 }
 
-// daysEdge draws the edge of the days lo to hi of the calendar, counted
-// from its first Monday, in the gaps around them: a box within a week, else
-// the shape of steps the weeks make, or two boxes where the two weeks only
-// touch at a corner. Its lines are bars, not a path (see charts.go).
-func daysEdge(p *ui.Painter, x, y, colW, rowH, gap float32, lo, hi int, color ui.Color) {
-	const w = 1.5
-	for _, ring := range edgeRings(lo, hi) {
-		for i, a := range ring {
-			b := ring[(i+1)%len(ring)]
-			ax, ay := x+float32(a[0])*colW-gap/2, y+float32(a[1])*rowH-gap/2
-			bx, by := x+float32(b[0])*colW-gap/2, y+float32(b[1])*rowH-gap/2
-			p.Fill(ui.Rect{X: min(ax, bx) - w/2, Y: min(ay, by) - w/2, W: abs32(bx-ax) + w, H: abs32(by-ay) + w}, color, 0)
-		}
-	}
-}
+// calWash is how strong the wash under the days chosen is.
+const calWash = 0.09
 
-// edgeRings are the rings round the days lo to hi, their corners as weeks
-// across and days down, between the days.
-func edgeRings(lo, hi int) [][][2]int {
+// washBoxes are the boxes the days lo to hi of the calendar, counted from
+// its first Monday, make, as weeks across and days down from one corner to
+// the other: the first week's days, the whole weeks, and the last week's,
+// side by side, so that their wash is laid once.
+func washBoxes(lo, hi int) [][4]int {
 	c0, r0, c1, r1 := lo/7, lo%7, hi/7, hi%7
-	switch {
-	case c0 == c1:
-		return [][][2]int{{{c0, r0}, {c0 + 1, r0}, {c0 + 1, r1 + 1}, {c0, r1 + 1}}}
-	case c1 == c0+1 && r1 < r0:
-		return [][][2]int{
-			{{c0, r0}, {c0 + 1, r0}, {c0 + 1, 7}, {c0, 7}},
-			{{c1, 0}, {c1 + 1, 0}, {c1 + 1, r1 + 1}, {c1, r1 + 1}},
-		}
+	if c0 == c1 {
+		return [][4]int{{c0, r0, c0 + 1, r1 + 1}}
 	}
-	return [][][2]int{{{c0, r0}, {c0 + 1, r0}, {c0 + 1, 0}, {c1 + 1, 0},
-		{c1 + 1, r1 + 1}, {c1, r1 + 1}, {c1, 7}, {c0, 7}}}
+	out := [][4]int{{c0, r0, c0 + 1, 7}}
+	if c1 > c0+1 {
+		out = append(out, [4]int{c0 + 1, 0, c1, 7})
+	}
+	return append(out, [4]int{c1, 0, c1 + 1, r1 + 1})
 }
 
 // spanText writes a span of days: "11 月 24 日至 12 月 7 日，14 天".

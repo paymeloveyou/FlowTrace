@@ -911,24 +911,22 @@ func TestHistory(t *testing.T) {
 	}
 }
 
-// TestDaysEdge rings the days chosen: one ring round a week's days, the
-// steps of several weeks, or two rings where two weeks only touch at a
-// corner.
-func TestDaysEdge(t *testing.T) {
+// TestWashBoxes lays the wash under the days chosen once: a box within a
+// week, else the first week's days, the whole weeks between and the last
+// week's.
+func TestWashBoxes(t *testing.T) {
 	for _, c := range []struct {
 		lo, hi int
 		want   string
 	}{
-		{3, 5, "[[[0 3] [1 3] [1 6] [0 6]]]"},
-		{0, 6, "[[[0 0] [1 0] [1 7] [0 7]]]"},
-		{3, 20, "[[[0 3] [1 3] [1 0] [3 0] [3 7] [2 7] [2 7] [0 7]]]"},
-		{0, 13, "[[[0 0] [1 0] [1 0] [2 0] [2 7] [1 7] [1 7] [0 7]]]"},
-		{3, 11, "[[[0 3] [1 3] [1 0] [2 0] [2 5] [1 5] [1 7] [0 7]]]"},
-		{4, 9, "[[[0 4] [1 4] [1 7] [0 7]] [[1 0] [2 0] [2 3] [1 3]]]"},
-		{6, 7, "[[[0 6] [1 6] [1 7] [0 7]] [[1 0] [2 0] [2 1] [1 1]]]"},
-		{5, 8, "[[[0 5] [1 5] [1 7] [0 7]] [[1 0] [2 0] [2 2] [1 2]]]"},
+		{3, 5, "[[0 3 1 6]]"},
+		{0, 6, "[[0 0 1 7]]"},
+		{3, 11, "[[0 3 1 7] [1 0 2 5]]"},
+		{6, 7, "[[0 6 1 7] [1 0 2 1]]"},
+		{3, 20, "[[0 3 1 7] [1 0 2 7] [2 0 3 7]]"},
+		{0, 364, "[[0 0 1 7] [1 0 52 7] [52 0 53 1]]"},
 	} {
-		if got := fmt.Sprint(edgeRings(c.lo, c.hi)); got != c.want {
+		if got := fmt.Sprint(washBoxes(c.lo, c.hi)); got != c.want {
 			t.Errorf("days %d to %d: %s, want %s", c.lo, c.hi, got, c.want)
 		}
 	}
