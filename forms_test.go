@@ -800,8 +800,10 @@ func TestLiveColumnKeepsPlaces(t *testing.T) {
 
 // The lights run as they are painted, the view built for the collector's
 // reads alone, twice a second: at 30 frames a second for fast lights, 20 for
-// slow ones, none in a window behind another, hidden or with less motion. The window of a test paints at each refresh, whatever the frames
-// asked: what the lights asked for is told by s.fps.
+// slow ones, 15 in a window behind another, none in one of which nothing
+// shows, hidden or with less motion. The window of a test paints at each
+// refresh, whatever the frames asked: what the lights asked for is told by
+// s.fps.
 func TestFlowLiveFrames(t *testing.T) {
 	a, back := newTestApp(t)
 	views := 0
@@ -830,15 +832,30 @@ func TestFlowLiveFrames(t *testing.T) {
 	tt.SetSize(1600, 900)
 	tt.Advance(time.Second)
 	check("fast lights, wide", liveFrames)
-	// Behind another window the lights stand where they are, painted only
-	// as the view is built for the collector's reads.
+	// Behind another window, where it shows, they run on, slower; ...
 	tt.SetWindowActive(false)
+	tt.Advance(100 * time.Millisecond)
+	check("behind another window", liveFramesAside)
+	// ... where nothing of it shows nothing is built or painted once the
+	// window is drawn again, as the window is when that changes; ...
+	unseen := true
+	a.unseen = func() bool { return unseen }
+	tt.Frame()
 	tt.Advance(time.Second)
-	s.fps = 0
 	phase := fmt.Sprint(s.phase)
-	if built, painted := second(); built > 3 || painted > built+1 || s.fps != 0 || fmt.Sprint(s.phase) != phase {
-		t.Errorf("behind another window: %d views built, %d paints in a second, at %v frames a second, lights at %s from %s",
-			built, painted, s.fps, fmt.Sprint(s.phase), phase)
+	if built, painted := second(); built != 0 || painted != 0 || fmt.Sprint(s.phase) != phase {
+		t.Errorf("nothing of the window shows: %d views built, %d paints in a second, lights at %s from %s",
+			built, painted, fmt.Sprint(s.phase), phase)
+	}
+	// ... and when some of it shows again, they run on from where they stood.
+	unseen = false
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+	check("showing again", liveFramesAside)
+	for key, at := range s.phase {
+		if !strings.Contains(phase, fmt.Sprint(key)) || at == 0 {
+			t.Errorf("the lights of %+v start anew at %v", key, at)
+		}
 	}
 	tt.SetWindowActive(true)
 	tt.Advance(100 * time.Millisecond)
@@ -907,9 +924,9 @@ func TestFlowLiveGlides(t *testing.T) {
 		t.Errorf("from %v to %v by %v", from, to, ys)
 	}
 
-	// Behind another window a name takes its place at once, as it falls
-	// back: it does not glide there.
-	tt.SetWindowActive(false)
+	// Where nothing of the window shows, a name takes its place at once as
+	// it falls back: it does not glide there.
+	a.unseen = func() bool { return true }
 	back.flows[2].Down, back.flows[0].Down = 0, 400<<20
 	ys = ys[:0]
 	for range 8 * 60 {
@@ -923,7 +940,7 @@ func TestFlowLiveGlides(t *testing.T) {
 	}
 	for i := 1; i < len(ys); i++ {
 		if d := ys[i] - ys[i-1]; d < livePitch/2 && d > -livePitch/2 {
-			t.Errorf("behind another window github.com glides by %v", ys)
+			t.Errorf("unseen, github.com glides by %v", ys)
 			break
 		}
 	}

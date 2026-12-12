@@ -507,6 +507,9 @@ func (a *app) errorLine(c *ui.Context) {
 // liveTick is how often the window draws the live rate anew.
 const liveTick = time.Second
 
+// unseenEvery is how often the window asks whether any of it shows.
+const unseenEvery = 250 * time.Millisecond
+
 // refreshEvery is how often the window reads the store again while it
 // shows, at the most: a question that takes long is asked less often, so
 // that reading stays a twentieth of the time at most.

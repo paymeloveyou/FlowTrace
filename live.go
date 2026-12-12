@@ -54,10 +54,11 @@ const (
 	liveFull = 16 << 20
 	// liveFrames is how many frames a second the cards glide at, and the
 	// lights run at when one of them is fast; slow lights look as smooth
-	// at liveFramesSlow. In a window behind another they stand where they
-	// are.
-	liveFrames     = 30
-	liveFramesSlow = 20
+	// at liveFramesSlow, and in a window behind another the lights run at
+	// liveFramesAside. In one that does not show at all, nothing moves.
+	liveFrames      = 30
+	liveFramesSlow  = 20
+	liveFramesAside = 15
 	// liveLight is how long a light is, in the length of its band.
 	liveLight = 0.2
 )
@@ -482,10 +483,11 @@ func (a *app) flowLive(c *ui.Context) {
 			cardW := min(max((w-120)/3, 120), 200)
 			colX := [3]float32{0, (w - cardW) / 2, w - cardW}
 
-			// Behind another window nothing moves: the names take their
-			// places at once and the lights stand, while the bands and the
-			// numbers still follow each read, the view built for those alone.
-			run := c.WindowActive()
+			// In a window of which nothing shows nothing moves: the names
+			// take their places at once and the lights stand, while the bands
+			// and the numbers still follow each read, the view built for
+			// those alone.
+			run := !a.isUnseen()
 
 			// The names with a place, gliding to it.
 			var cols [3][]*liveNode
@@ -570,6 +572,9 @@ func (a *app) flowLive(c *ui.Context) {
 						fps = liveFrames
 					}
 				}
+			}
+			if !c.WindowActive() {
+				fps = liveFramesAside
 			}
 
 			area.Children(func() {
@@ -672,7 +677,7 @@ func (a *app) flowLive(c *ui.Context) {
 			// is next asked; not while nothing of the window shows, as it is
 			// built again when it does.
 			switch {
-			case c.WindowHidden():
+			case c.WindowHidden() || !run:
 			case !still && moving:
 				c.After(time.Second / liveFrames)
 			default:

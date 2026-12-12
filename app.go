@@ -114,6 +114,11 @@ type app struct {
 	// applyAppearance has the system draw the app light, dark or as it is
 	// itself: the window's buttons, the menus.
 	applyAppearance func(appearance int)
+	// unseen reports whether nothing of the open window shows on a screen:
+	// under other windows, on another desktop, off the screens, the screen
+	// locked or off. What only moves to be looked at stands still then, and
+	// the window is drawn again when it shows. Tests leave it out.
+	unseen func() bool
 
 	page    string
 	shown   string // the page the view last built

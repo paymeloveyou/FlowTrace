@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -61,6 +62,9 @@ func (s *shell) setLean(on bool) {
 	}
 	s.lean = on
 }
+
+// isUnseen reports whether nothing of the open window shows (unseen).
+func (a *app) isUnseen() bool { return a.unseen != nil && a.unseen() }
 
 // forget drops what the window showed, to be read again when it opens:
 // the answer, the rows listed, the live flow and the rows in view. The
@@ -259,30 +263,55 @@ func (s *shell) open() {
 		TitleBarStyle: mygo.TitleBarHidden,
 		Content:       ui.View(s.app.view),
 	})
-	// While it shows, the live rate moves every second, the numbers of the
-	// store follow the traffic every few, and the plans' subscriptions are
-	// asked anew once what they said grows old.
+	win := s.win
+	// While some of it shows, the live rate moves every second, the numbers
+	// of the store follow the traffic every few, and the plans'
+	// subscriptions are asked anew once what they said grows old. Where
+	// nothing of it shows, minimized or under other windows, it draws
+	// nothing, as what moves in it only moves to be looked at; it draws at
+	// once when it shows again.
+	var unseen atomic.Bool
+	s.app.unseen = unseen.Load
+	tick := func() {
+		if s.win != win || !win.IsVisible() || win.IsMinimized() || unseen.Load() {
+			return
+		}
+		now := time.Now()
+		s.app.autoSyncQuota(now)
+		if s.app.refreshDue(now) {
+			s.app.ask(true)
+		}
+		win.Invalidate()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stopTick = cancel
-	win := s.win
 	go func() {
 		t := time.NewTicker(liveTick)
+		look := time.NewTicker(unseenEvery)
 		defer t.Stop()
+		defer look.Stop()
+		var hwnd atomic.Uintptr
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				mygo.RunOnMain(func() {
-					if s.win == win && win.IsVisible() && !win.IsMinimized() {
-						now := time.Now()
-						s.app.autoSyncQuota(now)
-						if s.app.refreshDue(now) {
-							s.app.ask(true)
+				mygo.RunOnMain(tick)
+			case <-look.C:
+				h := hwnd.Load()
+				if h == 0 {
+					mygo.RunOnMain(func() { hwnd.Store(win.NativeHandle()) })
+					continue
+				}
+				if u := windowUnseen(h); u != unseen.Load() {
+					unseen.Store(u)
+					mygo.RunOnMain(func() {
+						tick()
+						if s.win == win {
+							win.Invalidate()
 						}
-						win.Invalidate()
-					}
-				})
+					})
+				}
 			}
 		}
 	}()
