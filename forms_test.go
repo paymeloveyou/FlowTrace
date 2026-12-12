@@ -722,6 +722,14 @@ func TestFlowLive(t *testing.T) {
 	if _, ok := s.nodes[2]["美国 02"]; ok || len(s.nodes[0]) != 1 {
 		t.Errorf("still %d domains after their connections closed", len(s.nodes[0]))
 	}
+	// And where the lights of its bands had run goes with it.
+	for key := range s.phase {
+		for col, name := range [2]string{key.from, key.to} {
+			if _, ok := s.nodes[key.stage+col][name]; !ok && name != liveRest {
+				t.Errorf("the lights of %+v are kept after %q went", key, name)
+			}
+		}
+	}
 
 	// Asked for less motion, nothing runs once the view is built again:
 	// the bands alone tell.
@@ -792,8 +800,7 @@ func TestLiveColumnKeepsPlaces(t *testing.T) {
 
 // The lights run as they are painted, the view built for the collector's
 // reads alone, twice a second: at 30 frames a second for fast lights, 20 for
-// slow ones, 15 in a window behind another, none in one hidden or with less
-// motion. The window of a test paints at each refresh, whatever the frames
+// slow ones, none in a window behind another, hidden or with less motion. The window of a test paints at each refresh, whatever the frames
 // asked: what the lights asked for is told by s.fps.
 func TestFlowLiveFrames(t *testing.T) {
 	a, back := newTestApp(t)
@@ -823,9 +830,16 @@ func TestFlowLiveFrames(t *testing.T) {
 	tt.SetSize(1600, 900)
 	tt.Advance(time.Second)
 	check("fast lights, wide", liveFrames)
+	// Behind another window the lights stand where they are, painted only
+	// as the view is built for the collector's reads.
 	tt.SetWindowActive(false)
-	tt.Advance(100 * time.Millisecond)
-	check("behind another window", liveFramesAside)
+	tt.Advance(time.Second)
+	s.fps = 0
+	phase := fmt.Sprint(s.phase)
+	if built, painted := second(); built > 3 || painted > built+1 || s.fps != 0 || fmt.Sprint(s.phase) != phase {
+		t.Errorf("behind another window: %d views built, %d paints in a second, at %v frames a second, lights at %s from %s",
+			built, painted, s.fps, fmt.Sprint(s.phase), phase)
+	}
 	tt.SetWindowActive(true)
 	tt.Advance(100 * time.Millisecond)
 	check("in front again", liveFrames)
@@ -852,7 +866,7 @@ func TestFlowLiveFrames(t *testing.T) {
 	// With less motion the lights stop once the view is built again.
 	a.calm = true
 	tt.Advance(time.Second)
-	phase := fmt.Sprint(s.phase)
+	phase = fmt.Sprint(s.phase)
 	if built, painted := second(); built > 3 || painted > built+1 || fmt.Sprint(s.phase) != phase {
 		t.Errorf("with less motion: %d views built, %d paints in a second, lights at %s from %s",
 			built, painted, fmt.Sprint(s.phase), phase)
@@ -891,6 +905,27 @@ func TestFlowLiveGlides(t *testing.T) {
 	// From where it was to the top, through places between.
 	if len(ys) < 5 || ys[1] < from-(from-to)/2 {
 		t.Errorf("from %v to %v by %v", from, to, ys)
+	}
+
+	// Behind another window a name takes its place at once, as it falls
+	// back: it does not glide there.
+	tt.SetWindowActive(false)
+	back.flows[2].Down, back.flows[0].Down = 0, 400<<20
+	ys = ys[:0]
+	for range 8 * 60 {
+		tt.Advance(time.Second / 60)
+		if len(ys) == 0 || n.y != ys[len(ys)-1] {
+			ys = append(ys, n.y)
+		}
+	}
+	if n.place == 0 || len(ys) < 2 {
+		t.Fatalf("github.com stays at %d, %v", n.place, ys)
+	}
+	for i := 1; i < len(ys); i++ {
+		if d := ys[i] - ys[i-1]; d < livePitch/2 && d > -livePitch/2 {
+			t.Errorf("behind another window github.com glides by %v", ys)
+			break
+		}
 	}
 }
 

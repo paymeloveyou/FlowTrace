@@ -54,11 +54,10 @@ const (
 	liveFull = 16 << 20
 	// liveFrames is how many frames a second the cards glide at, and the
 	// lights run at when one of them is fast; slow lights look as smooth
-	// at liveFramesSlow, and in a window behind another the lights run at
-	// liveFramesAside.
-	liveFrames      = 30
-	liveFramesSlow  = 20
-	liveFramesAside = 15
+	// at liveFramesSlow. In a window behind another they stand where they
+	// are.
+	liveFrames     = 30
+	liveFramesSlow = 20
 	// liveLight is how long a light is, in the length of its band.
 	liveLight = 0.2
 )
@@ -275,6 +274,17 @@ func (a *app) readLive(now time.Time) {
 			}
 		}
 	}
+	// Where the lights of a band have run is kept while its ends are: the
+	// names gone, so is it, else every way that ever carried would stay.
+	known := func(col int, name string) bool {
+		_, ok := s.nodes[col][name]
+		return ok || name == liveRest
+	}
+	for key := range s.phase {
+		if !known(key.stage, key.from) || !known(key.stage+1, key.to) {
+			delete(s.phase, key)
+		}
+	}
 }
 
 // outboundFlow reports whether a flow is what a kernel that counts by
@@ -472,11 +482,16 @@ func (a *app) flowLive(c *ui.Context) {
 			cardW := min(max((w-120)/3, 120), 200)
 			colX := [3]float32{0, (w - cardW) / 2, w - cardW}
 
+			// Behind another window nothing moves: the names take their
+			// places at once and the lights stand, while the bands and the
+			// numbers still follow each read, the view built for those alone.
+			run := c.WindowActive()
+
 			// The names with a place, gliding to it.
 			var cols [3][]*liveNode
 			var most float64
 			glide := float32(1)
-			if !still && dt > 0 {
+			if !still && run && dt > 0 {
 				glide = 1 - float32(math.Exp(float64(-dt/0.14)))
 			}
 			moving := false
@@ -490,7 +505,7 @@ func (a *app) flowLive(c *ui.Context) {
 						n.y, n.placed = to, true
 					} else if d := to - n.y; d > 0.5 || d < -0.5 {
 						n.y += d * glide
-						moving = true
+						moving = moving || glide < 1
 					} else {
 						n.y = to
 					}
@@ -556,9 +571,6 @@ func (a *app) flowLive(c *ui.Context) {
 					}
 				}
 			}
-			if !c.WindowActive() {
-				fps = liveFramesAside
-			}
 
 			area.Children(func() {
 				// Under the cards, the bands. The lights run on as they are
@@ -578,7 +590,7 @@ func (a *app) flowLive(c *ui.Context) {
 						for _, k := range bands[i] {
 							key := liveBandKey{i, k.from.name, k.to.name}
 							lights := !still && liveLit(k, focus)
-							if lights {
+							if lights && run {
 								s.phase[key] += dt / livePeriod(k.rate)
 								running = true
 							}
