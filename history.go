@@ -11,17 +11,36 @@ import (
 )
 
 // The history answers "from that day to now": the days of the year as a
-// calendar, darker the more traffic, in which a drag chooses days; what
-// the days chosen add up to; and the months, the weeks or the days of the
-// week as columns.
+// calendar, darker the more traffic, in which the last so many days are
+// chosen at a click or any days by a drag; what the days chosen add up to;
+// and the months, the weeks or the days of the week as columns.
 
-var histSpanWeeks = []int{historyWeeks, 26, 13}
+// histPresets are the quick choices of days: the last so many, to today.
+var histPresets = []struct {
+	name string
+	days int
+}{{"一个月", 30}, {"三个月", 90}, {"半年", 182}, {"全年", 365}}
 
 func (a *app) history(c *ui.Context) {
 	a.frame(c, true, func() {
 		pageTitle(c, "历史")
 		ui.Spacer(c)
-		glassSegmented(c, "span", &a.histSpan, rowHeight, "全年", "半年", "三个月").Label("日历的范围")
+		names := make([]string, len(histPresets))
+		for i, p := range histPresets {
+			names[i] = p.name
+		}
+		// None of them is lit while the days chosen are dragged out; one
+		// clicked then chooses its days again.
+		if a.selFrom.IsZero() {
+			glassSegmented(c, "span", &a.histSpan, rowHeight, names...).Label("选最近的日子")
+		} else {
+			pick := -1
+			glassSegmented(c, "span", &pick, rowHeight, names...).Label("选最近的日子")
+			if pick >= 0 {
+				a.histSpan, a.selFrom, a.selTo = pick, time.Time{}, time.Time{}
+				c.Invalidate()
+			}
+		}
 	}, func() {
 		a.calendarCard(c)
 		a.chosenDays(c)
@@ -46,20 +65,16 @@ func (h *historyData) day(day time.Time) (store.Totals, bool) {
 	return h.days[i], true
 }
 
-// selection is the days chosen, the first and the last, by default the
-// last 30 days since the first traffic.
+// selection is the days chosen, the first and the last: those dragged out,
+// or the last so many of the quick choice, by default 30. Days before the
+// first record are among them, drawn as they are, in outline.
 func (a *app) selection() (from, to time.Time) {
 	if !a.selFrom.IsZero() {
 		return a.selFrom, a.selTo
 	}
 	today := midnight(a.now())
-	from = today.AddDate(0, 0, -29)
-	if a.data.hasFirst {
-		if first := midnight(a.data.first.In(today.Location())); first.After(from) {
-			from = first
-		}
-	}
-	return from, today
+	n := histPresets[min(max(a.histSpan, 0), len(histPresets)-1)].days
+	return today.AddDate(0, 0, -(n - 1)), today
 }
 
 // calLabels is how wide the calendar's names of the days are, on its left.
@@ -68,11 +83,17 @@ const calLabels = 26
 // calMaxCell is how large a day of the calendar is at the most.
 const calMaxCell = 30
 
-// calendarCard is the calendar: weeks across, Monday to Sunday down.
+// calSweep is how long the days chosen take to grow or shrink to those of
+// another quick choice.
+const calSweep = 280 * time.Millisecond
+
+// calendarCard is the calendar: the year's weeks across, Monday to Sunday
+// down, always all of them, so that a day keeps its place whatever is
+// chosen.
 func (a *app) calendarCard(c *ui.Context) {
 	l := lookOf(c.Theme())
 	h := &a.data.hist
-	weeks := histSpanWeeks[min(max(a.histSpan, 0), 2)]
+	weeks := historyWeeks
 	today := midnight(a.now())
 	monday := today.AddDate(0, 0, -(int(today.Weekday())+6)%7)
 	first := monday.AddDate(0, 0, -7*(weeks-1))
@@ -106,14 +127,12 @@ func (a *app) calendarCard(c *ui.Context) {
 		return lv
 	}
 
-	// A day is as large whatever the span: as the year's weeks across the
-	// card make it, up to calMaxCell. The fewer weeks of a shorter span
-	// stand in the middle of the card, with as much room on either side.
+	// The weeks fill the card from its left, a day up to calMaxCell.
 	geom := func(w float32) (colW, rowH, left, top float32) {
 		top = 20
-		colW = min(max((w-calLabels)/float32(historyWeeks), 1), calMaxCell)
+		colW = min(max((w-calLabels)/float32(weeks), 1), calMaxCell)
 		rowH = colW
-		left = calLabels + max(w-calLabels-colW*float32(weeks), 0)/2
+		left = calLabels
 		return
 	}
 	hover := a.hotDay
@@ -176,6 +195,18 @@ func (a *app) calendarCard(c *ui.Context) {
 		}
 		from, to := a.selection()
 		drawn := a.drawn
+		// The days chosen as places in the calendar: they sweep to those of
+		// another quick choice, and follow a drag at once.
+		place := func(d time.Time) float32 { return float32(int(d.Sub(first).Hours()/24 + 0.5)) }
+		lo, hi := place(from), place(to)
+		if a.selecting {
+			lo, hi = grid.Jump("from", lo), grid.Jump("to", hi)
+		} else {
+			lo = grid.AnimateTo("from", lo, ui.Animation{Duration: calSweep})
+			hi = grid.AnimateTo("to", hi, ui.Animation{Duration: calSweep})
+		}
+		last := int(place(today))
+		edgeFrom, edgeTo := max(int(lo+0.5), 0), min(int(hi+0.5), last)
 		grid.Draw(func(p *ui.Painter, r ui.Rect) {
 			colW, rowH, left, top := geom(r.W)
 			least := min(colW, rowH)
@@ -202,13 +233,14 @@ func (a *app) calendarCard(c *ui.Context) {
 						continue
 					}
 					box := ui.Rect{X: r.X + left + float32(col)*colW, Y: r.Y + top + float32(row)*rowH, W: colW - gap, H: rowH - gap}
-					chosen := !d.Before(from) && !d.After(to)
+					i := col*7 + row
+					chosen := i >= edgeFrom && i <= edgeTo
 					if d.Before(recorded) {
 						// Before the first record: no day of traffic, not a
 						// day of none. Chosen, its outline is darker.
 						edge := l.faint
 						if chosen {
-							edge = l.mute
+							edge = l.mute.Alpha(0.45)
 						}
 						if show >= 0.02 {
 							p.Stroke(box, edge.Alpha(show), rad, 1)
@@ -217,7 +249,7 @@ func (a *app) calendarCard(c *ui.Context) {
 						t, _ := h.day(d)
 						color := l.heat[level(t.All().Bytes())]
 						if !chosen {
-							color = color.Alpha(0.38 * show)
+							color = color.Alpha(0.5 * show)
 						} else if show < 1 {
 							color = color.Alpha(show)
 						}
@@ -227,6 +259,9 @@ func (a *app) calendarCard(c *ui.Context) {
 						p.Stroke(ui.Rect{X: box.X - 1.5, Y: box.Y - 1.5, W: box.W + 3, H: box.H + 3}, l.ink, rad+1, 1.5)
 					}
 				}
+			}
+			if edgeFrom <= edgeTo && drawn >= 0.02 {
+				daysEdge(p, r.X+left, r.Y+top, colW, rowH, gap, edgeFrom, edgeTo, l.proxy.Alpha(drawn))
 			}
 		})
 		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
@@ -238,6 +273,39 @@ func (a *app) calendarCard(c *ui.Context) {
 			note(c, "多").FontSize(10)
 		})
 	})
+}
+
+// daysEdge draws the edge of the days lo to hi of the calendar, counted
+// from its first Monday, in the gaps around them: a box within a week, else
+// the shape of steps the weeks make, or two boxes where the two weeks only
+// touch at a corner. Its lines are bars, not a path (see charts.go).
+func daysEdge(p *ui.Painter, x, y, colW, rowH, gap float32, lo, hi int, color ui.Color) {
+	const w = 1.5
+	for _, ring := range edgeRings(lo, hi) {
+		for i, a := range ring {
+			b := ring[(i+1)%len(ring)]
+			ax, ay := x+float32(a[0])*colW-gap/2, y+float32(a[1])*rowH-gap/2
+			bx, by := x+float32(b[0])*colW-gap/2, y+float32(b[1])*rowH-gap/2
+			p.Fill(ui.Rect{X: min(ax, bx) - w/2, Y: min(ay, by) - w/2, W: abs32(bx-ax) + w, H: abs32(by-ay) + w}, color, 0)
+		}
+	}
+}
+
+// edgeRings are the rings round the days lo to hi, their corners as weeks
+// across and days down, between the days.
+func edgeRings(lo, hi int) [][][2]int {
+	c0, r0, c1, r1 := lo/7, lo%7, hi/7, hi%7
+	switch {
+	case c0 == c1:
+		return [][][2]int{{{c0, r0}, {c0 + 1, r0}, {c0 + 1, r1 + 1}, {c0, r1 + 1}}}
+	case c1 == c0+1 && r1 < r0:
+		return [][][2]int{
+			{{c0, r0}, {c0 + 1, r0}, {c0 + 1, 7}, {c0, 7}},
+			{{c1, 0}, {c1 + 1, 0}, {c1 + 1, r1 + 1}, {c1, r1 + 1}},
+		}
+	}
+	return [][][2]int{{{c0, r0}, {c0 + 1, r0}, {c0 + 1, 0}, {c1 + 1, 0},
+		{c1 + 1, r1 + 1}, {c1, r1 + 1}, {c1, 7}, {c0, 7}}}
 }
 
 // spanText writes a span of days: "11 月 24 日至 12 月 7 日，14 天".

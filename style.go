@@ -200,7 +200,7 @@ var (
 		line: ui.RGBA(24, 22, 18, 0.075), faint: ui.RGBA(24, 22, 18, 0.045),
 		hover: ui.RGBA(24, 22, 18, 0.038), press: ui.RGBA(24, 22, 18, 0.07),
 		tint: 0.14, halo: 0.06,
-		heat:    [6]ui.Color{ui.RGBA(28, 26, 22, 0.06), ui.Hex("#dce2f7"), ui.Hex("#b5c2ee"), ui.Hex("#899de2"), ui.Hex("#5f78d6"), ui.Hex("#3b50b4")},
+		heat:    [6]ui.Color{ui.RGBA(28, 26, 22, 0.06), ui.Hex("#bcc9f3"), ui.Hex("#92a4e7"), ui.Hex("#697eda"), ui.Hex("#485ac0"), ui.Hex("#2f3b97")},
 		hues:    [trendHues]ui.Color{ui.Hex("#4b64cf"), ui.Hex("#2494a6"), ui.Hex("#c4566c"), ui.Hex("#8468cc"), ui.Hex("#2d8f6b")},
 		surface: ui.Hex("#f6f5f1"),
 	}
@@ -596,7 +596,8 @@ func glassButton(c *ui.Context, label string, icon *ui.SVG, h float32) ui.Elemen
 
 // glassSegmented is a choice among a few, h high: a track of glass in which
 // the choice is a drop of brighter glass that slides from segment to
-// segment, with a little give, as liquid does.
+// segment, with a little give, as liquid does. While *selected is -1 none
+// is chosen and no drop shows, until a click chooses one.
 func glassSegmented(c *ui.Context, key any, selected *int, h float32, names ...string) ui.Element {
 	l := lookOf(c.Theme())
 	// The segments are of one width, the widest label's, so that the drop
@@ -612,13 +613,25 @@ func glassSegmented(c *ui.Context, key any, selected *int, h float32, names ...s
 		w = max(w, tw+around)
 	}
 	const pad = 3
-	seg := ui.SegmentedBase(c.Key(key), selected, len(names))
-	x := seg.Track.Spring("drop", float32(*selected)*w, ui.SpringOptions{Duration: 380 * time.Millisecond, Bounce: 0.18})
+	// With none chosen, the segments are bound to a choice of their own,
+	// thrown away: a click on one, seen as it is built, is what chooses.
+	none, bound := *selected < 0, selected
+	if none {
+		bound = new(int)
+	}
+	seg := ui.SegmentedBase(c.Key(key), bound, len(names))
+	pick := *bound
 	applyGlass(seg.Track.Height(h).Padding(pad).Radius(h/2).Shrink(0).AlignItems(ui.Stretch), l, glassKindControl).Children(func() {
-		applyLiquidDrop(ui.Box(c).Absolute().Top(pad).Left(pad+x).Size(w, h-2*pad).PassThrough().ZIndex(-1), l, concentric(h/2, pad))
+		if !none {
+			x := seg.Track.Spring("drop", float32(pick)*w, ui.SpringOptions{Duration: 380 * time.Millisecond, Bounce: 0.18})
+			applyLiquidDrop(ui.Box(c).Absolute().Top(pad).Left(pad+x).Size(w, h-2*pad).PassThrough().ZIndex(-1), l, concentric(h/2, pad))
+		}
 		for i, name := range names {
 			s := seg.Segment(i).Width(w).Radius(concentric(h/2, pad)).AlignItems(ui.Center).Justify(ui.Center)
-			chosen := i == *selected
+			if none && s.Clicked() {
+				*selected = i
+			}
+			chosen := !none && i == pick
 			s.Children(func() {
 				text := ui.Text(c, name).FontSize(13).NoWrap()
 				if chosen {

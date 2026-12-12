@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"image/png"
 	"math"
 	"os"
@@ -813,26 +814,57 @@ func TestHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	// The 14 days of the ledger, chosen as the days since the first.
-	if !hasTextContaining(tt, "已选 11 月 24 日至 12 月 7 日，14 天") {
+	// The last 30 days are chosen, those before the first record with them.
+	if !hasTextContaining(tt, "已选 11 月 8 日至 12 月 7 日，30 天") {
 		t.Errorf("the days chosen: %q", tt.Texts())
 	}
 	all := a.chosenTotals(a.selection())
 	if v, _ := splitBytes(all.All().Bytes()); !tt.HasText(v) {
 		t.Errorf("their total %s: %q", v, tt.Texts())
 	}
+	if !hasTextContaining(tt, "按有记录的 14 天") {
+		t.Errorf("the days counted: %q", tt.Texts())
+	}
 	snapshot(t, tt, "history")
-
-	// A drag over the calendar chooses days: here, the 3rd to the 5th of
-	// December, a Thursday to a Saturday of the last week but one.
-	grid, ok := tt.Find("每天的流量日历")
+	year, ok := tt.Find("每天的流量日历")
 	if !ok {
 		t.Fatal("no calendar")
 	}
-	cell := min((grid.W-26)/historyWeeks, 30)
+	cell := min((year.W-calLabels)/historyWeeks, calMaxCell)
 	at := func(col, row int) (float32, float32) {
-		return grid.X + 26 + (float32(col)+0.4)*cell, grid.Y + 20 + (float32(row)+0.4)*cell
+		return year.X + calLabels + (float32(col)+0.4)*cell, year.Y + 20 + (float32(row)+0.4)*cell
 	}
+
+	// A quick choice chooses the last so many days, and the calendar stays
+	// as it was: a day under the pointer is still the one drawn there.
+	for _, p := range []struct{ name, chosen string }{
+		{"三个月", "9 月 9 日至 12 月 7 日，90 天"},
+		{"半年", "6 月 9 日至 12 月 7 日，182 天"},
+		{"全年", "2025 年 12 月 8 日至 2026 年 12 月 7 日，365 天"},
+	} {
+		if err := tt.Click(p.name); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if !hasTextContaining(tt, "已选 "+p.chosen) {
+			t.Errorf("%s: %q", p.name, tt.Texts())
+		}
+		if grid, _ := tt.Find("每天的流量日历"); grid != year {
+			t.Errorf("%s: the calendar is at %+v, not %+v", p.name, grid, year)
+		}
+		// The last but one week's Thursday: the 3rd of December.
+		tt.Move(at(historyWeeks-2, 3))
+		tt.Frame()
+		if !hasTextContaining(tt, "12 月 3 日 周四：") {
+			t.Errorf("%s: under the pointer: %q", p.name, tt.Texts())
+		}
+		tt.Move(10, 10)
+		tt.Frame()
+		snapshot(t, tt, "history-"+map[string]string{"三个月": "quarter", "半年": "half", "全年": "year"}[p.name])
+	}
+
+	// A drag over the calendar chooses days: here, the 3rd to the 5th of
+	// December, a Thursday to a Saturday of the last week but one.
 	x0, y0 := at(historyWeeks-2, 3)
 	x1, y1 := at(historyWeeks-2, 5)
 	tt.Press(x0, y0)
@@ -850,50 +882,55 @@ func TestHistory(t *testing.T) {
 	if !hasTextContaining(tt, "已选 12 月 3 日至 12 月 5 日，3 天") {
 		t.Errorf("after the drag: %q", tt.Texts())
 	}
+	snapshot(t, tt, "history-dragged")
 	tt.SetDark(true)
 	tt.Frame()
 	snapshot(t, tt, "history-dark")
 	tt.SetDark(false)
 
-	// Fewer weeks keep the year's days as large, in the middle of the
-	// card; a day under the pointer is still the one drawn there.
-	for _, span := range []struct {
-		name  string
-		weeks int
-	}{{"半年", 26}, {"三个月", 13}} {
-		if err := tt.Click(span.name); err != nil {
-			t.Fatal(err)
-		}
-		tt.Frame()
-		grid, _ := tt.Find("每天的流量日历")
-		cell := min((grid.W-calLabels)/float32(historyWeeks), calMaxCell)
-		left := calLabels + (grid.W-calLabels-cell*float32(span.weeks))/2
-		if want := 20 + 7*max(cell, 10); math.Abs(float64(grid.H-want)) > 0.01 {
-			t.Errorf("%s: the calendar is %v high, as the year's would be %v", span.name, grid.H, want)
-		}
-		// The last but one week's Thursday: the 3rd of December.
-		tt.Move(grid.X+left+(float32(span.weeks-2)+0.5)*cell, grid.Y+20+3.5*cell)
-		tt.Frame()
-		if !hasTextContaining(tt, "12 月 3 日 周四：") {
-			t.Errorf("%s: under the pointer: %q", span.name, tt.Texts())
-		}
-		tt.Move(10, 10)
-		tt.Frame()
-		snapshot(t, tt, "history-"+map[int]string{26: "half", 13: "quarter"}[span.weeks])
-	}
+	// Then the quick choice last made, though no longer lit, chooses its
+	// days again.
 	if err := tt.Click("全年"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	tt.SetDark(true)
+	if !a.selFrom.IsZero() || !hasTextContaining(tt, "365 天") {
+		t.Errorf("全年 after the drag: from %s, %q", a.selFrom, tt.Texts())
+	}
+	if err := tt.Click("一个月"); err != nil {
+		t.Fatal(err)
+	}
 	tt.Frame()
 
 	if err := tt.Click("在排行里查看这些日子"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if a.page != pageRank || a.rangeIndex() != rangeCustom || a.customFrom.Format("01-02") != "12-03" {
+	if a.page != pageRank || a.rangeIndex() != rangeCustom || a.customFrom.Format("01-02") != "11-08" {
 		t.Errorf("page %q, range %q from %s", a.page, a.rangeName, a.customFrom)
+	}
+}
+
+// TestDaysEdge rings the days chosen: one ring round a week's days, the
+// steps of several weeks, or two rings where two weeks only touch at a
+// corner.
+func TestDaysEdge(t *testing.T) {
+	for _, c := range []struct {
+		lo, hi int
+		want   string
+	}{
+		{3, 5, "[[[0 3] [1 3] [1 6] [0 6]]]"},
+		{0, 6, "[[[0 0] [1 0] [1 7] [0 7]]]"},
+		{3, 20, "[[[0 3] [1 3] [1 0] [3 0] [3 7] [2 7] [2 7] [0 7]]]"},
+		{0, 13, "[[[0 0] [1 0] [1 0] [2 0] [2 7] [1 7] [1 7] [0 7]]]"},
+		{3, 11, "[[[0 3] [1 3] [1 0] [2 0] [2 5] [1 5] [1 7] [0 7]]]"},
+		{4, 9, "[[[0 4] [1 4] [1 7] [0 7]] [[1 0] [2 0] [2 3] [1 3]]]"},
+		{6, 7, "[[[0 6] [1 6] [1 7] [0 7]] [[1 0] [2 0] [2 1] [1 1]]]"},
+		{5, 8, "[[[0 5] [1 5] [1 7] [0 7]] [[1 0] [2 0] [2 2] [1 2]]]"},
+	} {
+		if got := fmt.Sprint(edgeRings(c.lo, c.hi)); got != c.want {
+			t.Errorf("days %d to %d: %s, want %s", c.lo, c.hi, got, c.want)
+		}
 	}
 }
 
