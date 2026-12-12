@@ -669,8 +669,6 @@ func (a *app) flowLive(c *ui.Context) {
 			})
 			if byOutbound {
 				note(c, "按出站统计的内核不列出连接。点一个出站，到排行里看它今天的明细。").FontSize(11)
-			} else {
-				note(c, "带子越宽，此刻的流量越多；光点沿着带子走，越快越多。点一个名称，到排行里看它今天的明细。").FontSize(11)
 			}
 
 			// The view again: soon while cards glide, else when the collector
