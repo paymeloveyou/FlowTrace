@@ -596,8 +596,7 @@ func glassButton(c *ui.Context, label string, icon *ui.SVG, h float32) ui.Elemen
 
 // glassSegmented is a choice among a few, h high: a track of glass in which
 // the choice is a drop of brighter glass that slides from segment to
-// segment, with a little give, as liquid does. While *selected is -1 none
-// is chosen and no drop shows, until a click chooses one.
+// segment, with a little give, as liquid does.
 func glassSegmented(c *ui.Context, key any, selected *int, h float32, names ...string) ui.Element {
 	l := lookOf(c.Theme())
 	// The segments are of one width, the widest label's, so that the drop
@@ -613,25 +612,13 @@ func glassSegmented(c *ui.Context, key any, selected *int, h float32, names ...s
 		w = max(w, tw+around)
 	}
 	const pad = 3
-	// With none chosen, the segments are bound to a choice of their own,
-	// thrown away: a click on one, seen as it is built, is what chooses.
-	none, bound := *selected < 0, selected
-	if none {
-		bound = new(int)
-	}
-	seg := ui.SegmentedBase(c.Key(key), bound, len(names))
-	pick := *bound
+	seg := ui.SegmentedBase(c.Key(key), selected, len(names))
+	x := seg.Track.Spring("drop", float32(*selected)*w, ui.SpringOptions{Duration: 380 * time.Millisecond, Bounce: 0.18})
 	applyGlass(seg.Track.Height(h).Padding(pad).Radius(h/2).Shrink(0).AlignItems(ui.Stretch), l, glassKindControl).Children(func() {
-		if !none {
-			x := seg.Track.Spring("drop", float32(pick)*w, ui.SpringOptions{Duration: 380 * time.Millisecond, Bounce: 0.18})
-			applyLiquidDrop(ui.Box(c).Absolute().Top(pad).Left(pad+x).Size(w, h-2*pad).PassThrough().ZIndex(-1), l, concentric(h/2, pad))
-		}
+		applyLiquidDrop(ui.Box(c).Absolute().Top(pad).Left(pad+x).Size(w, h-2*pad).PassThrough().ZIndex(-1), l, concentric(h/2, pad))
 		for i, name := range names {
 			s := seg.Segment(i).Width(w).Radius(concentric(h/2, pad)).AlignItems(ui.Center).Justify(ui.Center)
-			if none && s.Clicked() {
-				*selected = i
-			}
-			chosen := !none && i == pick
+			chosen := i == *selected
 			s.Children(func() {
 				text := ui.Text(c, name).FontSize(13).NoWrap()
 				if chosen {

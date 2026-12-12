@@ -130,12 +130,6 @@ type app struct {
 	period     int
 	flowPeriod int
 
-	// The history: how much of the year shows, and the days chosen.
-	histSpan       int
-	selFrom, selTo time.Time
-	selecting      bool
-	selAnchor      time.Time
-
 	// The ranking.
 	rangeName  string // one of rangeNames
 	customFrom time.Time

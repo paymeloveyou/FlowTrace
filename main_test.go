@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"image/png"
 	"math"
 	"os"
@@ -814,121 +813,86 @@ func TestHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	// The last 30 days are chosen, those before the first record with them.
-	if !hasTextContaining(tt, "已选 11 月 8 日至 12 月 7 日，30 天") {
-		t.Errorf("the days chosen: %q", tt.Texts())
+	// The year the calendar shows, from the Monday 52 weeks back, and what
+	// it adds up to.
+	from, to := a.calendarDays()
+	if from.Format("2006-01-02") != "2025-12-08" || to.Format("2006-01-02") != "2026-12-07" {
+		t.Errorf("the calendar's days: %s to %s", from, to)
 	}
-	all := a.chosenTotals(a.selection())
-	if v, _ := splitBytes(all.All().Bytes()); !tt.HasText(v) {
-		t.Errorf("their total %s: %q", v, tt.Texts())
+	all := a.daysTotals(from, to)
+	if !hasTextContaining(tt, "过去一年，共 "+formatBytes(all.All().Bytes())) {
+		t.Errorf("the year: %q", tt.Texts())
 	}
 	if !hasTextContaining(tt, "按有记录的 14 天") {
 		t.Errorf("the days counted: %q", tt.Texts())
 	}
+	for _, gone := range []string{"一个月", "全年", "按住拖动"} {
+		if hasTextContaining(tt, gone) {
+			t.Errorf("%q still shows", gone)
+		}
+	}
 	snapshot(t, tt, "history")
-	year, ok := tt.Find("每天的流量日历")
+
+	grid, ok := tt.Find("每天的流量日历")
 	if !ok {
 		t.Fatal("no calendar")
 	}
-	cell := min((year.W-calLabels)/historyWeeks, calMaxCell)
+	cell := min((grid.W-calLabels)/historyWeeks, calMaxCell)
 	at := func(col, row int) (float32, float32) {
-		return year.X + calLabels + (float32(col)+0.4)*cell, year.Y + 20 + (float32(row)+0.4)*cell
+		return grid.X + calLabels + (float32(col)+0.4)*cell, grid.Y + 20 + (float32(row)+0.4)*cell
 	}
 
-	// A quick choice chooses the last so many days, and the calendar stays
-	// as it was: a day under the pointer is still the one drawn there.
-	for _, p := range []struct{ name, chosen string }{
-		{"三个月", "9 月 9 日至 12 月 7 日，90 天"},
-		{"半年", "6 月 9 日至 12 月 7 日，182 天"},
-		{"全年", "2025 年 12 月 8 日至 2026 年 12 月 7 日，365 天"},
-	} {
-		if err := tt.Click(p.name); err != nil {
-			t.Fatal(err)
+	// A day under the pointer is told of in a tip; the last but one week's
+	// Thursday is the 3rd of December.
+	tt.Move(at(historyWeeks-2, 3))
+	tt.Frame()
+	day, _ := a.data.hist.day(time.Date(2026, 12, 3, 0, 0, 0, 0, time.Local))
+	for _, s := range []string{"2026 年 12 月 3 日 周四", formatBytes(day.All().Bytes()), formatBytes(day.Proxy.Bytes()), "直连"} {
+		if !hasTextContaining(tt, s) {
+			t.Errorf("the tip of the 3rd of December: no %q in %q", s, tt.Texts())
 		}
-		tt.Frame()
-		if !hasTextContaining(tt, "已选 "+p.chosen) {
-			t.Errorf("%s: %q", p.name, tt.Texts())
-		}
-		if grid, _ := tt.Find("每天的流量日历"); grid != year {
-			t.Errorf("%s: the calendar is at %+v, not %+v", p.name, grid, year)
-		}
-		// The last but one week's Thursday: the 3rd of December.
-		tt.Move(at(historyWeeks-2, 3))
-		tt.Frame()
-		if !hasTextContaining(tt, "12 月 3 日 周四：") {
-			t.Errorf("%s: under the pointer: %q", p.name, tt.Texts())
-		}
-		tt.Move(10, 10)
-		tt.Frame()
-		snapshot(t, tt, "history-"+map[string]string{"三个月": "quarter", "半年": "half", "全年": "year"}[p.name])
 	}
-
-	// A drag over the calendar chooses days: here, the 3rd to the 5th of
-	// December, a Thursday to a Saturday of the last week but one.
-	x0, y0 := at(historyWeeks-2, 3)
-	x1, y1 := at(historyWeeks-2, 5)
-	tt.Press(x0, y0)
+	snapshot(t, tt, "history-tip")
+	// A press chooses nothing.
+	x, y := at(historyWeeks-2, 3)
+	tt.Press(x, y)
 	tt.Frame()
-	tt.Move(x1, y1)
+	tt.Move(at(historyWeeks-2, 5))
 	tt.Frame()
-	tt.Release(x1, y1)
+	tt.Release(at(historyWeeks-2, 5))
 	tt.Frame()
+	if !hasTextContaining(tt, "过去一年，共 "+formatBytes(all.All().Bytes())) {
+		t.Errorf("after a drag: %q", tt.Texts())
+	}
+	// Today, and a day before the first record, at the left, whose tip
+	// stands at its right.
+	tt.Move(at(historyWeeks-1, 0))
+	tt.Frame()
+	if !hasTextContaining(tt, "2026 年 12 月 7 日 周一，今天") {
+		t.Errorf("today's tip: %q", tt.Texts())
+	}
+	tt.Move(at(1, 6))
+	tt.Frame()
+	if !hasTextContaining(tt, "2025 年 12 月 21 日 周日") || !hasTextContaining(tt, "还没有开始记录") {
+		t.Errorf("the tip of a day before the record: %q", tt.Texts())
+	}
+	snapshot(t, tt, "history-tip-early")
 	tt.Move(10, 10)
 	tt.Frame()
-	from, to := a.selection()
-	if from.Format("01-02") != "12-03" || to.Format("01-02") != "12-05" {
-		t.Errorf("chose %s to %s", from, to)
+	if hasTextContaining(tt, "还没有开始记录") {
+		t.Errorf("the tip stays: %q", tt.Texts())
 	}
-	if !hasTextContaining(tt, "已选 12 月 3 日至 12 月 5 日，3 天") {
-		t.Errorf("after the drag: %q", tt.Texts())
-	}
-	snapshot(t, tt, "history-dragged")
 	tt.SetDark(true)
 	tt.Frame()
 	snapshot(t, tt, "history-dark")
 	tt.SetDark(false)
 
-	// Then the quick choice last made, though no longer lit, chooses its
-	// days again.
-	if err := tt.Click("全年"); err != nil {
+	if err := tt.Click("在排行里查看这一年"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !a.selFrom.IsZero() || !hasTextContaining(tt, "365 天") {
-		t.Errorf("全年 after the drag: from %s, %q", a.selFrom, tt.Texts())
-	}
-	if err := tt.Click("一个月"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-
-	if err := tt.Click("在排行里查看这些日子"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if a.page != pageRank || a.rangeIndex() != rangeCustom || a.customFrom.Format("01-02") != "11-08" {
+	if a.page != pageRank || a.rangeIndex() != rangeCustom || a.customFrom.Format("2006-01-02") != "2025-12-08" {
 		t.Errorf("page %q, range %q from %s", a.page, a.rangeName, a.customFrom)
-	}
-}
-
-// TestWashBoxes lays the wash under the days chosen once: a box within a
-// week, else the first week's days, the whole weeks between and the last
-// week's.
-func TestWashBoxes(t *testing.T) {
-	for _, c := range []struct {
-		lo, hi int
-		want   string
-	}{
-		{3, 5, "[[0 3 1 6]]"},
-		{0, 6, "[[0 0 1 7]]"},
-		{3, 11, "[[0 3 1 7] [1 0 2 5]]"},
-		{6, 7, "[[0 6 1 7] [1 0 2 1]]"},
-		{3, 20, "[[0 3 1 7] [1 0 2 7] [2 0 3 7]]"},
-		{0, 364, "[[0 0 1 7] [1 0 52 7] [52 0 53 1]]"},
-	} {
-		if got := fmt.Sprint(washBoxes(c.lo, c.hi)); got != c.want {
-			t.Errorf("days %d to %d: %s, want %s", c.lo, c.hi, got, c.want)
-		}
 	}
 }
 
