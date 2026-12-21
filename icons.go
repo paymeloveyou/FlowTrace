@@ -1,11 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"embed"
-	"image"
-	"image/color"
-	"image/png"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -17,6 +13,22 @@ import (
 //
 //go:embed assets/kubai
 var kubai embed.FS
+
+//go:embed assets/app-mark.png
+var appMarkPNG []byte
+
+//go:embed assets/tray-icon.png
+var trayIconPNG []byte
+
+func mustBitmap(b []byte) *ui.Bitmap {
+	img, err := ui.DecodeBitmap(b)
+	if err != nil {
+		panic(err)
+	}
+	return img
+}
+
+var appMark = mustBitmap(appMarkPNG)
 
 func kubaiIcon(style, name string) *ui.SVG {
 	b, err := kubai.ReadFile("assets/kubai/" + style + "/" + name + ".svg")
@@ -69,26 +81,8 @@ func lineIcon(d string) *ui.SVG {
 		`<path d="` + d + `" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`))
 }
 
-// trayIcon draws the notification area's icon: three bars of a chart, in
-// the indigo of proxied traffic, between its shade by day and by night, to
-// show on light and dark taskbars alike.
+// trayIcon returns the notification area's icon: the Fluid F mark without
+// its backdrop, readable on both light and dark Windows taskbars.
 func trayIcon() []byte {
-	const size = 32
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	ink := color.NRGBA{R: 0x5f, G: 0x78, B: 0xe2, A: 0xff}
-	bars := []struct{ x, top int }{{4, 18}, {13, 9}, {22, 3}}
-	for _, b := range bars {
-		for y := b.top; y < 29; y++ {
-			for x := b.x; x < b.x+6; x++ {
-				// Round the top corners by a pixel.
-				if y == b.top && (x == b.x || x == b.x+5) {
-					continue
-				}
-				img.SetNRGBA(x, y, ink)
-			}
-		}
-	}
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
+	return trayIconPNG
 }

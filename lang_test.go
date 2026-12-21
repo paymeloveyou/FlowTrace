@@ -65,6 +65,18 @@ func TestEnglish(t *testing.T) {
 	chinese("Flow totals")
 	snapshot(t, tt, "english-flow-totals")
 
+	// Tooltips and folded flow labels also follow English.
+	if strings.ContainsFunc(unattributedHelp(), func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
+		t.Errorf("unattributedHelp in English: %q", unattributedHelp())
+	}
+	otherFlow := flowModel{
+		left:  []flowNode{{Name: otherName, Bytes: 100, Peers: 2}},
+		total: 100,
+	}
+	if s := flowHeadline(otherFlow, flowPairs[0], -1, 0, -1); strings.ContainsFunc(s, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
+		t.Errorf("flowHeadline for otherName in English: %q", s)
+	}
+
 	// The range of the ranking is kept by name: it follows the language.
 	a.rank(a.by(), range7Days)
 	tt.Frame()

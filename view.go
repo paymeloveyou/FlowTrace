@@ -10,8 +10,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const unattributedHelp = "未归属：两次读取之间就已经结束的连接所产生的流量。" +
-	"内核的总量里有它，但已无从得知它属于哪个域名和节点，所以单独列出，保证总数不丢。"
+func unattributedHelp() string {
+	return tr(
+		"未归属：两次读取之间就已经结束的连接所产生的流量。内核的总量里有它，但已无从得知它属于哪个域名和节点，所以单独列出，保证总数不丢。",
+		"Unattributed: traffic from connections that closed between two polls. It is counted in the kernel's total, though no longer tied to any domain or node, so it is shown on its own to keep the total intact.",
+	)
+}
 
 // unattributedMuch is the part of all traffic, one in so many, from which
 // on what is booked to no one is said under the ranking too.
@@ -202,24 +206,7 @@ func (a *app) sidebar(c *ui.Context) {
 		// Crisp 1px right divider separating the flush rail from the page.
 		ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Width(1).PassThrough().Background(divider)
 		ui.Row(c).Height(rowHeight).Padding(0, 6).Gap(10).AlignItems(ui.Center).Children(func() {
-			// The mark: a crystal in the colors of traffic, from a light indigo
-			// through the indigo of the proxies to the sand of what goes direct,
-			// light along its upper left and over its top, glowing a little.
-			white := ui.RGB(255, 255, 255)
-			ui.Box(c).Size(28, 28).Radius(sidebarItemRadius).Shrink(0).Center().
-				LinearGradient(ui.LinearGradient{Angle: 135, Oklab: true, Stops: []ui.GradientStop{
-					{Color: ui.Hex("#8397e8"), At: 0}, {Color: ui.Hex("#4b64cf"), At: 0.52}, {Color: ui.Hex("#c29b62"), At: 1},
-				}}).
-				Border(1, white).BorderLinearGradient(rimGradient(white.Alpha(0.85), white.Alpha(0.18), white.Alpha(0.42))).
-				InsetShadow(0, 1, 1, 0, white.Alpha(0.55)).
-				Shadow(0, 4, 12, -2, ui.RGBA(75, 100, 207, 0.40)).Shadow(0, 1, 2, 0, l.shadowNear).
-				Draw(func(p *ui.Painter, r ui.Rect) {
-					// The light over its top, within its border.
-					p.FillGradient(ui.Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H * 0.5},
-						ui.LinearGradient{Angle: 180, From: white.Alpha(0.38), To: white.Alpha(0)}, 6)
-				}).Children(func() {
-				ui.Icon(c, iconLive).Size(16, 16).TextColor(white)
-			})
+			ui.Image(c, appMark).Size(30, 30).Shrink(0)
 			ui.Text(c, "FlowTrace").FontSize(15).FontWeight(600).NoWrap()
 		})
 		ui.Column(c).Padding(gapRow, 0, 0, 0).Gap(2).Label(tr("页面", "Pages")).Children(func() {

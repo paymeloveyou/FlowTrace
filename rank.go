@@ -214,7 +214,7 @@ func (a *app) rankSummary(c *ui.Context, li *listing) {
 					if n := d.totals.Unattributed.Bytes(); n > 0 {
 						// So that the kinds add up to the total.
 						fig(tr("未归属", "Unattributed"), formatBytes(n), l.other,
-							fmt.Sprintf(tr("占这段时间的 %s，不在下面的名称里。", "%s of this period, under none of the names below."), formatShare(n, all.Bytes())), unattributedHelp)
+							fmt.Sprintf(tr("占这段时间的 %s，不在下面的名称里。", "%s of this period, under none of the names below."), formatShare(n, all.Bytes())), unattributedHelp())
 					}
 					fig(tr("上传", "Upload"), formatBytes(all.Upload), ui.Color{})
 					fig(tr("下载", "Download"), formatBytes(all.Download), ui.Color{})

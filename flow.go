@@ -179,7 +179,7 @@ func (a *app) flow(c *ui.Context) {
 	// What a name of a side shows as.
 	show := func(d store.Dim, name string) string {
 		if name == otherName {
-			return name
+			return tr("其他", "Others")
 		}
 		return displayName(d, name)
 	}
@@ -384,7 +384,7 @@ func boolf(b bool, v float32) float32 {
 func flowHeadline(m flowModel, pair flowPair, link, left, right int) string {
 	show := func(d store.Dim, name string) string {
 		if name == otherName {
-			return name
+			return tr("其他", "Others")
 		}
 		return displayName(d, name)
 	}
