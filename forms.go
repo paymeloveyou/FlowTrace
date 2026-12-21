@@ -47,12 +47,17 @@ const (
 	spansWeekdays        // an average Monday, Tuesday and on
 )
 
-var (
-	rankFormNames    = []string{"列表", "树图", "走势"}
-	clockFormNames   = []string{"钟面", "柱状"}
-	domainsFormNames = []string{"树图", "列表"}
-	spansFormNames   = []string{"按月", "按周", "按天"}
-)
+func rankFormNames() []string {
+	return []string{tr("列表", "List"), tr("树图", "Treemap"), tr("走势", "Trends")}
+}
+
+func clockFormNames() []string { return []string{tr("钟面", "Clock"), tr("柱状", "Bars")} }
+
+func domainsFormNames() []string { return []string{tr("树图", "Treemap"), tr("列表", "List")} }
+
+func spansFormNames() []string {
+	return []string{tr("按月", "Monthly"), tr("按周", "Weekly"), tr("按天", "By weekday")}
+}
 
 // flowPair is the two dimensions a flow goes between.
 type flowPair struct {
@@ -69,7 +74,7 @@ var flowPairs = []flowPair{
 	{store.DimProcess, store.DimNode},
 }
 
-func (p flowPair) name() string { return dimNames[p.From] + " → " + dimNames[p.To] }
+func (p flowPair) name() string { return dimName(p.From) + " → " + dimName(p.To) }
 
 // pair is the flow chosen.
 func (f forms) pair() flowPair { return flowPairs[f.Flow] }
@@ -93,12 +98,12 @@ func formsOf(s string) forms {
 			*v = 0
 		}
 	}
-	fit(&f.Rank, len(rankFormNames))
-	fit(&f.Clock, len(clockFormNames))
-	fit(&f.Domains, len(domainsFormNames))
+	fit(&f.Rank, len(rankFormNames()))
+	fit(&f.Clock, len(clockFormNames()))
+	fit(&f.Domains, len(domainsFormNames()))
 	fit(&f.Flow, len(flowPairs))
-	fit(&f.Spans, len(spansFormNames))
-	fit(&f.FlowView, len(flowViewNames))
+	fit(&f.Spans, len(spansFormNames()))
+	fit(&f.FlowView, len(flowViewNames()))
 	return f
 }
 
@@ -110,7 +115,7 @@ func (a *app) keepForms() {
 	}
 	a.formSaved = s
 	if err := a.st.SetSetting(formSetting, s); err != nil {
-		a.settingsErr = "保存设置失败：" + err.Error()
+		a.settingsErr = tr("保存设置失败：", "Could not save the setting: ") + err.Error()
 	}
 }
 
@@ -237,7 +242,7 @@ func mapTiles(items []mapItem, rest mapItem, area float64, most int) []mapItem {
 		rest.Rest++
 	}
 	if rest.Rest > 0 && rest.Bytes > 0 {
-		rest.Name = fmt.Sprintf("其他 %d 个", rest.Rest)
+		rest.Name = fmt.Sprintf(tr("其他 %d 个", "%d others"), rest.Rest)
 		out = append(out, rest)
 	}
 	return out
@@ -445,9 +450,9 @@ type mapTileOpts struct {
 func (a *app) mapTileEx(c *ui.Context, it *mapItem, r ui.Rect, rank, of int, whole int64, lines map[string][]int64, w, h, shown float32, opts mapTileOpts) (clicked, rightClicked, lined bool) {
 	l := lookOf(c.Theme())
 	baseColor := a.nodeColor(l, it.Node, it.Proxied)
-	kind, key := "直连", "d:"+it.Key
+	kind, key := tr("直连", "Direct"), "d:"+it.Key
 	if it.Proxied {
-		kind, key = "代理", "p:"+it.Key
+		kind, key = tr("代理", "Proxy"), "p:"+it.Key
 	}
 	// via is the node it left by, where its own name does not say it.
 	via := ""
@@ -456,16 +461,16 @@ func (a *app) mapTileEx(c *ui.Context, it *mapItem, r ui.Rect, rank, of int, who
 	}
 	how := kind
 	if via != "" {
-		how += "，经 " + via
+		how += tr("，经 ", " via ") + via
 	}
 	if it.Rest > 0 {
 		// The rest of a kind left by more than one node.
 		key, baseColor = kind+" rest", restColor(l, it.Proxied)
 	}
 	bytes, share := formatBytes(it.Bytes), formatShare(it.Bytes, whole)
-	shareText := "占 " + share
+	shareText := tr("占 ", "") + share
 	if opts.parentName != "" {
-		shareText = "占 " + opts.parentName + " " + share
+		shareText = tr("占 ", "") + opts.parentName + " " + share
 	}
 	cell := ui.Box(c.Key(opts.keyPrefix + key)).Absolute().LeftPercent(100 * r.X / w).TopPercent(100 * r.Y / h).
 		WidthPercent(100 * r.W / w).HeightPercent(100 * r.H / h).Padding(mapGap / 2)
@@ -498,7 +503,7 @@ func (a *app) mapTileEx(c *ui.Context, it *mapItem, r ui.Rect, rank, of int, who
 	cell.Children(func() {
 		tile := ui.ButtonBase(c.Key("tile")).Fill().Radius(mapTileRadius(tw, th)).Clip().
 			Column().AlignItems(ui.Start).Justify(ui.Start).
-			Label(it.Name + " " + bytes).Tooltip(it.Name + "：" + bytes + "，" + shareText + "，" + how)
+			Label(it.Name + " " + bytes).Tooltip(it.Name + tr("：", ": ") + bytes + tr("，", ", ") + shareText + tr("，", ", ") + how)
 		hot := tile.Hovered()
 		color := baseColor
 		op := shown

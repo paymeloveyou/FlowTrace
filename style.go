@@ -557,7 +557,7 @@ func searchField(c *ui.Context, key any, query *string, ref *ui.Handle, placehol
 		clear := in.Shortcut(0, ui.KeyEscape) && *query != ""
 		if *query != "" {
 			b := ui.ButtonBase(c.Key("clear")).Size(h-8, h-8).Radius((h - 8) / 2).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).
-				Label("清除搜索").Tooltip("清除搜索")
+				Label(tr("清除搜索", "Clear search")).Tooltip(tr("清除搜索", "Clear search"))
 			if b.Hovered() {
 				b.Background(l.hover)
 			}

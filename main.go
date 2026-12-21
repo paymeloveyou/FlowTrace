@@ -20,8 +20,10 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	// MyGo's own words, its calendars' and menus', in Chinese.
+	_ "github.com/egoist/mygo/locales/zh-Hans"
+
 	"flowtrace/internal/collector"
-	"flowtrace/internal/quota"
 	"flowtrace/internal/store"
 )
 
@@ -114,14 +116,11 @@ func main() {
 	path := filepath.Join(dir, "flowtrace.db")
 	st, err := store.Open(path)
 	if err != nil {
-		fatal("打不开数据库 " + path + "：\n" + err.Error())
+		fatal(tr("打不开数据库 ", "Cannot open the database ") + path + tr("：\n", ":\n") + err.Error())
 	}
-	// The clients on this computer are asked, through the files they keep,
-	// what they last heard of their subscriptions' plans: read alone, for
-	// the profile in use and its numbers (quota.DiscoverClientSubs).
-	col, err := collector.New(collector.Options{Store: st, Logf: log.Printf, ClientSubs: quota.DiscoverClientSubs})
+	col, err := collector.New(collector.Options{Store: st, Logf: log.Printf})
 	if err != nil {
-		fatal("读不了设置：\n" + err.Error())
+		fatal(tr("读不了设置：\n", "Cannot read the settings:\n") + err.Error())
 	}
 
 	// The collector runs from here to the end, whether a window is open
@@ -137,7 +136,6 @@ func main() {
 
 	s := &shell{st: st, col: col, own: own}
 	s.app = newApp(st, col, path)
-	s.app.links = &clientLinks{read: quota.DiscoverClientLinks}
 	s.app.update = func(fn func()) {
 		mygo.RunOnMain(func() {
 			fn()
@@ -175,7 +173,23 @@ func main() {
 	})
 	// The system may end the process as soon as this returns, at logout.
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { stop() })
-	mygo.App.WhenReady(func() { s.ready(*hidden) })
+	// The interface speaks Chinese or English, as the user reads, or as
+	// the settings chose: MyGo keeps the choice, and says when the
+	// language changes.
+	mygo.App.SetLanguages("en", "zh-Hans")
+	s.app.setLocale = mygo.App.SetLocale
+	mygo.App.OnLocaleChanged(func(locale string) {
+		s.app.speaks(locale)
+		if s.win != nil {
+			s.win.Invalidate()
+		}
+	})
+	mygo.App.WhenReady(func() {
+		s.app.language = languageOf(mygo.App.ChosenLocale())
+		s.app.languageKept = s.app.language
+		s.app.speaks(mygo.App.Locale())
+		s.ready(*hidden)
+	})
 	if err := mygo.App.Run(); err != nil {
 		log.Print(err)
 	}
@@ -239,6 +253,24 @@ func (s *shell) ready(hidden bool) {
 	}
 }
 
+// The window's least size, with its pages; and while the live flow's card
+// has it alone, which reads at a panel's size.
+const (
+	windowMinW, windowMinH = 860, 600
+	soloMinW, soloMinH     = 520, 340
+)
+
+// atLeast makes a window that is smaller than its usual least size that
+// size, where the user sizes it.
+func atLeast(win *mygo.Window) {
+	if win.IsMaximized() || win.IsFullScreen() {
+		return
+	}
+	if w, h := win.Size(); w < windowMinW || h < windowMinH {
+		win.SetSize(max(w, windowMinW), max(h, windowMinH))
+	}
+}
+
 // open shows the window, making it if it is closed. The window lives only
 // while it shows: closed, it holds no memory and draws nothing.
 func (s *shell) open() {
@@ -255,8 +287,8 @@ func (s *shell) open() {
 		Title:     "FlowTrace",
 		Width:     1060,
 		Height:    740,
-		MinWidth:  860,
-		MinHeight: 600,
+		MinWidth:  windowMinW,
+		MinHeight: windowMinH,
 		StateKey:  "main",
 		// The view draws to the top of the window, under its buttons: the
 		// window is one field of color for the glass to lie on.
@@ -264,12 +296,33 @@ func (s *shell) open() {
 		Content:       ui.View(s.app.view),
 	})
 	win := s.win
-	// While some of it shows, the live rate moves every second, the numbers
-	// of the store follow the traffic every few, and the plans'
-	// subscriptions are asked anew once what they said grows old. Where
-	// nothing of it shows, minimized or under other windows, it draws
-	// nothing, as what moves in it only moves to be looked at; it draws at
-	// once when it shows again.
+	// A window that was left small, while a card had it alone, opens at
+	// its usual least size: it opens with its pages.
+	s.app.solo, s.app.pinned = false, false
+	atLeast(win)
+	// While a card has it alone it may be as small as a panel beside the
+	// others, and over them; given back, it is its usual least size again.
+	s.app.soloWindow = func(on bool) {
+		if s.win != win {
+			return
+		}
+		if on {
+			win.SetMinimumSize(soloMinW, soloMinH)
+			return
+		}
+		win.SetMinimumSize(windowMinW, windowMinH)
+		atLeast(win)
+	}
+	s.app.pinWindow = func(on bool) {
+		if s.win == win {
+			win.SetAlwaysOnTop(on)
+		}
+	}
+	// While some of it shows, the live rate moves every second, and the
+	// numbers of the store follow the traffic every few. Where nothing of it
+	// shows, minimized or under other windows, it draws nothing, as what
+	// moves in it only moves to be looked at; it draws at once when it shows
+	// again.
 	var unseen atomic.Bool
 	s.app.unseen = unseen.Load
 	tick := func() {
@@ -277,7 +330,6 @@ func (s *shell) open() {
 			return
 		}
 		now := time.Now()
-		s.app.autoSyncQuota(now)
 		if s.app.refreshDue(now) {
 			s.app.ask(true)
 		}
@@ -342,11 +394,11 @@ func (s *shell) open() {
 // menu opens the icon's menu, on a right click.
 func (s *shell) menu() {
 	items := []*mygo.MenuItem{
-		{Label: "打开统计窗口", Click: func(*mygo.MenuItem, *mygo.Window) { s.open() }},
+		{Label: tr("打开统计窗口", "Open FlowTrace"), Click: func(*mygo.MenuItem, *mygo.Window) { s.open() }},
 	}
 	if s.own {
 		items = append(items, &mygo.MenuItem{
-			Label: "开机自启", Type: mygo.MenuItemCheckbox, Checked: mygo.App.OpenAtLogin(),
+			Label: tr("开机自启", "Open at login"), Type: mygo.MenuItemCheckbox, Checked: mygo.App.OpenAtLogin(),
 			Click: func(it *mygo.MenuItem, _ *mygo.Window) {
 				if err := mygo.App.SetOpenAtLogin(!mygo.App.OpenAtLogin()); err != nil {
 					log.Print("open at login: ", err)
@@ -354,7 +406,7 @@ func (s *shell) menu() {
 			},
 		})
 	}
-	items = append(items, mygo.Separator(), &mygo.MenuItem{Label: "退出 FlowTrace", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }})
+	items = append(items, mygo.Separator(), &mygo.MenuItem{Label: tr("退出 FlowTrace", "Quit FlowTrace"), Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }})
 	// Set for this popup alone, so that a click still opens the window.
 	s.tray.SetMenu(mygo.NewMenu(items))
 	defer s.tray.SetMenu(nil)
@@ -399,7 +451,7 @@ func (p *tipper) next(now time.Time) (tip string, changed bool) {
 		p.day, p.at, p.read, p.total = today, g, err == nil, t
 	}
 	if p.read {
-		lines = append(lines, "今天 "+formatBytes(p.total.All().Bytes()))
+		lines = append(lines, tr("今天 ", "Today ")+formatBytes(p.total.All().Bytes()))
 	}
 	connected := false
 	for _, st := range p.status() {
@@ -409,7 +461,7 @@ func (p *tipper) next(now time.Time) (tip string, changed bool) {
 		}
 	}
 	if !connected {
-		lines = append(lines, "等待内核运行…")
+		lines = append(lines, tr("等待内核运行…", "Waiting for a kernel…"))
 	}
 	tip = appName + "\n" + strings.Join(lines, "\n")
 	changed = tip != p.tip

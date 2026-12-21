@@ -70,22 +70,5 @@ type NamedKernel interface {
 	Kernel() string
 }
 
-// SubscriptionInfo is quota metadata reported by a kernel's proxy provider:
-// what the subscription says was used of how much, as the provider's server
-// last told the kernel.
-type SubscriptionInfo struct {
-	Provider string
-	Upload   int64
-	Download int64
-	Total    int64
-	Expire   int64 // Unix timestamp, 0 when unset
-}
-
-// SubscriptionReader is optionally implemented by a Source that can report
-// proxy-provider subscription quotas (such as mihomo /providers/proxies).
-type SubscriptionReader interface {
-	Subscriptions(ctx context.Context) ([]SubscriptionInfo, error)
-}
-
 // ErrUnauthorized is returned when the kernel refuses the secret.
 var ErrUnauthorized = errors.New("kernel refused the secret")

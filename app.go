@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"sort"
@@ -11,8 +10,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"flowtrace/internal/collector"
-	"flowtrace/internal/kernel"
-	"flowtrace/internal/quota"
 	"flowtrace/internal/store"
 	"flowtrace/internal/sysproxy"
 	"flowtrace/internal/tally"
@@ -27,11 +24,29 @@ const (
 	pageSettings = "settings"
 )
 
-// dimNames are what the interface calls the dimensions.
-var dimNames = map[store.Dim]string{
-	store.DimGroup: "策略组", store.DimRule: "规则", store.DimDomain: "域名", store.DimHost: "主机名",
-	store.DimNode: "节点", store.DimProcess: "进程",
+// dimName is what the interface calls a dimension.
+func dimName(d store.Dim) string {
+	if english.Load() {
+		return dimNamesEN[d]
+	}
+	return dimNamesZH[d]
 }
+
+var (
+	dimNamesZH = map[store.Dim]string{
+		store.DimGroup: "策略组", store.DimRule: "规则", store.DimDomain: "域名", store.DimHost: "主机名",
+		store.DimNode: "节点", store.DimProcess: "进程",
+	}
+	dimNamesEN = map[store.Dim]string{
+		store.DimGroup: "Group", store.DimRule: "Rule", store.DimDomain: "Domain", store.DimHost: "Host",
+		store.DimNode: "Node", store.DimProcess: "Process",
+	}
+	// dimNounsEN are the dimensions as English counts name them.
+	dimNounsEN = map[store.Dim]string{
+		store.DimGroup: "groups", store.DimRule: "rules", store.DimDomain: "domains", store.DimHost: "hosts",
+		store.DimNode: "nodes", store.DimProcess: "processes",
+	}
+)
 
 // dimIcon is the icon beside the names of a dimension.
 func dimIcon(d store.Dim) *ui.SVG {
@@ -59,11 +74,15 @@ var drillDims = []store.Dim{store.DimDomain, store.DimHost, store.DimGroup, stor
 
 // periods are the spans the overview and the flow look at: today, the
 // last 7 days, the last 30, with the ranking's ranges of the same span.
-var (
-	periodNames  = []string{"今天", "7 天", "30 天"}
-	periodLabels = []string{"今天", "近 7 天", "近 30 天"}
-	periodRanges = []int{rangeToday, range7Days, range30Days}
-)
+var periodRanges = []int{rangeToday, range7Days, range30Days}
+
+func periodNames() []string {
+	return []string{tr("今天", "Today"), tr("7 天", "7 days"), tr("30 天", "30 days")}
+}
+
+func periodLabels() []string {
+	return []string{tr("今天", "today"), tr("近 7 天", "the last 7 days"), tr("近 30 天", "the last 30 days")}
+}
 
 // periodSpan is the time a period covers at now.
 func periodSpan(period int, now time.Time) (from, to time.Time) {
@@ -91,8 +110,6 @@ type backend interface {
 	SetManual([]collector.Manual)
 	ProcessTracking() bool
 	SetProcessTracking(bool)
-	// Subscriptions is the quotas the kernels' proxy providers report.
-	Subscriptions() []kernel.SubscriptionInfo
 }
 
 // app is the state of the window. The view and Window.Update's functions
@@ -119,10 +136,18 @@ type app struct {
 	// locked or off. What only moves to be looked at stands still then, and
 	// the window is drawn again when it shows. Tests leave it out.
 	unseen func() bool
+	// soloWindow lets the window be small while a card has it alone, or
+	// gives it back its usual least size; pinWindow keeps it over the
+	// others or lets it down. Tests leave them out.
+	soloWindow func(on bool)
+	pinWindow  func(on bool)
 
 	page    string
 	shown   string // the page the view last built
 	arrived bool   // the page was opened at a place of it, which turn keeps
+	// solo is whether the live flow's card has the window alone (setSolo),
+	// and pinned whether the window is kept over the others meanwhile.
+	solo, pinned bool
 	// inline answers questions on the main thread, for tests.
 	inline bool
 
@@ -131,10 +156,10 @@ type app struct {
 	flowPeriod int
 
 	// The ranking.
-	rangeName  string // one of rangeNames
+	rangeName  string // one of rangeNames()
 	customFrom time.Time
 	customTo   time.Time
-	source     string // a source's label, or allSources
+	source     string // a source's label, or allSources()
 	byIndex    int    // which of the page's dimensions
 	steps      []step // what was chosen on the way in
 	table      ui.ListState
@@ -176,47 +201,13 @@ type app struct {
 	// for the focus to be sent to.
 	secretInput ui.Handle
 
-	// The plan (quota.go): its quota and the rates of the nodes, as the
-	// store keeps them, and quotaRev how many times they changed, which the
-	// question of the overview says. The rest is what the settings page
-	// edits of them: the quota in GB, the day it starts over on, the
-	// subscription's address, and a rate to add for the nodes of a name.
-	quotaCfg      quota.Config
-	quotaRev      int
-	quotaTotalGB  string
-	quotaResetDay string
-	quotaSubURL   string
-	// links reads the subscriptions of the clients that keep no plan of
-	// theirs (quota.DiscoverClientLinks): none are when it is nil.
-	links         *clientLinks
-	quotaRulePat  string
-	quotaRuleMult string
-	quotaSyncing  bool   // the subscription is being asked
-	quotaSyncErr  string // what went wrong with the plan's settings, or with asking
-	// A plan may be of several pools, each counted against the nodes of its
-	// own (quota.Pool): quotaPool is the one the settings page edits, by its
-	// ID, and the fields above are of it, as are its name and the words its
-	// nodes are known by. quotaUsedGB is what the user says is used of the
-	// plan now, to count from (quota.Baseline), and quotaCalibrating whether
-	// what this computer has counted is being read for it.
-	quotaPool        string
-	quotaPoolName    string
-	quotaPoolMatch   string
-	quotaUsedGB      string
-	quotaCalibrating bool
-	// fetchUserinfoVia asks a subscription what is left of its plan, through
-	// a proxy where one is given: quota.FetchUserinfoVia, or a test's.
-	// fetchUserinfo is a test's that is told of no proxy.
-	fetchUserinfoVia func(ctx context.Context, rawURL, proxyServer string) (quota.SubInfo, error)
-	fetchUserinfo    func(ctx context.Context, rawURL string) (quota.SubInfo, error)
-	// quotaAutoSyncing is whether a subscription is being asked on its own
-	// (autoSyncQuota), and quotaAutoTried when each, by its address, last was.
-	quotaAutoSyncing bool
-	quotaAutoTried   map[string]time.Time
-
 	// appearance is whether the window is light, dark or as the system is,
 	// and appearanceKept what of it the store keeps.
 	appearance, appearanceKept int
+	// language is the language chosen in the settings (languageSystem and
+	// on), languageKept the one MyGo was told, and setLocale tells it.
+	language, languageKept int
+	setLocale              func(tag string)
 
 	// Motion: calm is the user's asking for less of it here, kept in the
 	// store; drawn is how far the page's charts have drawn themselves in,
@@ -257,7 +248,7 @@ type app struct {
 	data data
 }
 
-const allSources = "全部来源"
+func allSources() string { return tr("全部来源", "All sources") }
 
 // data is the answer to one question, as the view shows it.
 type data struct {
@@ -273,21 +264,20 @@ type data struct {
 	active    []string
 	hasActive bool
 
-	// What the sidebar's foot says on every page: today's traffic and the
-	// plans, the overview's own where it is the page.
-	today  store.Totals
-	quotas []quota.Report
+	// What the sidebar's foot says on every page: today's traffic, the
+	// overview's own where it is the page.
+	today store.Totals
 
 	ov   overviewData
 	hist historyData
 	flow flowData
 
 	// The ranking.
-	totals store.Totals
-	bars   []bar
-	rows   []store.Row
-	cut    bool               // there are more rows than were read
-	spark  map[string][]int64 // the traffic of rows over the range, step by step
+	totals     store.Totals
+	bars       []bar
+	rows       []store.Row
+	cut        bool               // there are more rows than were read
+	spark      map[string][]int64 // the traffic of rows over the range, step by step
 	by         store.Dim
 	rankFilter store.Filter
 	// What the lines are of: the traffic chosen, from lineFrom on, by the
@@ -300,8 +290,6 @@ type data struct {
 
 	// Settings.
 	manual []collector.Manual
-	subs   []kernel.SubscriptionInfo // the quotas the kernels' proxy providers report
-	links  []quota.ClientLink        // the subscriptions of the clients that keep no plan
 	dbSize int64
 	err    string
 }
@@ -336,11 +324,6 @@ type overviewData struct {
 	// exits is what each proxy node carried of the period through a proxy:
 	// the arcs of the ring.
 	exits map[string]int64
-
-	// quotas are how the plans stand, when any is counted (quota.go): the
-	// pools of the plan, or the one plan; quota is the first of them.
-	quotas []quota.Report
-	quota  quota.Report
 }
 
 // historyData is a year of days, and the months.
@@ -361,7 +344,7 @@ func newApp(st *store.Store, col backend, path string) *app {
 	calm, _ := st.Setting(calmSetting)
 	a := &app{
 		st: st, col: col, now: time.Now, path: path, calm: calm == "1", drawn: 1,
-		page: pageOverview, rangeName: rangeNames[rangeToday], source: allSources,
+		page: pageOverview, rangeName: rangeNames()[rangeToday], source: allSources(),
 		customFrom: midnight(now).AddDate(0, 0, -6), customTo: midnight(now),
 		selected: -1, hot: map[string]int{},
 		sort:   ui.SortOrder{Column: colTotal, Descending: true},
@@ -374,9 +357,6 @@ func newApp(st *store.Store, col backend, path string) *app {
 	a.form = formsOf(a.formSaved)
 	a.slotsKept, _ = st.Setting(nodeSlotsSetting)
 	a.nodeSlots = slotsOf(a.slotsKept)
-	keptQuota, _ := st.Setting(quota.SettingKey)
-	a.quotaCfg = quotaOf(keptQuota)
-	a.quotaForm()
 	return a
 }
 
@@ -429,7 +409,7 @@ func (a *app) by() store.Dim {
 }
 
 func (a *app) rangeIndex() int {
-	for i, name := range rangeNames {
+	for i, name := range rangeNames() {
 		if name == a.rangeName {
 			return i
 		}
@@ -440,7 +420,7 @@ func (a *app) rangeIndex() int {
 // rank opens the ranking at a dimension, over a range, with choices made.
 func (a *app) rank(by store.Dim, rng int, steps ...step) {
 	a.page, a.arrived = pageRank, true
-	a.rangeName = rangeNames[rng]
+	a.rangeName = rangeNames()[rng]
 	a.steps = steps
 	a.byIndex, a.selected, a.query = 0, -1, ""
 	for i, d := range a.dims() {
@@ -454,10 +434,7 @@ func (a *app) rank(by store.Dim, rng int, steps ...step) {
 // once.
 func (a *app) question() string {
 	var b strings.Builder
-	// The plan as well, on every page: the sidebar's foot shows it, as does
-	// the overview's card. The ranking reads the rates as it draws, and asks
-	// nothing of them.
-	fmt.Fprintf(&b, "%s|q%d", a.page, a.quotaRev)
+	b.WriteString(a.page)
 	switch a.page {
 	case pageOverview:
 		fmt.Fprintf(&b, "|%d", a.period)
@@ -542,10 +519,8 @@ type request struct {
 	path    string
 	sources []string
 	pair    flowPair
-	lines   []string     // rows to read the lines of, besides the first
-	quota   quota.Config // the plan, as it was when the question was asked
-	slots   bool         // read the proxy nodes that carry most as well
-	links   *clientLinks
+	lines   []string // rows to read the lines of, besides the first
+	slots   bool     // read the proxy nodes that carry most as well
 }
 
 func (a *app) request() request {
@@ -557,8 +532,7 @@ func (a *app) request() request {
 		st: a.st, col: a.col, key: a.question(), page: a.page, now: a.now(), period: period,
 		rng: a.rangeIndex(), from: a.customFrom, to: a.customTo,
 		source: a.source, by: a.by(), steps: append([]step(nil), a.steps...),
-		path: a.path, sources: a.data.sources, pair: a.form.pair(), quota: a.quotaCfg,
-		links: a.links,
+		path: a.path, sources: a.data.sources, pair: a.form.pair(),
 	}
 	if a.inViewKey == r.key {
 		r.lines = append([]string(nil), a.inView...)
@@ -597,7 +571,6 @@ func (r request) run() data {
 		today := midnight(r.now)
 		d.today, err = r.st.Totals(store.Filter{From: today, To: today.AddDate(0, 0, 1)})
 		note(err)
-		d.quotas = r.plans(note)
 	}
 	if r.slots {
 		d.active, d.hasActive = r.activeNodes(note), true
@@ -606,7 +579,7 @@ func (r request) run() data {
 	switch r.page {
 	case pageOverview:
 		d.ov = r.overview(note)
-		d.today, d.quotas = d.ov.today, d.ov.quotas
+		d.today = d.ov.today
 	case pageHistory:
 		d.hist = r.history(note)
 	case pageFlow:
@@ -616,15 +589,13 @@ func (r request) run() data {
 		note(err)
 	case pageSettings:
 		d.manual = r.col.Manual()
-		d.subs = r.col.Subscriptions()
-		d.links = r.links.get(r.now)
 		if fi, err := os.Stat(r.path); err == nil {
 			d.dbSize = fi.Size()
 		}
 	default:
 		where := map[store.Dim]string{}
 		for _, key := range known {
-			if r.source != allSources && sourceLabel(key) == r.source {
+			if r.source != allSources() && sourceLabel(key) == r.source {
 				where[store.DimSource] = key
 			}
 		}
@@ -880,9 +851,6 @@ func (r request) overview(note func(error)) overviewData {
 	ov.groups, err = r.st.Top(f, store.DimGroup, listNodes)
 	note(err)
 	ov.groupSpark = spark(store.DimGroup, ov.groups)
-	if ov.quotas = r.plans(note); len(ov.quotas) > 0 {
-		ov.quota = ov.quotas[0]
-	}
 	return ov
 }
 
@@ -1103,11 +1071,11 @@ func displayName(d store.Dim, name string) string {
 	}
 	switch d {
 	case store.DimProcess:
-		return "（未识别进程）"
+		return tr("（未识别进程）", "(unknown process)")
 	case store.DimHost, store.DimDomain:
-		return "（无域名）"
+		return tr("（无域名）", "(no domain)")
 	}
-	return "（未知）"
+	return tr("（未知）", "(unknown)")
 }
 
 // kindOf says how a row's traffic left, for a tag beside its name.
@@ -1116,11 +1084,11 @@ func kindOf(r store.Row) string {
 	case r.Bytes() == 0:
 		return ""
 	case r.Proxied == 0:
-		return "直连"
+		return tr("直连", "Direct")
 	case r.Proxied >= r.Bytes():
-		return "代理"
+		return tr("代理", "Proxy")
 	}
-	return "混合"
+	return tr("混合", "Mixed")
 }
 
 // proxiedMostly is whether most of a row's traffic went through a proxy:

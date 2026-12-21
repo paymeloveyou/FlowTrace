@@ -1558,7 +1558,7 @@ func expandMark(c *ui.Context, icon *ui.SVG, ink, dot ui.Color) {
 // expandBy says which dimension the tiles in a container's body are names
 // of, after what its bar says of the container itself.
 func expandBy(c *ui.Context, dim store.Dim) {
-	note(c, "· 按"+dimNames[dim]).FontSize(10.5).NoWrap().Shrink(0)
+	note(c, tr("· 按", "· by ")+dimName(dim)).FontSize(10.5).NoWrap().Shrink(0)
 }
 
 // slimHead is what a container's bar says and does, as one button across
@@ -1668,7 +1668,7 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 					}
 					crumb := ui.ButtonBase(c.Key(i)).Height(ch.headerH-2).Radius(5).Padding(0, 5).
 						Row().Justify(ui.Start).Gap(5).AlignItems(ui.Center).Shrink(1).MinWidth(0).
-						Label("回到 " + lvl.name).Tooltip("回到" + dimNames[lvl.dim] + "：" + lvl.name)
+						Label(tr("回到 ", "Back to ") + lvl.name).Tooltip(tr("回到", "Back to ") + dimName(lvl.dim) + tr("：", ": ") + lvl.name)
 					if crumb.Hovered() {
 						crumb.Background(l.hover)
 					}
@@ -1698,7 +1698,7 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 			return
 		}
 		head := slimHead{
-			label: "收起 " + it.Name, tip: "点击收起，恢复全部比例", cue: "收起",
+			label: tr("收起 ", "Collapse ") + it.Name, tip: tr("点击收起，恢复全部比例", "Click to collapse and show all"), cue: tr("收起", "Collapse"),
 			icon: it.Icon, markInk: markInk, markDot: markDot,
 			name: it.Name, nameSize: 11.5, nameInk: nameInk,
 			share: share, shareInk: shareInk,
@@ -1706,7 +1706,7 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 		}
 		if depth == 2 {
 			// With a tile expanded inside, its bar is the way back to it alone.
-			head.label, head.tip, head.cue = "回到 "+it.Name, "收起里面展开的 "+exp.frames[1].name, "收起内层"
+			head.label, head.tip, head.cue = tr("回到 ", "Back to ")+it.Name, tr("收起里面展开的 ", "Collapse what is open in ")+exp.frames[1].name, tr("收起内层", "Collapse inner")
 		}
 		switch clicked, rightClicked := head.build(c, ch); {
 		case clicked && depth == 2:
@@ -1722,12 +1722,12 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 		switch {
 		case par.sub == nil && par.loading:
 			ui.Row(c).Fill().Center().Gap(8).Children(func() {
-				ui.Spinner(c).Label("正在读取" + dimNames[par.subDim])
-				note(c, "正在读取"+dimNames[par.subDim]+"…").FontSize(12)
+				ui.Spinner(c).Label(tr("正在读取", "Loading ") + dimNoun(par.subDim))
+				note(c, tr("正在读取", "Loading ")+dimNoun(par.subDim)+"…").FontSize(12)
 			})
 		case par.sub == nil || par.sub.whole() == 0:
 			ui.Box(c).Fill().Center().Children(func() {
-				note(c, "没有更细的记录").FontSize(12)
+				note(c, tr("没有更细的记录", "No finer records")).FontSize(12)
 			})
 		default:
 			bf := bodyFrame{
@@ -1740,7 +1740,7 @@ func (a *app) outerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, wh
 
 	spec := expandedSpec{
 		key: mapTileID(it), frameKey: "expanded",
-		label: it.Name + " 已展开，" + bytes + "，占 " + share,
+		label: it.Name + tr(" 已展开，", " expanded, ") + bytes + tr("，占 ", ", ") + share,
 		color: color, chrome: ch,
 		cur: cur, target: target, w: w, h: h, sx: 1, sy: 1,
 		p: ps.p, sweepT: ps.sweepT, unfold: ps.an.unfold,
@@ -1886,7 +1886,7 @@ func (a *app) innerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, id
 	header := func() {
 		// Its share is of the level it is a name of: what its tile said.
 		head := slimHead{
-			label: "收起 " + it.Name, tip: "点击收起这一层", cue: "收起",
+			label: tr("收起 ", "Collapse ") + it.Name, tip: tr("点击收起这一层", "Click to collapse this level"), cue: tr("收起", "Collapse"),
 			icon: it.Icon, markInk: ink, markDot: color,
 			name: it.Name, nameSize: 11, nameInk: l.ink,
 			share: share, shareInk: ink, shareBold: true,
@@ -1904,12 +1904,12 @@ func (a *app) innerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, id
 		switch {
 		case lvl.sub == nil && lvl.loading:
 			ui.Row(c).Fill().Center().Gap(6).Children(func() {
-				ui.Spinner(c).Label("正在读取" + dimNames[lvl.subDim])
-				note(c, "正在读取"+dimNames[lvl.subDim]+"…").FontSize(11)
+				ui.Spinner(c).Label(tr("正在读取", "Loading ") + dimNoun(lvl.subDim))
+				note(c, tr("正在读取", "Loading ")+dimNoun(lvl.subDim)+"…").FontSize(11)
 			})
 		case lvl.sub == nil || lvl.sub.whole() == 0:
 			ui.Box(c).Fill().Center().Children(func() {
-				note(c, "没有更细的记录").FontSize(11)
+				note(c, tr("没有更细的记录", "No finer records")).FontSize(11)
 			})
 		default:
 			// Where its tiles stand is kept as shares of the outer body: one
@@ -1939,7 +1939,7 @@ func (a *app) innerContainer(c *ui.Context, it *mapItem, cur, target ui.Rect, id
 
 	spec := expandedSpec{
 		key: "in:" + mapTileID(it), frameKey: "expanded-inner",
-		label: it.Name + " 已展开，" + bytes + "，占 " + above + " " + share,
+		label: it.Name + tr(" 已展开，", " expanded, ") + bytes + tr("，占 ", ", ") + above + " " + share,
 		color: color, chrome: ch,
 		cur: cur, target: target, w: bf.lw, h: bf.lh, sx: bf.sx, sy: bf.sy,
 		p: ps.p, sweepT: ps.sweepT, unfold: ps.an.unfold,

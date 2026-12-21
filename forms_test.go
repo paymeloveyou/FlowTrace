@@ -582,12 +582,12 @@ func TestHistorySpans(t *testing.T) {
 	want := monday.All().Bytes()
 	if len(spans) != 7 || spans[0].label != "周一" || !spans[0].lit || spans[6].label != "周日" ||
 		abs(spans[0].proxy+spans[0].dir-want) > 2 || !hasTextContaining(tt, "最多，平均 ") {
-		t.Errorf("weekdays %+v, an average Monday %d: %q", spans, want, tt.Texts())
+		t.Errorf("weekdays() %+v, an average Monday %d: %q", spans, want, tt.Texts())
 	}
-	snapshot(t, tt, "history-weekdays")
+	snapshot(t, tt, "history-weekdays()")
 	tt.SetDark(true)
 	tt.Frame()
-	snapshot(t, tt, "history-weekdays-dark")
+	snapshot(t, tt, "history-weekdays()-dark")
 }
 
 func abs(v int64) int64 {
@@ -964,6 +964,108 @@ func TestFlowLiveSmall(t *testing.T) {
 	}
 	tt.Advance(900 * time.Millisecond)
 	capture(t, tt, "flow-live-small")
+}
+
+// In a tall and wide window the live flow is wider than the other pages,
+// its cards wider, and it shows as many names apart as the height has room
+// for; the stages' names stand over the cards, not far above them.
+func TestFlowLiveTall(t *testing.T) {
+	a, back := newTestApp(t)
+	back.flows = nil
+	for i := range 30 {
+		host := fmt.Sprintf("www.site%02d.com", i)
+		back.flows = append(back.flows, collector.Flow{Dims: tally.Dims{Kind: tally.Proxy, Host: host, Domain: tally.DomainOf(host),
+			Node: "香港 01", Group: "🚀 节点选择"}, Down: float64((40 - i) << 10), Open: 1})
+	}
+	tt := ui.NewTester(a.view, 2400, 1400)
+	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if n := countText(tt, "域名 site"); n <= 10 || n >= 30 {
+		t.Errorf("%d domains apart in a tall window: %q", n, tt.Texts())
+	}
+	if !hasTextContaining(tt, "其他 ") {
+		t.Errorf("no rest of the domains: %q", tt.Texts())
+	}
+	kicker, _ := tt.Find("实时 · 域名 → 策略组 → 节点")
+	node, ok := tt.Find("节点 香港 01")
+	if !ok || node.X+node.W-kicker.X <= contentMaxWidth || node.W <= 200 {
+		t.Errorf("the flow in a wide window: kicker %+v, node %+v", kicker, node)
+	}
+	// One group: its stage's name is over the cards, as the domains' is.
+	head, _ := tt.Find("策略组 · 1")
+	first, _ := tt.Find("域名 site00.com")
+	card, _ := tt.Find("此刻的流向")
+	last := first
+	for i := range 30 {
+		if at, ok := tt.Find(fmt.Sprintf("域名 site%02d.com", i)); ok && at.Y > last.Y {
+			last = at
+		}
+	}
+	// The rest is one more, under the last of them.
+	above, below := first.Y-head.Y-head.H, card.Y+card.H-last.Y-last.H-livePitch
+	if above < 8 || above-below > 2 || below-above > 2 {
+		t.Errorf("%v above the cards and %v below them: name %+v, card %+v", above, below, head, card)
+	}
+	snapshot(t, tt, "flow-live-tall")
+}
+
+// The live flow's card can have the window alone: no sidebar, no header,
+// no list under it, and two buttons on it, one that keeps the window over
+// the others and one that gives the card back, as Escape does.
+func TestFlowLiveSolo(t *testing.T) {
+	a, _ := newTestApp(t)
+	var solo, pinned []bool
+	a.soloWindow = func(on bool) { solo = append(solo, on) }
+	a.pinWindow = func(on bool) { pinned = append(pinned, on) }
+	tt := ui.NewTester(a.view, 1060, 740)
+	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("单独显示实时流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	kicker, _ := tt.Find("实时 · 域名 → 策略组 → 节点")
+	if !a.solo || fmt.Sprint(solo) != "[true]" || tt.HasText("总览") || tt.HasText("此刻最忙的连接") || kicker.X > 2*pagePad+cardPad {
+		t.Fatalf("alone: %v, window %v, kicker %+v: %q", a.solo, solo, kicker, tt.Texts())
+	}
+	snapshot(t, tt, "flow-live-solo")
+
+	if err := tt.Click("窗口置顶"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("取消置顶"); !a.pinned || fmt.Sprint(pinned) != "[true]" || !ok {
+		t.Errorf("pinned: %v, window %v", a.pinned, pinned)
+	}
+
+	// Escape gives the card back, and lets the window down.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	if a.solo || a.pinned || fmt.Sprint(solo) != "[true false]" || fmt.Sprint(pinned) != "[true false]" || !tt.HasText("总览") || !tt.HasText("此刻最忙的连接") {
+		t.Fatalf("given back: %v %v, window %v %v: %q", a.solo, a.pinned, solo, pinned, tt.Texts())
+	}
+
+	// A name clicked while the card is alone opens the ranking, with the
+	// sidebar.
+	if err := tt.Click("单独显示实时流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("节点 香港 01"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if a.solo || a.page != pageRank || !tt.HasText("总览") || fmt.Sprint(solo) != "[true false true false]" {
+		t.Errorf("a name opened: solo %v on %s, window %v", a.solo, a.page, solo)
+	}
 }
 
 // countText is how many of the texts shown hold part.

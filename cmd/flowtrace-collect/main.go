@@ -94,16 +94,6 @@ func (a *audited) SetProcessMode(ctx context.Context, mode string) error {
 	return pf.SetProcessMode(ctx, mode)
 }
 
-// Subscriptions passes on to the source as well: a kernel whose proxy
-// providers report quotas, as mihomo, still does behind the wrapper.
-func (a *audited) Subscriptions(ctx context.Context) ([]kernel.SubscriptionInfo, error) {
-	sr, ok := a.Source.(kernel.SubscriptionReader)
-	if !ok {
-		return nil, fmt.Errorf("%s reports no subscriptions", a.Key())
-	}
-	return sr.Subscriptions(ctx)
-}
-
 func main() {
 	db := flag.String("db", "flowtrace-test.db", "database file")
 	dur := flag.Duration("for", 0, "how long to run; until interrupted when zero")
@@ -195,9 +185,6 @@ loop:
 			if p := c.Proxy(); p.AuthAddr != "" {
 				logf("controller with a secret at %s (%s): add it with -addr %s -kernel %s -secret ...",
 					p.AuthAddr, p.AuthKernel, p.AuthAddr, p.AuthKernel)
-			}
-			for _, sub := range c.Subscriptions() {
-				logf("subscription %q: used %d of %d bytes, expires %d", sub.Provider, sub.Upload+sub.Download, sub.Total, sub.Expire)
 			}
 		}
 	}

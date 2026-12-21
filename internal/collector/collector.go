@@ -86,11 +86,6 @@ type Options struct {
 	// Listeners lists the loopback addresses a process listens on, each as
 	// 127.0.0.1:port: sysproxy.ProcessListeners when not set.
 	Listeners func(pid uint32) []string
-	// ClientSubs lists what the clients on this computer last heard of the
-	// plans of their subscriptions, from the files they keep
-	// (quota.DiscoverClientSubs). It is asked now and then, as the clients
-	// write their files anew. No file is read when it is not set.
-	ClientSubs func() []kernel.SubscriptionInfo
 	// AppName names a kernel found on this computer after the application
 	// that runs it ("Clash Party"), by its source's key: "" leaves it called
 	// as it calls itself. It is LocalAppName when neither Local nor Open is
@@ -268,8 +263,6 @@ type Collector struct {
 	ledgers map[string]tally.Ledger
 	scanned bool // the local controllers have been listed once
 	live    liveRing
-	// clientSubs is what Options.ClientSubs last listed.
-	clientSubs []kernel.SubscriptionInfo
 
 	// auth is what the ports of the program the system proxy points to
 	// answered when asked whether they are an API that wants a secret, and
@@ -294,9 +287,6 @@ type worker struct {
 	kick    chan struct{}
 	fresh   bool    // its kernel appeared while FlowTrace was watching
 	pulses  []pulse // what it carried lately, read by read, for Flows
-	// subs is what the kernel's proxy providers last reported of their
-	// subscriptions' quotas, when the kernel reports such.
-	subs []kernel.SubscriptionInfo
 }
 
 // New makes a collector over a store. Run starts it.
@@ -369,12 +359,9 @@ func (c *Collector) Run(ctx context.Context) {
 	scan := time.NewTicker(5 * time.Second)
 	flush := time.NewTicker(c.opt.Flush)
 	compact := time.NewTicker(6 * time.Hour)
-	clients := time.NewTicker(clientSubsEvery)
 	defer scan.Stop()
 	defer flush.Stop()
 	defer compact.Stop()
-	defer clients.Stop()
-	c.readClientSubs()
 	c.sync(ctx)
 	for {
 		select {
@@ -384,11 +371,7 @@ func (c *Collector) Run(ctx context.Context) {
 		case <-scan.C:
 			c.sync(ctx)
 		case <-c.rescan:
-			// Asked to look now: at the clients' files as well.
-			c.readClientSubs()
 			c.sync(ctx)
-		case <-clients.C:
-			c.readClientSubs()
 		case <-flush.C:
 			if err := c.Flush(); err != nil {
 				c.opt.Logf("write: %v", err)
@@ -399,24 +382,6 @@ func (c *Collector) Run(ctx context.Context) {
 			}
 		}
 	}
-}
-
-// clientSubsEvery is how often the files of the clients are read again: a
-// client writes its file anew when it asks its subscription, every few
-// hours, or when the user chooses another profile.
-const clientSubsEvery = 30 * time.Second
-
-// readClientSubs reads what the clients on this computer last heard of the
-// plans of their subscriptions, where that is asked for, and keeps it. The
-// files are read with the lock not held: they are not the collector's.
-func (c *Collector) readClientSubs() {
-	if c.opt.ClientSubs == nil {
-		return
-	}
-	subs := c.opt.ClientSubs()
-	c.mu.Lock()
-	c.clientSubs = append([]kernel.SubscriptionInfo(nil), subs...)
-	c.mu.Unlock()
 }
 
 // sync starts a reader for each source that is there and stops those of
@@ -574,8 +539,6 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 		w.status.Connected, w.status.Open, w.status.UpRate, w.status.DownRate = false, 0, 0, 0
 		w.status.Err = err.Error()
 		w.pulses = nil
-		// What its providers reported is asked for again once it is back.
-		w.subs = nil
 		c.mu.Unlock()
 		src.Close()
 	}
@@ -611,12 +574,9 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 		}
 
 		// The outbounds change when the user changes profile, and the mode
-		// goes back to the profile's when the kernel reloads. What is left
-		// of a subscription changes as the kernel asks its provider anew,
-		// every few hours.
+		// goes back to the profile's when the kernel reloads.
 		if tick%1200 == 0 {
 			c.outbounds(ctx, w, src)
-			c.subscriptions(ctx, w, src)
 		}
 		if tick%60 == 0 {
 			c.processMode(ctx, w, src)
@@ -694,25 +654,6 @@ func (c *Collector) outbounds(ctx context.Context, w *worker, src kernel.Source)
 	}
 	c.mu.Lock()
 	w.tracker.SetOutbounds(direct, reject)
-	c.mu.Unlock()
-}
-
-// subscriptions reads what the kernel's proxy providers report of their
-// subscriptions' quotas, from a kernel that reports such. One that cannot
-// be asked now leaves what it reported before.
-func (c *Collector) subscriptions(ctx context.Context, w *worker, src kernel.Source) {
-	sr, ok := src.(kernel.SubscriptionReader)
-	if !ok {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	subs, err := sr.Subscriptions(ctx)
-	if err != nil {
-		return
-	}
-	c.mu.Lock()
-	w.subs = subs
 	c.mu.Unlock()
 }
 
@@ -886,50 +827,6 @@ func (c *Collector) Proxy() sysproxy.State {
 	p := c.sys
 	p.TUNs = append([]string(nil), p.TUNs...)
 	return p
-}
-
-// Subscriptions is what is known of the subscriptions' quotas without the
-// user saying anything: what the proxy providers of the kernels connected
-// report, in the order of the providers' names, a provider two sources of
-// one kernel report there once; then what the clients on this computer keep
-// of their subscriptions, in the order they were listed in. A subscription
-// of a client that is there already is left out: one called as one before
-// it, or one that says of its plan, number for number, what one before it
-// says, as the same subscription does in a kernel and in its client.
-func (c *Collector) Subscriptions() []kernel.SubscriptionInfo {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []kernel.SubscriptionInfo
-	for _, w := range c.workers {
-		if w.status.Connected {
-			out = append(out, w.subs...)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		switch {
-		case a.Provider != b.Provider:
-			return a.Provider < b.Provider
-		case a.Total != b.Total:
-			return a.Total > b.Total
-		case a.Upload+a.Download != b.Upload+b.Download:
-			return a.Upload+a.Download > b.Upload+b.Download
-		case a.Download != b.Download:
-			return a.Download > b.Download
-		}
-		return a.Expire > b.Expire
-	})
-	out = slices.Compact(out)
-	for _, sub := range c.clientSubs {
-		same := func(have kernel.SubscriptionInfo) bool {
-			return have.Provider == sub.Provider ||
-				(have.Upload == sub.Upload && have.Download == sub.Download && have.Total == sub.Total && have.Expire == sub.Expire)
-		}
-		if !slices.ContainsFunc(out, same) {
-			out = append(out, sub)
-		}
-	}
-	return out
 }
 
 // Manual lists the controllers added by hand.

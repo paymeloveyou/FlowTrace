@@ -1181,12 +1181,12 @@ func TestTreemapZoomCleanup(t *testing.T) {
 
 	// Another range lays the levels out anew.
 	out()
-	a.rangeName = rangeNames[range7Days]
+	a.rangeName = rangeNames()[range7Days]
 	tt.Frame()
 	if !zoomIdle(z) || len(a.steps) != 1 {
 		t.Errorf("after another range: zoom %+v, steps %+v", *z, a.steps)
 	}
-	quietly(a, tt, func() { a.rangeName = rangeNames[rangeToday] })
+	quietly(a, tt, func() { a.rangeName = rangeNames()[rangeToday] })
 
 	// So does a search.
 	out()
@@ -2342,9 +2342,9 @@ func TestTreemapNestedCleanup(t *testing.T) {
 
 	// Another range is another answer: its tiles are others.
 	deep()
-	quietly(a, tt, func() { a.rangeName = rangeNames[range7Days] })
+	quietly(a, tt, func() { a.rangeName = rangeNames()[range7Days] })
 	gone("after another range")
-	quietly(a, tt, func() { a.rangeName = rangeNames[rangeToday] })
+	quietly(a, tt, func() { a.rangeName = rangeNames()[rangeToday] })
 	gone("back in the range")
 
 	// So is a search, and what is found can be expanded in its turn.

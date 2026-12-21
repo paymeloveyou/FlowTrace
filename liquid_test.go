@@ -297,7 +297,7 @@ func TestAppearance(t *testing.T) {
 	a.page = pageSettings
 	tt := ui.NewTester(a.view, 1060, 740)
 	tt.Frame()
-	for _, name := range append([]string{"外观"}, appearanceNames...) {
+	for _, name := range append([]string{"外观"}, appearanceNames()...) {
 		if !tt.HasText(name) {
 			t.Fatalf("the settings have no %q: %q", name, tt.Texts())
 		}

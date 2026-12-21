@@ -26,7 +26,7 @@ const (
 	flowTotal        // what moved over a period
 )
 
-var flowViewNames = []string{"实时", "累计"}
+func flowViewNames() []string { return []string{tr("实时", "Live"), tr("累计", "Totals")} }
 
 // liveCols are the stages a connection passes, left to right.
 var liveCols = [3]store.Dim{store.DimDomain, store.DimGroup, store.DimNode}
@@ -43,8 +43,23 @@ const (
 
 	liveCardH = 44
 	livePitch = liveCardH + 8
-	liveHead  = 22 // the stages' names, above their cards
+	liveHead  = 30 // the stages' names, above their cards
 	liveRows  = 4  // how many of the busiest connections are listed
+	// liveMostPlaces is how many names a column shows apart at the most,
+	// the rest one: a tall window shows that many.
+	liveMostPlaces = 20
+	// liveFill is how much of the height the fullest column fills at the
+	// most: a column of cards from edge to edge reads as a wall.
+	liveFill = 0.85
+	// liveSnug is how many names a column shows apart, if it has the room,
+	// before it leaves itself air.
+	liveSnug = 7
+	// liveNameH is how high a stage's name is, from which the room above the
+	// cards is measured.
+	liveNameH = 16
+	// flowMaxWidth is how wide the flow's page is at the most: wider than
+	// the other pages, as its columns read better far apart.
+	flowMaxWidth = 1600
 
 	// liveKnee and liveFull shape the logarithmic thickness of a live band
 	// (liveBandHeight): below liveKnee a trickle stays near the minimum width,
@@ -369,7 +384,7 @@ func livePasses(n, before *liveNode) bool {
 // liveName is how a name of a stage shows.
 func liveName(col int, n *liveNode) string {
 	if n.name == liveRest {
-		return fmt.Sprintf("其他 %d 个", n.names)
+		return fmt.Sprintf(tr("其他 %d 个", "%d others"), n.names)
 	}
 	return displayName(liveCols[col], n.name)
 }
@@ -389,15 +404,15 @@ func liveRate(up, down float64, open int) string {
 	case up+down >= 1:
 		return "↓ " + formatRate(down) + "  ↑ " + formatRate(up)
 	case open > 0:
-		return fmt.Sprintf("%d 条连接，空闲", open)
+		return counted(open, "%d 条连接，空闲", "%d connection, idle", "%d connections, idle")
 	}
-	return "刚结束"
+	return tr("刚结束", "Just closed")
 }
 
 // flowBar is the controls of the flow's page: what it shows, and of a
 // period, between which two dimensions.
 func (a *app) flowBar(c *ui.Context) {
-	pageTitle(c, "流向")
+	pageTitle(c, tr("流向", "Flow"))
 	ui.Spacer(c)
 	if a.form.FlowView == flowTotal {
 		names := make([]string, len(flowPairs))
@@ -405,16 +420,19 @@ func (a *app) flowBar(c *ui.Context) {
 			names[i] = p.name()
 		}
 		name := names[a.form.Flow]
-		glassSelect(c, "pair", &name, names, rowHeight).Width(164).Label("流向的两端")
+		glassSelect(c, "pair", &name, names, rowHeight).Width(164).Label(tr("流向的两端", "Ends of the flow"))
 		for i := range names {
 			if names[i] == name && i != a.form.Flow {
 				a.form.Flow = i
 				c.Invalidate()
 			}
 		}
-		glassSegmented(c, "flowPeriod", &a.flowPeriod, rowHeight, periodNames...).Label("统计范围")
+		glassSegmented(c, "flowPeriod", &a.flowPeriod, rowHeight, periodNames()...).Label(tr("统计范围", "Range"))
 	}
-	glassSegmented(c, "flowView", &a.form.FlowView, rowHeight, flowViewNames...).Label("流向：此刻还是累计")
+	glassSegmented(c, "flowView", &a.form.FlowView, rowHeight, flowViewNames()...).Label(tr("流向：此刻还是累计", "Flow: live or totals"))
+	if a.form.FlowView == flowLive && glassIconButton(c.Key("solo"), iconExpand, tr("单独显示实时流向", "Show the live flow alone"), rowHeight).Clicked() {
+		a.setSolo(true)
+	}
 }
 
 // flowLive is the flow of this moment.
@@ -445,9 +463,9 @@ func (a *app) flowLive(c *ui.Context) {
 	}
 	byOutbound := connected && !listed
 
-	a.frame(c, false, func() { a.flowBar(c) }, func() {
-		card(c).Grow(1).Basis(0).Label("此刻的流向").Children(func() {
-			ui.Column(c).Gap(4).Children(func() {
+	flowCard := func() {
+		card(c).Grow(1).Basis(0).MinHeight(0).Label(tr("此刻的流向", "Live flow")).Children(func() {
+			ui.Column(c).Gap(8).Children(func() {
 				ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 					mark := l.good
 					if !connected {
@@ -455,18 +473,21 @@ func (a *app) flowLive(c *ui.Context) {
 					}
 					dot(c, mark)
 					if byOutbound {
-						kicker(c, "实时 · 按出站统计")
+						kicker(c, tr("实时 · 按出站统计", "Live · by outbound"))
 					} else {
-						kicker(c, "实时 · 域名 → 策略组 → 节点")
+						kicker(c, tr("实时 · 域名 → 策略组 → 节点", "Live · Domain → Group → Node"))
 					}
 					ui.Spacer(c)
 					switch {
 					case byOutbound && s.active > 0:
-						num(c, fmt.Sprintf("按出站统计，%d 个出站在传输", s.active)).FontSize(11).TextColor(l.mute)
+						num(c, fmt.Sprintf(tr("按出站统计，%d 个出站在传输", "By outbound, %d active"), s.active)).FontSize(11).TextColor(l.mute)
 					case byOutbound:
-						num(c, "按出站统计").FontSize(11).TextColor(l.mute)
+						num(c, tr("按出站统计", "By outbound")).FontSize(11).TextColor(l.mute)
 					case connected:
-						num(c, fmt.Sprintf("%d 条连接，%d 条在传输", s.open, s.active)).FontSize(11).TextColor(l.mute)
+						num(c, counted(s.open, "%d 条连接", "%d connection", "%d connections")+fmt.Sprintf(tr("，%d 条在传输", ", %d active"), s.active)).FontSize(11).TextColor(l.mute)
+					}
+					if a.solo {
+						a.soloControls(c)
 					}
 				})
 				headline(c, a.liveHeadline(connected, byOutbound))
@@ -479,8 +500,14 @@ func (a *app) flowLive(c *ui.Context) {
 				w, h = 760, 360
 				c.Invalidate()
 			}
-			places := min(max(int((h-liveHead+8)/livePitch), 2), 10)
-			cardW := min(max((w-120)/3, 120), 200)
+			// As many names as the height has room for while it is short;
+			// once a column would hold more than liveSnug, only as many as fill
+			// liveFill of it, so that the fullest column keeps some air around it.
+			// Cards are as wide as a fifth or so of the width, a long name's room,
+			// within bounds.
+			fit := func(h float32) int { return int((h - liveHead + 8) / livePitch) }
+			places := min(max(fit(h*liveFill), min(fit(h), liveSnug), 2), liveMostPlaces)
+			cardW := min(max((w-120)/3, 120), min(max(200, w*0.17), 300))
 			colX := [3]float32{0, (w - cardW) / 2, w - cardW}
 
 			// In a window of which nothing shows nothing moves: the names
@@ -497,9 +524,17 @@ func (a *app) flowLive(c *ui.Context) {
 				glide = 1 - float32(math.Exp(float64(-dt/0.14)))
 			}
 			moving := false
+			// The fullest column stands in the middle between the stages' names
+			// and the foot of the card, as much room above it as below, and the
+			// others in the middle of it.
+			fullest := 0
 			for i := range cols {
 				cols[i] = s.liveColumn(i, places)
-				top := liveHead + max((h-liveHead-float32(len(cols[i]))*livePitch+8)/2, 0)
+				fullest = max(fullest, len(cols[i]))
+			}
+			head := max(liveNameH+(h+cardPad-liveNameH-float32(fullest)*livePitch+8)/2, liveHead)
+			for i := range cols {
+				top := head + float32(fullest-len(cols[i]))*livePitch/2
 				for _, n := range cols[i] {
 					n.color, n.hi = a.liveHues(l, i, n)
 					to := top + float32(n.place)*livePitch
@@ -610,13 +645,13 @@ func (a *app) flowLive(c *ui.Context) {
 				})
 				overCol, overName := -1, ""
 				for i := range cols {
-					title := dimNames[liveCols[i]]
+					title := dimName(liveCols[i])
 					if byOutbound {
 						// Outbounds alone: the stages before them are not told.
 						if i < 2 {
 							continue
 						}
-						title = "出站"
+						title = tr("出站", "Outbound")
 					}
 					if n := len(s.nodes[i]); n > 0 {
 						title = fmt.Sprintf("%s · %d", title, n)
@@ -645,12 +680,12 @@ func (a *app) flowLive(c *ui.Context) {
 				}
 				switch {
 				case !connected || len(s.flows) == 0:
-					text := "此刻没有连接"
+					text := tr("此刻没有连接", "No connections now")
 					switch {
 					case !connected:
-						text = "等待内核运行…"
+						text = tr("等待内核运行…", "Waiting for a kernel…")
 					case byOutbound:
-						text = "此刻没有出站在传输"
+						text = tr("此刻没有出站在传输", "No outbound is moving traffic now")
 					}
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
 						ui.Text(c, text).FontSize(13).TextColor(l.mute)
@@ -659,7 +694,7 @@ func (a *app) flowLive(c *ui.Context) {
 					// Beside the outbounds, where the domains and the groups
 					// of other kernels stand: why there are none.
 					ui.Box(c).Absolute().Top(0).Left(0).Width(max(colX[2]-gapRow, 0)).Bottom(0).Center().PassThrough().Children(func() {
-						ui.Text(c, "v2ray / xray 只报告各出站的流量，没有域名和策略组").FontSize(12).TextColor(l.mute).TextAlign(ui.Center)
+						ui.Text(c, tr("v2ray / xray 只报告各出站的流量，没有域名和策略组", "v2ray / xray report only each outbound's traffic, with no domains or groups")).FontSize(12).TextColor(l.mute).TextAlign(ui.Center)
 					})
 				}
 				if overCol != s.overCol || overName != s.overName {
@@ -668,7 +703,7 @@ func (a *app) flowLive(c *ui.Context) {
 				}
 			})
 			if byOutbound {
-				note(c, "按出站统计的内核不列出连接。点一个出站，到排行里看它今天的明细。").FontSize(11)
+				note(c, tr("按出站统计的内核不列出连接。点一个出站，到排行里看它今天的明细。", "Kernels that count by outbound list no connections. Click an outbound to see today's details in Ranking.")).FontSize(11)
 			}
 
 			// The view again: soon while cards glide, else when the collector
@@ -682,32 +717,67 @@ func (a *app) flowLive(c *ui.Context) {
 				c.After(liveEvery)
 			}
 		})
+	}
+	if a.solo {
+		a.soloFrame(c, func() {
+			flowCard()
+			a.errorLine(c)
+		})
+		return
+	}
+	a.frameOf(c, false, flowMaxWidth, func() { a.flowBar(c) }, func() {
+		flowCard()
 		a.liveList(c, connected, byOutbound)
 		a.errorLine(c)
 	})
+}
+
+// soloControls are the buttons of the card given the whole window: to keep
+// the window over the others, and to give the card back to its page, as
+// Escape does.
+func (a *app) soloControls(c *ui.Context) {
+	l := lookOf(c.Theme())
+	const h = 28
+	label, mark := tr("窗口置顶", "Keep on top"), l.mute
+	if a.pinned {
+		// On, it stays lit, its mark in the indigo the chosen page's has.
+		label, mark = tr("取消置顶", "Unpin from top"), l.proxy.Mix(l.proxyHi, 0.25)
+	}
+	pin := ui.ButtonBase(c.Key("solo-pin")).Size(h, h).Radius(h / 2).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).
+		Label(label).Tooltip(label)
+	if a.pinned || pin.Hovered() {
+		pin.Background(l.faint)
+	}
+	pin.Children(func() { ui.Icon(c, iconPin).Size(15, 15).TextColor(mark) })
+	if pin.Clicked() {
+		a.setPinned(!a.pinned)
+	}
+	if iconButton(c.Key("solo-exit"), iconShrink, tr("退出单独显示 (Esc)", "Exit (Esc)"), 28).Clicked() {
+		a.setSolo(false)
+	}
 }
 
 // liveHeadline says what moves now, or what the pointer is over carries.
 func (a *app) liveHeadline(connected, byOutbound bool) string {
 	s := &a.live
 	if !connected {
-		return "没有内核在运行"
+		return tr("没有内核在运行", "No kernel is running")
 	}
 	if s.overCol >= 0 {
 		if n := s.nodes[s.overCol][s.overName]; n != nil {
-			return liveName(s.overCol, n) + "：" + liveRate(n.up, n.down, n.open)
+			return liveName(s.overCol, n) + tr("：", ": ") + liveRate(n.up, n.down, n.open)
 		}
 	}
 	switch {
 	case s.up+s.down >= 1:
-		return "此刻 ↓ " + formatRate(s.down) + "  ↑ " + formatRate(s.up)
+		return tr("此刻 ↓ ", "Now ↓ ") + formatRate(s.down) + "  ↑ " + formatRate(s.up)
 	case s.open > 0:
-		return "此刻没有流量在走，连接都空闲着"
+		return tr("此刻没有流量在走，连接都空闲着", "No traffic is moving now; the connections are idle")
 	case byOutbound:
 		// A kernel that counts by outbound has no connections to have none of.
-		return "此刻没有流量在走"
+		return tr("此刻没有流量在走", "No traffic is moving now")
 	}
-	return "此刻没有连接"
+	return tr("此刻没有连接", "No connections now")
 }
 
 // liveBandHeight is the thickness of a live band for rate, on a logarithmic
@@ -1049,7 +1119,7 @@ func (a *app) liveNodeCard(c *ui.Context, col int, n *liveNode, x, w float32, li
 	busy := n.rate() >= 1
 	card := ui.ButtonBase(c.Key(fmt.Sprint("node", col, ":", n.name))).Absolute().Left(x).Top(n.y).Width(w).Height(liveCardH).
 		Padding(0, 11).Gap(9).AlignItems(ui.Center).
-		Label(dimNames[liveCols[col]] + " " + name)
+		Label(dimName(liveCols[col]) + " " + name)
 	hovered = card.Hovered()
 	// A capsule of glass drawn with gradients, tinted in the color of the
 	// node its traffic leaves by while it carries any: it reads nothing of what is
@@ -1120,9 +1190,9 @@ func (a *app) liveList(c *ui.Context, connected, byOutbound bool) {
 		}
 		rows = append(rows, f)
 	}
-	title, none := "此刻最忙的连接", "没有正在传输的连接"
+	title, none := tr("此刻最忙的连接", "Busiest connections now"), tr("没有正在传输的连接", "No connection is moving traffic")
 	if byOutbound {
-		title, none = "此刻最忙的出站", "没有正在传输的出站"
+		title, none = tr("此刻最忙的出站", "Busiest outbounds now"), tr("没有正在传输的出站", "No outbound is moving traffic")
 	}
 	card(c).Gap(gapItem).Label(title).Children(func() {
 		kicker(c, title)
@@ -1130,7 +1200,7 @@ func (a *app) liveList(c *ui.Context, connected, byOutbound bool) {
 			if len(rows) == 0 {
 				text := none
 				if !connected {
-					text = "等待内核运行…"
+					text = tr("等待内核运行…", "Waiting for a kernel…")
 				}
 				ui.Box(c).Fill().Center().Children(func() { note(c, text) })
 				return
@@ -1150,7 +1220,7 @@ func (a *app) liveList(c *ui.Context, connected, byOutbound bool) {
 					ui.Text(c, host).FontSize(12).FontWeight(600).SingleLine().TruncateMiddle().Grow(5).Basis(0).MinWidth(0)
 					way := displayName(store.DimGroup, f.Group) + " → " + displayName(store.DimNode, f.Node)
 					if outbound {
-						way = "按出站统计"
+						way = tr("按出站统计", "By outbound")
 					}
 					// The way: the process, its group's icon, then the names.
 					ui.Row(c).Gap(5).AlignItems(ui.Center).Grow(6).Basis(0).MinWidth(0).Children(func() {

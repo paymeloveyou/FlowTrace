@@ -1,12 +1,10 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
 	"flowtrace/internal/collector"
-	"flowtrace/internal/quota"
 	"flowtrace/internal/sysproxy"
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
@@ -23,6 +21,11 @@ func (a *app) view(c *ui.Context) {
 	// Asked here for less motion, nothing animates, as when Windows asks.
 	if a.calm {
 		c.DisableAnimations()
+	}
+	// The live flow's card has the window alone while it shows: a click on
+	// a name of it, which opens the ranking, gives the window back.
+	if a.solo && (a.page != pageFlow || a.form.FlowView != flowLive) {
+		a.setSolo(false)
 	}
 	a.turn()
 	a.ask(false)
@@ -46,8 +49,13 @@ func (a *app) view(c *ui.Context) {
 		if tb := c.TitleBar(); tb.Height > 0 {
 			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(tb.Height).DragWindow()
 		}
-		// The page fills the area right of the flush docked sidebar.
-		page := ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Left(sidebarWidth)
+		// The page fills the area right of the flush docked sidebar, or the
+		// window where a card has it alone.
+		left := float32(sidebarWidth)
+		if a.solo {
+			left = 0
+		}
+		page := ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Left(left)
 		a.drawn = a.drawIn(c, page)
 		page.Children(func() {
 			switch a.page {
@@ -63,7 +71,9 @@ func (a *app) view(c *ui.Context) {
 				a.ranking(c)
 			}
 		})
-		a.sidebar(c)
+		if !a.solo {
+			a.sidebar(c)
+		}
 		// The sidebar, or a click on a chart, may have chosen another page
 		// just now: show it in the next frame.
 		if a.page != a.shown {
@@ -81,7 +91,9 @@ const (
 	appearanceDark
 )
 
-var appearanceNames = []string{"跟随系统", "浅色", "深色"}
+func appearanceNames() []string {
+	return []string{tr("跟随系统", "System"), tr("浅色", "Light"), tr("深色", "Dark")}
+}
 
 // appearanceSetting is the store's setting of the appearance chosen:
 // "light", "dark", or "system", which none kept is too.
@@ -114,7 +126,7 @@ func (a *app) keepAppearance(c *ui.Context) {
 		a.applyAppearance(a.appearance)
 	}
 	if err := a.st.SetSetting(appearanceSetting, appearanceValues[a.appearance]); err != nil {
-		a.settingsErr = "保存设置失败：" + err.Error()
+		a.settingsErr = tr("保存设置失败：", "Could not save the setting: ") + err.Error()
 	}
 	// This frame was built in the appearance before.
 	c.Invalidate()
@@ -210,12 +222,12 @@ func (a *app) sidebar(c *ui.Context) {
 			})
 			ui.Text(c, "FlowTrace").FontSize(15).FontWeight(600).NoWrap()
 		})
-		ui.Column(c).Padding(gapRow, 0, 0, 0).Gap(2).Label("页面").Children(func() {
-			a.navItem(c, pageOverview, iconOverview, "总览")
-			a.navItem(c, pageHistory, iconHistory, "历史")
-			a.navItem(c, pageFlow, iconFlow, "流向")
-			a.navItem(c, pageRank, iconRank, "排行")
-			a.navItem(c, pageSettings, iconSettings, "设置")
+		ui.Column(c).Padding(gapRow, 0, 0, 0).Gap(2).Label(tr("页面", "Pages")).Children(func() {
+			a.navItem(c, pageOverview, iconOverview, tr("总览", "Overview"))
+			a.navItem(c, pageHistory, iconHistory, tr("历史", "History"))
+			a.navItem(c, pageFlow, iconFlow, tr("流向", "Flow"))
+			a.navItem(c, pageRank, iconRank, tr("排行", "Ranking"))
+			a.navItem(c, pageSettings, iconSettings, tr("设置", "Settings"))
 		})
 		ui.Spacer(c)
 		a.statusFoot(c)
@@ -253,9 +265,6 @@ func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 	})
 }
 
-// footPools is how many plans the sidebar's foot shows at the most.
-const footPools = 3
-
 // footPadX is the sidebar's foot's margin within its glass, each side, and
 // footInner how wide what it says may be.
 const (
@@ -269,9 +278,8 @@ const (
 // statusFoot shows a slim status panel at the foot of the sidebar, on the
 // same liquid glass as the cards of the pages (card): the kernels connected,
 // how this computer sends its traffic to them and the connections open, the
-// rate now each way; today's traffic and the share of it proxied; and each
-// plan's use of its quota, a thin bar, so that they are in sight on every
-// page.
+// rate now each way; and today's traffic and the share of it proxied, so
+// that they are in sight on every page.
 func (a *app) statusFoot(c *ui.Context) {
 	l := lookOf(c.Theme())
 	d := &a.data
@@ -312,7 +320,7 @@ func (a *app) statusFoot(c *ui.Context) {
 		if connected == 0 {
 			ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 				dot(c, l.mute)
-				note(c, "等待内核运行…")
+				note(c, tr("等待内核运行…", "Waiting for a kernel…"))
 			})
 			return
 		}
@@ -320,80 +328,25 @@ func (a *app) statusFoot(c *ui.Context) {
 			note(c, proxyModeShort(d.proxy.Mode)).FontSize(10.5).SingleLine().Shrink(1).MinWidth(0)
 			if listed {
 				ui.Spacer(c)
-				num(c, fmt.Sprintf("%d 个连接", open)).FontSize(10.5).TextColor(l.mute)
+				num(c, counted(open, "%d 个连接", "%d connection", "%d connections")).FontSize(10.5).TextColor(l.mute)
 			}
 		})
 		down, up := rateNow(live)
 		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
-			rate(c, iconDown, formatRate(down), "下载速度")
+			rate(c, iconDown, formatRate(down), tr("下载速度", "Download speed"))
 			ui.Spacer(c)
-			rate(c, iconUp, formatRate(up), "上传速度")
+			rate(c, iconUp, formatRate(up), tr("上传速度", "Upload speed"))
 		})
 
 		footRule(c)
 		all := d.today.All().Bytes()
-		ui.Row(c).Gap(gapItem).AlignItems(ui.Baseline).Label("今天 " + formatBytes(all)).Children(func() {
-			ui.Text(c, "今天").FontSize(11).TextColor(l.mute).NoWrap()
+		ui.Row(c).Gap(gapItem).AlignItems(ui.Baseline).Label(tr("今天 ", "Today ") + formatBytes(all)).Children(func() {
+			ui.Text(c, tr("今天", "Today")).FontSize(11).TextColor(l.mute).NoWrap()
 			num(c, formatBytes(all)).FontSize(12).FontWeight(600)
 			ui.Spacer(c)
 			if all > 0 {
-				num(c, "代理 "+percent(float64(d.today.Proxy.Bytes())/float64(all))).FontSize(10.5).TextColor(l.mute)
+				num(c, tr("代理 ", "Proxy ")+percent(float64(d.today.Proxy.Bytes())/float64(all))).FontSize(10.5).TextColor(l.mute)
 			}
-		})
-
-		var plans []*quota.Report
-		for i := range d.quotas {
-			// The one plan is shown once there is one; the pools of a plan
-			// always, as the overview shows them.
-			if q := &d.quotas[i]; (q.Active || len(d.quotas) > 1) && len(plans) < footPools {
-				plans = append(plans, q)
-			}
-		}
-		if len(plans) == 0 {
-			return
-		}
-		footRule(c)
-		for i, q := range plans {
-			a.footPlan(c.Key(fmt.Sprint("foot-plan", i)), q)
-		}
-	})
-}
-
-// footPlan is a plan in the sidebar's foot: its name and what is used of its
-// quota, and under them a thin bar in the colors of its card.
-func (a *app) footPlan(c *ui.Context, q *quota.Report) {
-	l := lookOf(c.Theme())
-	name := q.Name
-	if name == "" {
-		name = "套餐"
-	}
-	used := formatBytes(q.EffectiveUsed)
-	if q.TotalBytes > 0 {
-		used += " / " + formatBytes(q.TotalBytes)
-	}
-	label := name + " 已用 " + used
-	if q.TotalBytes > 0 {
-		label += "，" + percent(q.Ratio)
-	}
-	ui.Column(c).Gap(3).Label(label).Children(func() {
-		ui.Row(c).Gap(gapItem).AlignItems(ui.Baseline).Children(func() {
-			ui.Text(c, name).FontSize(11).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
-			ui.Spacer(c)
-			num(c, used).FontSize(10.5).TextColor(l.mute)
-		})
-		if q.TotalBytes <= 0 {
-			return
-		}
-		color, hi := quotaColors(c, q)
-		share, t := float32(min(q.Ratio, 1)), a.drawn
-		ui.Box(c).Height(4).Draw(func(p *ui.Painter, r ui.Rect) {
-			p.Fill(r, l.faint, 2)
-			if share <= 0 {
-				return
-			}
-			w := min(max(r.W*share*t, 4), r.W)
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H},
-				ui.LinearGradient{Angle: 90, Oklab: true, From: hi.Mix(color, 0.4), To: color}, 2)
 		})
 	})
 }
@@ -421,15 +374,15 @@ func footRule(c *ui.Context) {
 func proxyModeShort(m sysproxy.Mode) string {
 	switch m {
 	case sysproxy.ModeSystemProxy:
-		return "系统代理"
+		return tr("系统代理", "System proxy")
 	case sysproxy.ModePAC:
-		return "PAC 脚本"
+		return tr("PAC 脚本", "PAC")
 	case sysproxy.ModeTUN:
-		return "虚拟网卡 (TUN)"
+		return tr("虚拟网卡 (TUN)", "TUN")
 	case sysproxy.ModeBoth:
-		return "系统代理 + TUN"
+		return tr("系统代理 + TUN", "Proxy + TUN")
 	}
-	return "未设系统代理"
+	return tr("未设系统代理", "No proxy set")
 }
 
 // glowDot is a dot whose color glows: a kernel that is connected.
@@ -455,6 +408,11 @@ func rate(c *ui.Context, icon *ui.SVG, value, label string) {
 // and fullscreen displays. Scrollable pages scroll cleanly beneath the
 // header with a soft progressive blur.
 func (a *app) frame(c *ui.Context, scrolls bool, bar, body func()) {
+	a.frameOf(c, scrolls, contentMaxWidth, bar, body)
+}
+
+// frameOf is a frame whose header and body are most wide at the most.
+func (a *app) frameOf(c *ui.Context, scrolls bool, most float32, bar, body func()) {
 	tb := c.TitleBar()
 	top := float32(pagePad)
 	if tb.Height > 0 {
@@ -464,7 +422,7 @@ func (a *app) frame(c *ui.Context, scrolls bool, bar, body func()) {
 	if scrolls {
 		ui.Scroll(c.Key(a.page)).Fill().Padding(under, pagePad, pagePad, pagePad).ScrollbarInsets(under, 0, 0).Children(func() {
 			ui.Row(c).Justify(ui.Center).Children(func() {
-				ui.Column(c).Grow(1).Basis(0).MaxWidth(contentMaxWidth).MinWidth(0).Gap(inset).Children(body)
+				ui.Column(c).Grow(1).Basis(0).MaxWidth(most).MinWidth(0).Gap(inset).Children(body)
 			})
 		})
 		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(top + rowHeight + 10).PassThrough().
@@ -473,7 +431,7 @@ func (a *app) frame(c *ui.Context, scrolls bool, bar, body func()) {
 			}})
 	} else {
 		ui.Row(c).Fill().Padding(under, pagePad, pagePad, pagePad).Justify(ui.Center).AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c).Grow(1).Basis(0).MaxWidth(contentMaxWidth).MinWidth(0).MinHeight(0).Gap(inset).Children(body)
+			ui.Column(c).Grow(1).Basis(0).MaxWidth(most).MinWidth(0).MinHeight(0).Gap(inset).Children(body)
 		})
 	}
 	// The band above the body moves the window, as a title bar does: it takes
@@ -486,12 +444,51 @@ func (a *app) frame(c *ui.Context, scrolls bool, bar, body func()) {
 		barWrap.DragWindow()
 	}
 	barWrap.Children(func() {
-		row := ui.Row(c).Grow(1).Basis(0).MaxWidth(contentMaxWidth).MinWidth(0).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).PassThrough()
+		row := ui.Row(c).Grow(1).Basis(0).MaxWidth(most).MinWidth(0).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).PassThrough()
 		if tb.Height > 0 {
 			row.DragWindow()
 		}
 		row.Children(bar)
 	})
+}
+
+// soloFrame is the window given to one card: no sidebar and no page
+// header, the card filling the window under the strip its buttons are in,
+// which moves the window.
+func (a *app) soloFrame(c *ui.Context, body func()) {
+	top := float32(pagePad)
+	if tb := c.TitleBar(); tb.Height > 0 {
+		top = tb.Height
+	}
+	ui.Column(c).Fill().Padding(top, pagePad, pagePad, pagePad).MinHeight(0).Gap(inset).Children(body)
+	if c.TitleBar().Height > 0 {
+		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(top).DragWindow()
+	}
+	c.OnWindowShortcut(0, ui.KeyEscape, func() { a.setSolo(false) })
+}
+
+// setSolo gives the live flow's card the whole window, or gives it back to
+// its page: the window may be smaller while the card has it, and is let
+// down from over the others when it gives it back.
+func (a *app) setSolo(on bool) {
+	if a.solo == on {
+		return
+	}
+	a.solo = on
+	if !on && a.pinned {
+		a.setPinned(false)
+	}
+	if a.soloWindow != nil {
+		a.soloWindow(on)
+	}
+}
+
+// setPinned keeps the window over the others, or lets it down.
+func (a *app) setPinned(on bool) {
+	a.pinned = on
+	if a.pinWindow != nil {
+		a.pinWindow(on)
+	}
 }
 
 func pageTitle(c *ui.Context, title string) ui.Element {
@@ -500,7 +497,7 @@ func pageTitle(c *ui.Context, title string) ui.Element {
 
 func (a *app) errorLine(c *ui.Context) {
 	if a.data.err != "" {
-		ui.Text(c, "读取数据时出错："+a.data.err).FontSize(12).TextColor(c.Theme().Danger).Padding(0, 4)
+		ui.Text(c, tr("读取数据时出错：", "Error reading data: ")+a.data.err).FontSize(12).TextColor(c.Theme().Danger).Padding(0, 4)
 	}
 }
 

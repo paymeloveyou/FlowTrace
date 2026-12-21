@@ -1,8 +1,6 @@
 package main
 
 import (
-	"context"
-	"errors"
 	"image/png"
 	"math"
 	"os"
@@ -15,8 +13,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"flowtrace/internal/collector"
-	"flowtrace/internal/kernel"
-	"flowtrace/internal/quota"
 	"flowtrace/internal/store"
 	"flowtrace/internal/sysproxy"
 	"flowtrace/internal/tally"
@@ -29,12 +25,7 @@ type fakeBackend struct {
 	process bool
 	flows   []collector.Flow
 	proxy   sysproxy.State
-	subs    []kernel.SubscriptionInfo
 }
-
-// Subscriptions is the quotas the test says the kernels' proxy providers
-// report.
-func (f *fakeBackend) Subscriptions() []kernel.SubscriptionInfo { return f.subs }
 
 // Proxy is how the test says this computer sends its traffic to a proxy.
 func (f *fakeBackend) Proxy() sysproxy.State { return f.proxy }
@@ -368,12 +359,12 @@ func TestRangesChangeTheNumbers(t *testing.T) {
 	if len(a.data.spark["香港 01"]) != 24 {
 		t.Errorf("the line of a row: %v", a.data.spark["香港 01"])
 	}
-	a.rangeName = rangeNames[range7Days]
+	a.rangeName = rangeNames()[range7Days]
 	tt.Frame()
 	if week := a.data.totals.All().Bytes(); week <= today || len(a.data.bars) != 7 {
 		t.Errorf("7 days: %d bytes in %d bars; today had %d", week, len(a.data.bars), today)
 	}
-	a.rangeName = rangeNames[rangeAll]
+	a.rangeName = rangeNames()[rangeAll]
 	tt.Frame()
 	if len(a.data.bars) != 14 {
 		t.Errorf("all: %d bars, want the 14 days with traffic", len(a.data.bars))
@@ -1064,7 +1055,7 @@ func TestGlassControls(t *testing.T) {
 	if err := tt.Click("时间范围"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range rangeNames {
+	for _, name := range rangeNames() {
 		if !tt.HasText(name) {
 			t.Errorf("the menu has no %q: %q", name, tt.Texts())
 		}
@@ -1077,7 +1068,7 @@ func TestGlassControls(t *testing.T) {
 		t.Errorf("range %q with %d bars, want the 7 days", a.rangeName, len(a.data.bars))
 	}
 
-	a.rangeName = rangeNames[rangeCustom]
+	a.rangeName = rangeNames()[rangeCustom]
 	tt.SetTitleBar(ui.TitleBar{Height: 32, Right: 138, Bottom: 32})
 	tt.Frame()
 	if !tt.HasText("至") {
@@ -1619,514 +1610,6 @@ func TestControllerWithASecret(t *testing.T) {
 	tt.Frame()
 	if _, ok := tt.Find(button); ok || !hasTextContaining(tt, general) {
 		t.Errorf("no controller with a secret: %q", tt.Texts())
-	}
-}
-
-// newQuotaApp is a window over a ledger of a billing cycle: three proxy
-// nodes, two of which say their rates in their names, and a download that
-// went direct. Its first record is of before the cycle.
-//
-//	香港 01 [2x]    10 GB, which counts as 20
-//	美国 02 [0.5x]   8 GB, which counts as 4
-//	日本 03          6 GB, which counts as 6
-func newQuotaApp(t *testing.T) (*app, *fakeBackend) {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "flowtrace.db")
-	st, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	const gb = 1 << 30
-	at := func(day time.Time, kind tally.Kind, host, node string, bytes int64) (tally.Key, tally.Count) {
-		return tally.Key{Hour: day.Add(9 * time.Hour).Unix(), Dims: tally.Dims{Kind: kind, Host: host, Domain: tally.DomainOf(host),
-			Node: node, Group: "🚀 节点选择", Rule: "Match", Process: "chrome.exe"}}, tally.Count{Download: bytes, Conns: 4}
-	}
-	today := midnight(testNow)
-	l := tally.Ledger{}
-	for _, f := range []struct {
-		day   time.Time
-		kind  tally.Kind
-		host  string
-		node  string
-		bytes int64
-	}{
-		{today, tally.Proxy, "www.youtube.com", "香港 01 [2x]", 6 * gb},
-		{today.AddDate(0, 0, -3), tally.Proxy, "www.youtube.com", "香港 01 [2x]", 4 * gb},
-		{today.AddDate(0, 0, -1), tally.Proxy, "api.anthropic.com", "美国 02 [0.5x]", 8 * gb},
-		{today.AddDate(0, 0, -2), tally.Proxy, "github.com", "日本 03", 6 * gb},
-		{today, tally.Direct, "d.pcs.baidu.com", "DIRECT", 50 * gb},
-		// Of the cycle before: none of the plan's now.
-		{today.AddDate(0, 0, -17), tally.Proxy, "github.com", "日本 03", 30 * gb},
-	} {
-		k, n := at(f.day, f.kind, f.host, f.node, f.bytes)
-		l[k] = n
-	}
-	if err := st.Write(`pipe:Sparkle\mihomo`, l); err != nil {
-		t.Fatal(err)
-	}
-	back := &fakeBackend{status: []collector.Status{{
-		Key: `pipe:Sparkle\mihomo`, Name: "Sparkle", Local: true, Version: "v1.19.34", Connected: true, Open: 12, ProcessMode: "strict",
-	}}}
-	a := newApp(st, back, path)
-	a.now = func() time.Time { return testNow }
-	a.inline = true
-	return a, back
-}
-
-// keptQuota is the plan as the store keeps it.
-func keptQuota(t *testing.T, a *app) quota.Config {
-	t.Helper()
-	kept, err := a.st.Setting(quota.SettingKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return quotaOf(kept)
-}
-
-// TestQuota is the plan: set up in the settings, with its quota, the day
-// it starts over on and rates for nodes, and shown in the overview, where
-// each proxy node's traffic counts at the node's rate.
-func TestQuota(t *testing.T) {
-	const gb = 1 << 30
-	a, back := newQuotaApp(t)
-	// High enough for the settings to show whole: a click is on what is in
-	// the window.
-	tt := ui.NewTester(a.view, 1060, 1500)
-	tt.Frame()
-	tt.Frame()
-	present := func(when string, want ...string) {
-		t.Helper()
-		for _, s := range want {
-			if _, ok := tt.Find(s); !ok {
-				t.Errorf("%s: no %q among %q", when, s, tt.Texts())
-			}
-		}
-	}
-	absent := func(when string, wrong ...string) {
-		t.Helper()
-		for _, s := range wrong {
-			if hasTextContaining(tt, s) {
-				t.Errorf("%s: %q among %q", when, s, tt.Texts())
-			}
-		}
-	}
-	click := func(s string) {
-		t.Helper()
-		if err := tt.Click(s); err != nil {
-			t.Fatal(err)
-		}
-		tt.Frame()
-	}
-	page := func(p string) {
-		t.Helper()
-		a.page = p
-		tt.Frame()
-		tt.Frame()
-	}
-
-	// No plan is counted, and no kernel reports one: the overview has no
-	// card of it.
-	if a.data.ov.quota.Active || hasTextContaining(tt, "套餐配额") {
-		t.Fatalf("a plan before any was set up: %+v, %q", a.data.ov.quota, tt.Texts())
-	}
-
-	// The settings: turned on, with a quota of 100 GB.
-	page(pageSettings)
-	present("the settings", "套餐与倍率", "启用套餐配额与倍率折算", "套餐总量 (GB)", "每月重置日 (1-31，0 为不重置)", "保存", "同步",
-		"节点名中的 2x、0.5x、x3、2倍 会自动识别，此处仅用于覆盖未标注或特殊节点。", "当前：总量取订阅报告的，每月 1 日重置")
-	if a.quotaResetDay != "1" || a.quotaTotalGB != "" {
-		t.Errorf("the fields at first: quota %q, day %q", a.quotaTotalGB, a.quotaResetDay)
-	}
-	// The cards stand in their order.
-	options, _ := tt.Find("选项")
-	plan, _ := tt.Find("套餐与倍率")
-	records, _ := tt.Find("数据")
-	if !(options.Y < plan.Y && plan.Y < records.Y) {
-		t.Errorf("the plan's card at %v, between the options at %v and the data at %v", plan.Y, options.Y, records.Y)
-	}
-	click("启用套餐配额与倍率折算")
-	if !a.quotaCfg.Enabled || !keptQuota(t, a).Enabled {
-		t.Fatalf("turned on: %+v, kept %+v", a.quotaCfg, keptQuota(t, a))
-	}
-	click("套餐总量")
-	tt.Type("100")
-	click("保存")
-	if cfg := keptQuota(t, a); cfg.TotalBytes != 100*gb || cfg.ResetDay != 1 || cfg.NoReset || !cfg.Enabled || a.quotaSyncErr != "" {
-		t.Fatalf("saved: %+v, error %q", cfg, a.quotaSyncErr)
-	}
-	present("a quota saved", "当前：总量 100 GB，每月 1 日重置")
-	snapshot(t, tt, "settings-quota")
-
-	// What a field cannot hold is said, and nothing is kept of it.
-	for _, bad := range []struct{ total, day, address, says string }{
-		{"abc", "1", "", "套餐总量要填大于 0 的数字"},
-		{"-5", "1", "", "套餐总量要填大于 0 的数字"},
-		{"100", "32", "", "每月重置日要填 1 到 31"},
-		{"100", "first", "", "每月重置日要填 1 到 31"},
-		{"100", "1", "ftp://example.com/sub", "订阅链接要以 http:// 或 https:// 开头"},
-	} {
-		a.quotaTotalGB, a.quotaResetDay, a.quotaSubURL = bad.total, bad.day, bad.address
-		tt.Frame()
-		click("保存")
-		if cfg := keptQuota(t, a); cfg.TotalBytes != 100*gb || cfg.ResetDay != 1 || cfg.SubURL != "" || !hasTextContaining(tt, bad.says) {
-			t.Errorf("saving %+v: kept %+v, %q", bad, cfg, tt.Texts())
-		}
-	}
-	// A plan bought once never starts over; a fraction of a gigabyte is a
-	// quota too.
-	a.quotaTotalGB, a.quotaResetDay, a.quotaSubURL = "0.5", "0", ""
-	tt.Frame()
-	click("保存")
-	if cfg := keptQuota(t, a); cfg.TotalBytes != gb/2 || !cfg.NoReset || a.quotaSyncErr != "" {
-		t.Errorf("a plan bought once: %+v, error %q", cfg, a.quotaSyncErr)
-	}
-	present("a plan bought once", "当前：总量 512 MB，一次性套餐，不重置")
-	absent("a plan bought once", "套餐总量要填", "每月重置日要填", "订阅链接要以")
-	a.quotaTotalGB, a.quotaResetDay = "100", "1"
-	tt.Frame()
-	click("保存")
-
-	// The overview: each node at its rate, 10 × 2 + 8 × 0.5 + 6 = 30 GB of
-	// 100, a week into a month, which is heading past the quota.
-	page(pageOverview)
-	q := a.data.ov.quota
-	if !q.Active || q.RawProxyBytes != 24*gb || q.BilledBytes != 30*gb || !q.HasMultipliers || q.TotalBytes != 100*gb ||
-		q.Remaining != 70*gb || q.DaysLeft != 25 || !q.OverrunLikely || len(q.TopNodes) != 3 || q.TopNodes[0].Node != "香港 01 [2x]" {
-		t.Fatalf("the plan: %+v", q)
-	}
-	present("the overview", "套餐配额", "已折算 30.0 GB / 100 GB", "已用 30%", "套餐已用 30%", "本周期剩 25 天 · 1/1 重置",
-		"剩余 70.0 GB · 本机代理 24.0 GB → 折算 30.0 GB", "按目前速度，周期末约 "+formatBytes(q.ProjectedBytes)+"，超出 "+formatBytes(q.ProjectedBytes-q.TotalBytes))
-	absent("the overview", "服务端已用", "本机占比", "才有记录")
-	// Under the three cards of today, the month and the shares, as wide as
-	// the page.
-	card, _ := tt.Find("套餐配额")
-	month, _ := tt.Find("本月")
-	clock, _ := tt.Find("一天里的流量 · 今天")
-	if !(month.Y+month.H <= card.Y && card.Y+card.H <= clock.Y) || card.W < 700 {
-		t.Errorf("the plan's card at %+v, the month above at %+v, the hours under at %+v", card, month, clock)
-	}
-	snapshot(t, tt, "overview-quota")
-	tt.SetDark(true)
-	tt.Frame()
-	snapshot(t, tt, "overview-quota-dark")
-	tt.SetDark(false)
-	// At the window's least size nothing of it is outside the window.
-	tt.SetSize(860, 1500)
-	tt.Frame()
-	for _, s := range []string{"套餐配额", "已折算 30.0 GB / 100 GB", "已用 30%", "本周期剩 25 天 · 1/1 重置", "按目前速度，周期末约 " + formatBytes(q.ProjectedBytes) + "，超出 " + formatBytes(q.ProjectedBytes-q.TotalBytes)} {
-		if r, ok := tt.Find(s); !ok || r.X < sidebarWidth || r.X+r.W > 860 || r.W <= 0 {
-			t.Errorf("%q at %+v in a window 860 wide", s, r)
-		}
-	}
-	capture(t, tt, "overview-quota-narrow")
-	tt.SetSize(1060, 1500)
-	tt.Frame()
-
-	// The ranking by node says the rate of each node that has another
-	// than one, and of no node that went direct.
-	a.rank(store.DimNode, range30Days)
-	tt.Frame()
-	tt.Frame()
-	present("the ranking", "香港 01 [2x]", "计费倍率 2x", "美国 02 [0.5x]", "计费倍率 0.5x", "日本 03", "DIRECT")
-	rates := 0
-	for _, s := range tt.Texts() {
-		if strings.HasPrefix(s, "计费倍率 ") {
-			rates++
-		}
-	}
-	if rates != 2 {
-		t.Errorf("%d nodes say a rate, want 2: %q", rates, tt.Texts())
-	}
-	snapshot(t, tt, "rank-node-rates")
-
-	// A rate for the nodes whose names tell none.
-	page(pageSettings)
-	click("关键词")
-	tt.Type("日本")
-	click("倍率")
-	tt.Type("abc")
-	click("添加规则")
-	if len(a.quotaCfg.Rules) != 0 || !hasTextContaining(tt, "倍率要填 0 到 100 之间的数字") {
-		t.Errorf("a rate that is no number: %+v, %q", a.quotaCfg.Rules, tt.Texts())
-	}
-	a.quotaRuleMult = ""
-	tt.Frame()
-	click("倍率")
-	tt.Type("3")
-	click("添加规则")
-	want := []quota.Rule{{Pattern: "日本", Multiplier: 3}}
-	if cfg := keptQuota(t, a); len(cfg.Rules) != 1 || cfg.Rules[0] != want[0] || a.quotaRulePat != "" || a.quotaRuleMult != "" || a.quotaSyncErr != "" {
-		t.Fatalf("a rule added: %+v, fields %q %q, error %q", cfg.Rules, a.quotaRulePat, a.quotaRuleMult, a.quotaSyncErr)
-	}
-	present("a rule added", "日本", "计费倍率 3x", "移除倍率规则 日本")
-	absent("a rule added", "倍率要填")
-	// The same word again changes its rate, where it stands.
-	a.quotaRulePat, a.quotaRuleMult = " 日本 ", "1.5x"
-	tt.Frame()
-	click("添加规则")
-	if cfg := keptQuota(t, a); len(cfg.Rules) != 1 || cfg.Rules[0] != (quota.Rule{Pattern: "日本", Multiplier: 1.5}) {
-		t.Errorf("the rule given another rate: %+v", cfg.Rules)
-	}
-	a.quotaRulePat, a.quotaRuleMult = "美国", "0"
-	tt.Frame()
-	click("添加规则")
-	a.quotaRulePat, a.quotaRuleMult = "日本", "3"
-	tt.Frame()
-	click("添加规则")
-	if cfg := keptQuota(t, a); len(cfg.Rules) != 2 || cfg.Rules[0] != want[0] || cfg.Rules[1] != (quota.Rule{Pattern: "美国", Multiplier: 0}) {
-		t.Fatalf("two rules: %+v", cfg.Rules)
-	}
-	present("two rules", "计费倍率 3x", "计费倍率 0x", "移除倍率规则 日本", "移除倍率规则 美国")
-	snapshot(t, tt, "settings-quota-rules")
-	// At the window's least size each row of fields stands in the window,
-	// its fields wide enough to type in, and its button beside them.
-	tt.SetSize(860, 1500)
-	tt.Frame()
-	for _, row := range [][]string{{"套餐总量", "每月重置日", "保存"}, {"订阅链接", "同步"}, {"关键词", "倍率", "添加规则"}} {
-		first, _ := tt.Find(row[0])
-		for i, name := range row {
-			least := float32(120)
-			if i == len(row)-1 {
-				least = 1 // the button
-			}
-			r, ok := tt.Find(name)
-			if !ok || r.W < least || r.X < sidebarWidth || r.X+r.W > 860 || r.Y < first.Y || r.Y+r.H > first.Y+first.H {
-				t.Errorf("%s at %+v in a window 860 wide, the first of its row at %+v", name, r, first)
-			}
-		}
-	}
-	capture(t, tt, "settings-quota-narrow")
-	tt.SetSize(1060, 1500)
-	tt.Frame()
-
-	// With the rules: 10 × 2 + 8 × 0 + 6 × 3 = 38 GB; the user's rate goes
-	// before the one a name tells.
-	page(pageOverview)
-	if q := a.data.ov.quota; q.BilledBytes != 38*gb || q.RawProxyBytes != 24*gb {
-		t.Errorf("with rules: %+v", q)
-	}
-	present("with rules", "已折算 38.0 GB / 100 GB", "已用 38%", "剩余 62.0 GB · 本机代理 24.0 GB → 折算 38.0 GB")
-	a.rank(store.DimNode, range30Days)
-	tt.Frame()
-	tt.Frame()
-	present("the ranking with rules", "计费倍率 2x", "计费倍率 0x", "计费倍率 3x")
-	absent("the ranking with rules", "计费倍率 0.5x")
-
-	// The rules removed, each by its own button.
-	page(pageSettings)
-	click("移除倍率规则 日本")
-	if cfg := keptQuota(t, a); len(cfg.Rules) != 1 || cfg.Rules[0].Pattern != "美国" {
-		t.Fatalf("a rule removed: %+v", cfg.Rules)
-	}
-	click("移除倍率规则 美国")
-	if cfg := keptQuota(t, a); len(cfg.Rules) != 0 {
-		t.Fatalf("both rules removed: %+v", cfg.Rules)
-	}
-	absent("no rules", "移除倍率规则", "计费倍率")
-	page(pageOverview)
-	present("without rules", "已折算 30.0 GB / 100 GB")
-
-	// A plan of the 6th to the 6th: the cycle began yesterday, and only what
-	// was carried since counts: 6 × 2 + 8 × 0.5 = 16 GB.
-	a.quotaCfg.ResetDay = 6
-	a.setQuota(a.quotaCfg)
-	tt.Frame()
-	tt.Frame()
-	if q := a.data.ov.quota; q.BilledBytes != 16*gb || q.RawProxyBytes != 14*gb || q.DaysLeft != 30 {
-		t.Errorf("a cycle from the 6th: %+v", q)
-	}
-	present("a cycle from the 6th", "已折算 16.0 GB / 100 GB", "本周期剩 30 天 · 1/6 重置")
-	a.quotaCfg.ResetDay = 1
-	a.setQuota(a.quotaCfg)
-
-	// What a kernel's proxy provider reports is the plan as the server
-	// counts it, on every device: it goes before what this computer counted,
-	// and gives the quota where the user gave none.
-	expire := time.Date(2027, 3, 1, 0, 0, 0, 0, time.Local)
-	back.subs = []kernel.SubscriptionInfo{
-		{Provider: "small", Upload: gb, Download: gb, Total: 50 * gb},
-		{Provider: "机场A", Upload: 5 * gb, Download: 55 * gb, Total: 500 * gb, Expire: expire.Unix()},
-	}
-	a.quotaCfg.TotalBytes = 0
-	a.setQuota(a.quotaCfg)
-	tt.Frame()
-	tt.Frame()
-	q = a.data.ov.quota
-	if q.Sub.Source != "机场A" || q.EffectiveUsed != 60*gb || q.TotalBytes != 500*gb || q.OverrunLikely || q.ProjectedBytes == 0 {
-		t.Fatalf("a provider's plan: %+v", q)
-	}
-	present("a provider's plan", "服务端已用 60.0 GB / 500 GB", "已用 12%", "本周期剩 25 天 · 1/1 重置 · 2027/3/1 到期",
-		"剩余 440 GB · 本机代理 24.0 GB → 折算 30.0 GB · 本机占比 50% · 来自订阅源 机场A",
-		"按目前速度，周期末约 "+formatBytes(q.ProjectedBytes))
-	absent("a provider's plan", "已折算 30.0 GB /", "，超出")
-	snapshot(t, tt, "overview-quota-provider")
-	// It shows though the user counts no plan, and not once no kernel
-	// reports one either.
-	page(pageSettings)
-	present("the settings with a provider", "内核报告：已用 60.0 GB / 500 GB，2027/3/1 到期（来自订阅源 机场A）")
-	// Turned off by its switch, where it was turned on by its name.
-	sw, ok := tt.AccessByRole(ui.RoleSwitch, "启用套餐配额与倍率折算")
-	if !ok || !sw.Checked {
-		t.Fatalf("the plan's switch: %+v", sw)
-	}
-	tt.ClickAt(sw.Bounds.X+sw.Bounds.W/2, sw.Bounds.Y+sw.Bounds.H/2)
-	tt.Frame()
-	tt.Frame()
-	if sw, _ := tt.AccessByRole(ui.RoleSwitch, "启用套餐配额与倍率折算"); a.quotaCfg.Enabled || keptQuota(t, a).Enabled || sw.Checked {
-		t.Fatalf("the plan is still counted: %+v, the switch on: %v", a.quotaCfg, sw.Checked)
-	}
-	page(pageOverview)
-	present("a provider's plan that is not counted", "套餐配额", "服务端已用 60.0 GB / 500 GB")
-	back.subs = nil
-	a.ask(true)
-	tt.Frame()
-	tt.Frame()
-	if a.data.ov.quota.Active || hasTextContaining(tt, "套餐配额") {
-		t.Errorf("a plan that is neither counted nor reported: %+v", a.data.ov.quota)
-	}
-
-	// The subscription asked what is left of its plan. Its address holds
-	// its token, which no error says.
-	const address = "https://sub.example.com/api/v1/client/subscribe?token=s3cr3t-t0ken"
-	var asked []string
-	answer, failure := quota.SubInfo{Source: quota.SourceSubscription, Upload: gb, Download: 79 * gb, Total: 100 * gb,
-		Expire: expire.Unix(), UpdatedAt: testNow}, error(nil)
-	a.fetchUserinfo = func(_ context.Context, rawURL string) (quota.SubInfo, error) {
-		asked = append(asked, rawURL)
-		return answer, failure
-	}
-	page(pageSettings)
-	click("启用套餐配额与倍率折算")
-	// Nothing to ask without an address.
-	tt.Click("同步")
-	tt.Frame()
-	if len(asked) != 0 {
-		t.Fatalf("asked without an address: %q", asked)
-	}
-	click("订阅链接")
-	tt.Type(address)
-	failure = quota.ErrNoUserinfo
-	click("同步")
-	if len(asked) != 1 || asked[0] != address || a.quotaSyncing || a.quotaCfg.SubURL != address || a.quotaCfg.CachedSub.Valid() ||
-		!hasTextContaining(tt, "同步失败：订阅没有返回流量信息") {
-		t.Fatalf("a subscription that tells nothing: asked %q, %+v, %q", asked, a.quotaCfg, tt.Texts())
-	}
-	failure = errors.New("dial tcp: lookup sub.example.com: no such host")
-	click("同步")
-	if !hasTextContaining(tt, "同步失败：dial tcp: lookup sub.example.com: no such host") {
-		t.Errorf("a subscription that cannot be reached: %q", tt.Texts())
-	}
-	for _, s := range tt.Texts() {
-		if strings.Contains(s, "同步失败") && strings.Contains(s, "s3cr3t") {
-			t.Errorf("the error says the token: %q", s)
-		}
-	}
-	failure = nil
-	click("同步")
-	if cfg := keptQuota(t, a); len(asked) != 3 || cfg.SubURL != address || cfg.CachedSub != answer || a.quotaSyncErr != "" {
-		t.Fatalf("synced: asked %d times, kept %+v, error %q", len(asked), cfg, a.quotaSyncErr)
-	}
-	present("synced", "订阅报告：已用 80.0 GB / 100 GB，2027/3/1 到期（订阅链接同步于 12/7 15:30）")
-	absent("synced", "同步失败")
-	snapshot(t, tt, "settings-quota-synced")
-	page(pageOverview)
-	present("a subscription's plan", "服务端已用 80.0 GB / 100 GB", "已用 80%",
-		"剩余 20.0 GB · 本机代理 24.0 GB → 折算 30.0 GB · 本机占比 38% · 订阅链接同步于 12/7 15:30")
-	snapshot(t, tt, "overview-quota-synced")
-
-	// The plan is kept: a window opened again has it, in its fields too.
-	b := newApp(a.st, back, a.path)
-	if b.quotaCfg.SubURL != address || b.quotaCfg.CachedSub != answer || !b.quotaCfg.Enabled || b.quotaCfg.ResetDay != 1 ||
-		b.quotaCfg.TotalBytes != 100*gb || b.quotaSubURL != address || b.quotaResetDay != "1" || b.quotaTotalGB != "100" {
-		t.Errorf("opened again: %+v, fields %q %q %q", b.quotaCfg, b.quotaTotalGB, b.quotaResetDay, b.quotaSubURL)
-	}
-
-	// Another address is another subscription: what the last one answered
-	// is not kept for it; and with none, none is asked.
-	page(pageSettings)
-	a.quotaSubURL = ""
-	tt.Frame()
-	click("保存")
-	if cfg := keptQuota(t, a); cfg.SubURL != "" || cfg.CachedSub != (quota.SubInfo{}) {
-		t.Errorf("the subscription removed: %+v", cfg)
-	}
-	absent("the subscription removed", "订阅报告：")
-
-	// A client that runs holds the subscription, and keeps nothing of its
-	// plan: it is offered, without its address, and asked with a click.
-	reads := 0
-	a.links = &clientLinks{read: func() []quota.ClientLink {
-		reads++
-		return []quota.ClientLink{{Client: "v2rayN", Name: "import_sub", URL: address}, {Client: "Throne", URL: "https://t.example.com/sub?token=s3cr3t-2"}}
-	}}
-	page(pageOverview)
-	page(pageSettings)
-	present("a client's subscriptions", "在 v2rayN 里找到订阅「import_sub」", "在 Throne 里找到一个订阅", "用它同步")
-	for _, s := range tt.Texts() {
-		if strings.Contains(s, "s3cr3t") {
-			t.Errorf("a client's subscription shows its token: %q", s)
-		}
-	}
-	snapshot(t, tt, "settings-quota-client-links")
-	n := len(asked)
-	click("用它同步")
-	if cfg := keptQuota(t, a); len(asked) != n+1 || asked[n] != address || cfg.SubURL != address || cfg.CachedSub != answer {
-		t.Fatalf("a client's subscription used: asked %q, kept %+v", asked, cfg)
-	}
-	present("a client's subscription used", "订阅报告：已用 80.0 GB / 100 GB，2027/3/1 到期（订阅链接同步于 12/7 15:30）")
-	absent("a client's subscription used", "在 v2rayN 里找到订阅「import_sub」", "在 Throne 里找到一个订阅")
-	if reads != 1 {
-		t.Errorf("the clients were read %d times in a moment", reads)
-	}
-}
-
-// TestQuotaOfAFirstCycle is the plan on a computer whose records began in
-// the cycle: what was used before them is not known, which the card says
-// instead of where the plan is heading.
-func TestQuotaOfAFirstCycle(t *testing.T) {
-	a, _ := newTestApp(t)
-	// The ledger is of two weeks, the cycle of the last two days.
-	a.setQuota(quota.Config{Enabled: true, TotalBytes: 200 << 30, ResetDay: 6, Rules: []quota.Rule{{Pattern: "香港", Multiplier: 2}}})
-	a.data = data{}
-	tt := ui.NewTester(a.view, 1060, 740)
-	tt.Frame()
-	tt.Frame()
-	q := a.data.ov.quota
-	if !q.Active || q.ProjectedBytes == 0 || !a.data.first.Before(q.From) {
-		t.Fatalf("the plan: %+v, the first record %v", q, a.data.first)
-	}
-	if !hasTextContaining(tt, "按目前速度，周期末约") || hasTextContaining(tt, "才有记录") {
-		t.Errorf("a cycle within the records: %q", tt.Texts())
-	}
-	// The rule's rate shows beside the nodes it fits.
-	a.rank(store.DimNode, rangeToday)
-	tt.Frame()
-	tt.Frame()
-	if _, ok := tt.Find("计费倍率 2x"); !ok || !tt.HasText("美国 02") || hasTextContaining(tt, "计费倍率 1x") {
-		t.Errorf("the rate of a rule in the ranking: %q", tt.Texts())
-	}
-
-	// A cycle from the 1st of a month the records began in.
-	a.now = func() time.Time { return testNow.AddDate(0, 0, -9) } // 28 November
-	a.setQuota(quota.Config{Enabled: true, TotalBytes: 200 << 30, ResetDay: 1})
-	a.page = pageOverview
-	a.data = data{}
-	tt.Frame()
-	tt.Frame()
-	q = a.data.ov.quota
-	if !q.Active || q.ProjectedBytes == 0 || !a.data.first.After(q.From) {
-		t.Fatalf("the plan: %+v, the first record %v", q, a.data.first)
-	}
-	if !hasTextContaining(tt, "本周期自 11/24 起才有记录") || hasTextContaining(tt, "预计") {
-		t.Errorf("a cycle that began before the records: %q", tt.Texts())
-	}
-	// A quota that is not known shows no bar, and says where to give one.
-	a.setQuota(quota.Config{Enabled: true})
-	tt.Frame()
-	tt.Frame()
-	if !hasTextContaining(tt, "还不知道套餐总量") || hasTextContaining(tt, "套餐已用") || !hasTextContaining(tt, "本机已用 ") {
-		t.Errorf("a plan without a quota: %q", tt.Texts())
 	}
 }
 
