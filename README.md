@@ -103,6 +103,7 @@ go run ./cmd/flowtrace-collect -kernel sing-box -addr 127.0.0.1:29091 -secret s 
 
 ## Acknowledgements
 
+- [Magpie](https://github.com/yetone/magpie), whose gateway routing concept inspired FlowTrace's live flow view.
 - [MyGo](https://github.com/egoist/mygo), the framework FlowTrace is built on.
 - [Kubai Icons](assets/kubai), under the MIT license.
 - The kernels whose numbers FlowTrace reads: [mihomo](https://github.com/MetaCubeX/mihomo), [sing-box](https://github.com/SagerNet/sing-box), [Xray](https://github.com/XTLS/Xray-core) and [v2ray](https://github.com/v2fly/v2ray-core).
