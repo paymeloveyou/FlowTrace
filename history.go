@@ -10,21 +10,18 @@ import (
 	"flowtrace/internal/store"
 )
 
-// The history answers "from that day to now": the days of the year as a
-// calendar, darker the more traffic, in which a drag chooses days; what
-// the days chosen add up to; and the months, the weeks or the days of the
-// week as columns.
-
-var histSpanWeeks = []int{historyWeeks, 26, 13}
+// The history answers "from that day to now": the year's days as a
+// calendar, darker the more traffic, each told of under the pointer; what
+// the year adds up to; and the months, the weeks or the days of the week as
+// columns.
 
 func (a *app) history(c *ui.Context) {
 	a.frame(c, true, func() {
-		pageTitle(c, "历史")
+		pageTitle(c, tr("历史", "History"))
 		ui.Spacer(c)
-		glassSegmented(c, "span", &a.histSpan, rowHeight, "全年", "半年", "三个月").Label("日历的范围")
 	}, func() {
 		a.calendarCard(c)
-		a.chosenDays(c)
+		a.yearTotals(c)
 		a.spansCard(c)
 		a.errorLine(c)
 	})
@@ -46,30 +43,30 @@ func (h *historyData) day(day time.Time) (store.Totals, bool) {
 	return h.days[i], true
 }
 
-// selection is the days chosen, the first and the last, by default the
-// last 30 days since the first traffic.
-func (a *app) selection() (from, to time.Time) {
-	if !a.selFrom.IsZero() {
-		return a.selFrom, a.selTo
-	}
+// calendarDays is the first and the last of the days the calendar shows:
+// from the Monday of the year's first week to today.
+func (a *app) calendarDays() (from, to time.Time) {
 	today := midnight(a.now())
-	from = today.AddDate(0, 0, -29)
-	if a.data.hasFirst {
-		if first := midnight(a.data.first.In(today.Location())); first.After(from) {
-			from = first
-		}
-	}
-	return from, today
+	monday := today.AddDate(0, 0, -(int(today.Weekday())+6)%7)
+	return monday.AddDate(0, 0, -7*(historyWeeks-1)), today
 }
 
-// calendarCard is the calendar: weeks across, Monday to Sunday down.
+// calLabels is how wide the calendar's names of the days are, on its left.
+const calLabels = 26
+
+// calMaxCell is how large a day of the calendar is at the most.
+const calMaxCell = 30
+
+// calTipWidth is how wide the tip of a day is.
+const calTipWidth = 184
+
+// calendarCard is the calendar: the year's weeks across, Monday to Sunday
+// down, and what a day under the pointer carried, in a tip by it.
 func (a *app) calendarCard(c *ui.Context) {
 	l := lookOf(c.Theme())
 	h := &a.data.hist
-	weeks := histSpanWeeks[min(max(a.histSpan, 0), 2)]
-	today := midnight(a.now())
-	monday := today.AddDate(0, 0, -(int(today.Weekday())+6)%7)
-	first := monday.AddDate(0, 0, -7*(weeks-1))
+	weeks := historyWeeks
+	first, today := a.calendarDays()
 	recorded := today.AddDate(0, 0, 1)
 	if a.data.hasFirst {
 		recorded = midnight(a.data.first.In(today.Location()))
@@ -100,86 +97,59 @@ func (a *app) calendarCard(c *ui.Context) {
 		return lv
 	}
 
-	geom := func(w float32) (cell, left, top float32) {
-		left, top = 26, 20
-		cell = min((w-left)/float32(weeks), 30)
+	// The weeks fill the card from its left, a day up to calMaxCell.
+	geom := func(w float32) (colW, rowH, left, top float32) {
+		top = 20
+		colW = min(max((w-calLabels)/float32(weeks), 1), calMaxCell)
+		rowH = colW
+		left = calLabels
 		return
 	}
-	hover := a.hotDay
-	from, to := a.selection()
+	from, to := a.calendarDays()
 
-	card(c).Label("过去一年").Children(func() {
+	card(c).Label(tr("每天的流量", "Traffic per day")).Children(func() {
 		ui.Column(c).Gap(4).Children(func() {
-			kicker(c, "每天的流量")
-			if !hover.IsZero() {
-				t, _ := h.day(hover)
-				s := hover.Format("2006 年 1 月 2 日 ") + weekdays[hover.Weekday()] + "："
-				switch {
-				case hover.Before(recorded):
-					s += "还没有开始记录"
-				default:
-					s += formatBytes(t.All().Bytes())
-					if p := t.Proxy.Bytes(); p > 0 {
-						s += "，代理 " + formatBytes(p)
-					}
-				}
-				headline(c, s)
-			} else {
-				headline(c, "已选 "+spanText(from, to)+"，共 "+formatBytes(a.chosenTotals(from, to).All().Bytes()))
-			}
+			kicker(c, tr("每天的流量", "Traffic per day"))
+			headline(c, tr("过去一年，共 ", "Past year: ")+formatBytes(a.daysTotals(from, to).All().Bytes()))
 		})
-		grid := ui.Box(c).Height(20 + 7*30).Label("每天的流量日历")
+		grid := ui.Box(c).Height(20 + 7*30).Label(tr("每天的流量日历", "Calendar of daily traffic"))
 		b := grid.Bounds()
 		if b.W <= 0 {
 			c.Invalidate()
 		}
-		cellNow, _, _ := geom(b.W)
-		grid.Height(20 + 7*max(cellNow, 10))
-		hover := time.Time{}
+		_, rowNow, _, _ := geom(b.W)
+		grid.Height(20 + 7*max(rowNow, 10))
+		hover, hoverCol, hoverRow := time.Time{}, 0, 0
 		if x, y, over := grid.PointerPosition(); over {
-			cell, left, top := geom(b.W)
-			col, row := int((x-left)/cell), int((y-top)/cell)
+			colW, rowH, left, top := geom(b.W)
+			col, row := int((x-left)/colW), int((y-top)/rowH)
 			if x >= left && y >= top && col < weeks && row < 7 {
 				if d := dayAt(col, row); !d.After(today) {
-					hover = d
+					hover, hoverCol, hoverRow = d, col, row
 				}
 			}
 		}
-		pressed := grid.Pressed()
-		switch {
-		case pressed && !hover.IsZero() && !a.selecting:
-			a.selecting, a.selAnchor = true, hover
-			a.selFrom, a.selTo = hover, hover
-		case pressed && !hover.IsZero():
-			a.selFrom, a.selTo = a.selAnchor, hover
-			if a.selTo.Before(a.selFrom) {
-				a.selFrom, a.selTo = a.selTo, a.selFrom
-			}
-		case !pressed && a.selecting:
-			a.selecting = false
-		}
-		// What the heading says follows in the next frame.
-		if nf, nt := a.selection(); !hover.Equal(a.hotDay) || !nf.Equal(from) || !nt.Equal(to) {
+		if !hover.Equal(a.hotDay) {
 			a.hotDay = hover
 			c.Invalidate()
 		}
-		from, to := a.selection()
 		drawn := a.drawn
 		grid.Draw(func(p *ui.Painter, r ui.Rect) {
-			cell, left, top := geom(r.W)
-			gap := max(cell*0.14, 1.5)
-			rad := min(cell*0.22, 4)
+			colW, rowH, left, top := geom(r.W)
+			least := min(colW, rowH)
+			gap := max(least*0.14, 1.5)
+			rad := min(least*0.22, 4)
 			// The months above, where each starts.
 			for col := range weeks {
 				if d := dayAt(col, 0); d.Day() <= 7 {
-					p.RichText(r.X+left+float32(col)*cell, r.Y, 0, ui.Span{Text: fmt.Sprintf("%d月", d.Month()), Size: 10, Color: l.mute})
+					p.RichText(r.X+left+float32(col)*colW, r.Y, 0, ui.Span{Text: monthShort(d.Month()), Size: 10, Color: l.mute})
 				}
 			}
-			for i, name := range []string{"一", "三", "五", "日"} {
+			for i, name := range []string{tr("一", "Mon"), tr("三", "Wed"), tr("五", "Fri"), tr("日", "Sun")} {
 				row := []int{0, 2, 4, 6}[i]
 				span := ui.Span{Text: name, Size: 10, Color: l.mute}
 				_, th := p.MeasureText(0, span)
-				p.RichText(r.X, r.Y+top+float32(row)*cell+(cell-gap-th)/2, 0, span)
+				p.RichText(r.X+left-calLabels, r.Y+top+float32(row)*rowH+(rowH-gap-th)/2, 0, span)
 			}
 			for col := range weeks {
 				// Drawing in, the weeks fill from the oldest to now.
@@ -189,24 +159,17 @@ func (a *app) calendarCard(c *ui.Context) {
 					if d.After(today) {
 						continue
 					}
-					box := ui.Rect{X: r.X + left + float32(col)*cell, Y: r.Y + top + float32(row)*cell, W: cell - gap, H: cell - gap}
-					chosen := !d.Before(from) && !d.After(to)
+					box := ui.Rect{X: r.X + left + float32(col)*colW, Y: r.Y + top + float32(row)*rowH, W: colW - gap, H: rowH - gap}
 					if d.Before(recorded) {
 						// Before the first record: no day of traffic, not a
-						// day of none. Chosen, its outline is darker.
-						edge := l.faint
-						if chosen {
-							edge = l.mute
-						}
+						// day of none.
 						if show >= 0.02 {
-							p.Stroke(box, edge.Alpha(show), rad, 1)
+							p.Stroke(box, l.faint.Alpha(show), rad, 1)
 						}
 					} else {
 						t, _ := h.day(d)
 						color := l.heat[level(t.All().Bytes())]
-						if !chosen {
-							color = color.Alpha(0.38 * show)
-						} else if show < 1 {
+						if show < 1 {
 							color = color.Alpha(show)
 						}
 						p.Fill(box, color, rad)
@@ -217,13 +180,50 @@ func (a *app) calendarCard(c *ui.Context) {
 				}
 			}
 		})
+		grid.Children(func() {
+			if hover.IsZero() {
+				return
+			}
+			a.dayTip(c, hover, hover.Before(recorded), b.W, func() (x, y, w, h float32) {
+				colW, rowH, left, top := geom(b.W)
+				return left + float32(hoverCol)*colW, top + float32(hoverRow)*rowH, colW, rowH
+			})
+		})
 		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
-			note(c, "按住拖动可以选一段日子。开始记录前的日子只画轮廓，不当作 0。").FontSize(11).Grow(1).Basis(0)
-			note(c, "少").FontSize(10)
+			note(c, tr("开始记录前的日子只画轮廓，不当作 0。", "Days before recording began are outlined, not counted as 0.")).FontSize(11).Grow(1).Basis(0)
+			note(c, tr("少", "Less")).FontSize(10)
 			for i, color := range l.heat {
 				ui.Box(c.Key(i)).Size(11, 11).Radius(2.5).Background(color)
 			}
-			note(c, "多").FontSize(10)
+			note(c, tr("多", "More")).FontSize(10)
+		})
+	})
+}
+
+// dayTip tells of a day in a tip beside its cell, at the right of it in
+// the left half of the calendar, w wide, else at its left.
+func (a *app) dayTip(c *ui.Context, day time.Time, unrecorded bool, w float32, cell func() (x, y, cw, ch float32)) {
+	l := lookOf(c.Theme())
+	x, y, cw, ch := cell()
+	left := x + cw + 6
+	if x+cw/2 > w/2 {
+		left = x - 6 - calTipWidth
+	}
+	title := dayTitle(day)
+	if day.Equal(midnight(a.now())) {
+		title += tr("，今天", ", today")
+	}
+	t, _ := a.data.hist.day(day)
+	ui.Box(c).Absolute().Top(max(y+ch/2-48, -8)).Left(left).Width(calTipWidth).ZIndex(10).PassThrough().Children(func() {
+		tip(c, func() {
+			ui.Text(c, title).FontSize(12).FontWeight(600).NoWrap()
+			if unrecorded {
+				ui.Text(c, tr("还没有开始记录", "Not recorded yet")).FontSize(12).TextColor(l.mute).NoWrap()
+				return
+			}
+			tipLine(c, ui.Color{}, tr("合计", "Total"), formatBytes(t.All().Bytes()))
+			tipLine(c, l.proxy, tr("代理", "Proxy"), formatBytes(t.Proxy.Bytes()))
+			tipLine(c, l.direct, tr("直连", "Direct"), formatBytes(t.Direct.Bytes()+t.Reject.Bytes()))
 		})
 	})
 }
@@ -231,25 +231,25 @@ func (a *app) calendarCard(c *ui.Context) {
 // spanText writes a span of days: "11 月 24 日至 12 月 7 日，14 天".
 func spanText(from, to time.Time) string {
 	if from.Equal(to) {
-		return from.Format("1 月 2 日")
+		return from.Format(tr("1 月 2 日", "Jan 2"))
 	}
-	return fmt.Sprintf("%s，%d 天", spanDates(from, to), int(to.Sub(from).Hours()/24+0.5)+1)
+	return fmt.Sprintf(tr("%s，%d 天", "%s, %d days"), spanDates(from, to), int(to.Sub(from).Hours()/24+0.5)+1)
 }
 
 // spanDates writes the first and the last of a span of days.
 func spanDates(from, to time.Time) string {
-	layout := "1 月 2 日"
+	layout := tr("1 月 2 日", "Jan 2")
 	if from.Equal(to) {
 		return from.Format(layout)
 	}
 	if from.Year() != to.Year() {
-		layout = "2006 年 1 月 2 日"
+		layout = tr("2006 年 1 月 2 日", "Jan 2, 2006")
 	}
-	return from.Format(layout) + "至 " + to.Format(layout)
+	return from.Format(layout) + tr("至 ", " – ") + to.Format(layout)
 }
 
-// chosenTotals adds up the days chosen.
-func (a *app) chosenTotals(from, to time.Time) store.Totals {
+// daysTotals adds up the days from to to.
+func (a *app) daysTotals(from, to time.Time) store.Totals {
 	var t store.Totals
 	for d := from; !d.After(to); d = d.AddDate(0, 0, 1) {
 		if v, ok := a.data.hist.day(d); ok {
@@ -262,10 +262,11 @@ func (a *app) chosenTotals(from, to time.Time) store.Totals {
 	return t
 }
 
-// chosenDays is what the days chosen add up to, and the way to rank them.
-func (a *app) chosenDays(c *ui.Context) {
-	from, to := a.selection()
-	t := a.chosenTotals(from, to)
+// yearTotals is what the calendar's days add up to, and the way to rank
+// them.
+func (a *app) yearTotals(c *ui.Context) {
+	from, to := a.calendarDays()
+	t := a.daysTotals(from, to)
 	all := t.All().Bytes()
 	var most int64
 	var mostDay time.Time
@@ -290,29 +291,29 @@ func (a *app) chosenDays(c *ui.Context) {
 	}
 	ui.Row(c).Gap(inset).AlignItems(ui.Stretch).Children(func() {
 		v, u := splitBytes(all)
-		tile("all", "合计", v, u, spanDates(from, to))
+		tile("all", tr("合计", "Total"), v, u, fmt.Sprintf(tr("%s起", "Since %s"), from.Format(tr("2006 年 1 月 2 日", "Jan 2, 2006"))))
 		perDay := int64(0)
 		if counted > 0 {
 			perDay = all / int64(counted)
 		}
 		v, u = splitBytes(perDay)
-		tile("avg", "日均", v, u, fmt.Sprintf("按有记录的 %d 天", counted))
+		tile("avg", tr("日均", "Daily average"), v, u, fmt.Sprintf(tr("按有记录的 %d 天", "Over %d recorded days"), counted))
 		v, u = splitBytes(most)
-		sub := "没有流量"
+		sub := tr("没有流量", "No traffic")
 		if most > 0 {
-			sub = mostDay.Format("1 月 2 日 ") + weekdays[mostDay.Weekday()]
+			sub = dayShort(mostDay)
 		}
-		tile("most", "最多的一天", v, u, sub)
+		tile("most", tr("最多的一天", "Busiest day"), v, u, sub)
 		proxy, direct := t.Proxy.Bytes(), t.Direct.Bytes()+t.Reject.Bytes()
 		share := "0"
 		if proxy+direct > 0 {
 			share = fmt.Sprintf("%.0f", 100*float64(proxy)/float64(proxy+direct))
 		}
-		tile("share", "代理占比", share, "%", "代理 "+formatBytes(proxy)+"，直连 "+formatBytes(direct))
+		tile("share", tr("代理占比", "Proxied"), share, "%", tr("代理 ", "Proxy ")+formatBytes(proxy)+tr("，直连 ", ", direct ")+formatBytes(direct))
 	})
 	ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 		ui.Spacer(c)
-		if button(c, "在排行里查看这些日子", iconChevronRight, compact).Clicked() {
+		if button(c, tr("在排行里查看这一年", "See this year in Ranking"), iconChevronRight, compact).Clicked() {
 			a.customFrom, a.customTo = from, to
 			a.rank(store.DimGroup, rangeCustom)
 		}
@@ -360,10 +361,10 @@ func (a *app) spans() (out []span, name string) {
 		for i := range out {
 			start := monday.AddDate(0, 0, -7*(spanWeeks-1-i))
 			out[i] = span{label: start.Format("1/2"), lit: i == spanWeeks-1,
-				title: start.Format("1 月 2 日") + "至" + start.AddDate(0, 0, 6).Format("1 月 2 日")}
+				title: start.Format(tr("1 月 2 日", "Jan 2")) + tr("至", "–") + start.AddDate(0, 0, 6).Format(tr("1 月 2 日", "Jan 2"))}
 			add(&out[i], start, start.AddDate(0, 0, 7))
 		}
-		return out, "每周的流量"
+		return out, tr("每周的流量", "Traffic per week")
 	case spansWeekdays:
 		out = make([]span, 7)
 		days := make([]int64, 7)
@@ -379,8 +380,8 @@ func (a *app) spans() (out []span, name string) {
 			days[k] = 1
 		}
 		for k := range out {
-			out[k].label = weekdays[(k+1)%7]
-			out[k].title = out[k].label + "平均"
+			out[k].label = weekdays()[(k+1)%7]
+			out[k].title = out[k].label + tr("平均", " average")
 			out[k].lit = k == place(today)
 			out[k].recorded = days[k] > 0
 			if days[k] > 0 {
@@ -388,7 +389,7 @@ func (a *app) spans() (out []span, name string) {
 				out[k].dir /= days[k]
 			}
 		}
-		return out, "一周七天，各自的平均"
+		return out, tr("一周七天，各自的平均", "Each day of the week, on average")
 	}
 	shown := 6
 	if hasFirst {
@@ -398,10 +399,10 @@ func (a *app) spans() (out []span, name string) {
 	out = make([]span, shown)
 	for i := range out {
 		start := time.Date(now.Year(), now.Month()-time.Month(shown-1-i), 1, 0, 0, 0, 0, now.Location())
-		out[i] = span{label: fmt.Sprintf("%d月", start.Month()), title: start.Format("2006 年 1 月"), lit: i == shown-1}
+		out[i] = span{label: monthShort(start.Month()), title: start.Format(tr("2006 年 1 月", "Jan 2006")), lit: i == shown-1}
 		add(&out[i], start, start.AddDate(0, 1, 0))
 	}
-	return out, "每月的流量"
+	return out, tr("每月的流量", "Traffic per month")
 }
 
 // spansHeadline says what the chart of spans shows: how now compares with
@@ -424,22 +425,22 @@ func (a *app) spansHeadline(spans []span) string {
 		}
 		switch {
 		case most < 0:
-			return "还没有记录"
+			return tr("还没有记录", "Nothing recorded yet")
 		case most == least:
-			return "记录还不满两天，比不出哪天多"
+			return tr("记录还不满两天，比不出哪天多", "Less than two days recorded; nothing to compare yet")
 		}
-		return fmt.Sprintf("%s最多，平均 %s；%s最少，平均 %s", spans[most].label, formatBytes(spans[most].proxy+spans[most].dir),
+		return fmt.Sprintf(tr("%s最多，平均 %s；%s最少，平均 %s", "%s is the busiest, %s on average; %s the quietest, %s on average"), spans[most].label, formatBytes(spans[most].proxy+spans[most].dir),
 			spans[least].label, formatBytes(spans[least].proxy+spans[least].dir))
 	case spansWeeks:
-		s := "本周 " + formatBytes(spans[n-1].proxy+spans[n-1].dir)
+		s := tr("本周 ", "This week ") + formatBytes(spans[n-1].proxy+spans[n-1].dir)
 		if prev := spans[n-2]; prev.recorded && prev.proxy+prev.dir > 0 {
-			s += "，上周 " + formatBytes(prev.proxy+prev.dir)
+			s += tr("，上周 ", ", last week ") + formatBytes(prev.proxy+prev.dir)
 		}
 		return s
 	}
-	s := "本月 " + formatBytes(spans[n-1].proxy+spans[n-1].dir)
+	s := tr("本月 ", "This month ") + formatBytes(spans[n-1].proxy+spans[n-1].dir)
 	if prev := spans[n-2]; prev.recorded && prev.proxy+prev.dir > 0 {
-		s += "，上月 " + formatBytes(prev.proxy+prev.dir)
+		s += tr("，上月 ", ", last month ") + formatBytes(prev.proxy+prev.dir)
 	}
 	return s
 }
@@ -463,15 +464,15 @@ func (a *app) spansCard(c *ui.Context) {
 	card(c).Label(name).Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
 			cardTop(c, name, func() {
-				segmented(c, "spansForm", &a.form.Spans, 26, spansFormNames...).Label("历史柱状图：分段方式")
+				segmented(c, "spansForm", &a.form.Spans, 26, spansFormNames()...).Label(tr("历史柱状图：分段方式", "History chart: periods"))
 			})
 			if hover >= 0 {
 				m := spans[hover]
-				s := m.title + "："
+				s := m.title + tr("：", ": ")
 				if !m.recorded {
-					s += "还没有开始记录"
+					s += tr("还没有开始记录", "Not recorded yet")
 				} else {
-					s += formatBytes(m.proxy+m.dir) + "，代理 " + formatBytes(m.proxy)
+					s += formatBytes(m.proxy+m.dir) + tr("，代理 ", ", proxy ") + formatBytes(m.proxy)
 				}
 				headline(c, s)
 			} else {

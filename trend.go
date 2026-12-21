@@ -90,9 +90,9 @@ func niceTop(n int64) int64 {
 func (d *data) stepName(i int) string {
 	at := d.lineStep(i)
 	if d.lineHourly {
-		return fmt.Sprintf("%s %d 时", at.Format("1 月 2 日"), at.Hour())
+		return fmt.Sprintf(tr("%s %d 时", "%s %d:00"), at.Format(tr("1 月 2 日", "Jan 2")), at.Hour())
 	}
-	return at.Format("1 月 2 日")
+	return at.Format(tr("1 月 2 日", "Jan 2"))
 }
 
 // stepsApart is how many steps apart the labels under the lines are, for
@@ -167,9 +167,9 @@ func (a *app) trendTogether(c *ui.Context, li *listing, canOpen bool) (seen, mis
 	// What the names without a color carried, as one: all of a step, less
 	// the first names' of it. Of a search there is no such whole.
 	if ready && li.query == "" && len(d.rows) > len(first) {
-		rest := trendLayer{show: fmt.Sprintf("其他 %d 个", len(d.rows)-len(first)), color: l.other, line: make([]int64, steps)}
+		rest := trendLayer{show: fmt.Sprintf(tr("其他 %d 个", "%d others"), len(d.rows)-len(first)), color: l.other, line: make([]int64, steps)}
 		if d.cut {
-			rest.show = "其他"
+			rest.show = tr("其他", "Other")
 		}
 		for i := range rest.line {
 			v := d.lineAll[i]
@@ -215,9 +215,9 @@ func (a *app) trendTogether(c *ui.Context, li *listing, canOpen bool) (seen, mis
 	if lit >= len(layers) {
 		lit = -1
 	}
-	per := "每天的流量"
+	per := tr("每天的流量", "Traffic per day")
 	if d.lineHourly {
-		per = "每小时的流量"
+		per = tr("每小时的流量", "Traffic per hour")
 	}
 	// The order they are drawn in: the rest of the names behind, then the
 	// busiest first, so that the others lie over it and none is hidden; the
@@ -237,10 +237,10 @@ func (a *app) trendTogether(c *ui.Context, li *listing, canOpen bool) (seen, mis
 		return a.total > b.total
 	})
 
-	card(c).Label("合在一起的走势").Children(func() {
+	card(c).Label(tr("合在一起的走势", "Stacked trend")).Children(func() {
 		ui.Column(c).Gap(4).Children(func() {
 			ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
-				kicker(c, "合在一起 · 同一刻度")
+				kicker(c, tr("合在一起 · 同一刻度", "Stacked · one scale"))
 				ui.Spacer(c)
 				note(c, per).FontSize(11).NoWrap()
 			})
@@ -255,17 +255,17 @@ func (a *app) trendTogether(c *ui.Context, li *listing, canOpen bool) (seen, mis
 				if best < 0 || sums[i] == 0 {
 					return ""
 				}
-				return fmt.Sprintf("，其中 %s 占 %s", layers[best].show, formatShare(at(layers[best].line, i), sums[i]))
+				return fmt.Sprintf(tr("，其中 %s 占 %s", ", of which %s took %s"), layers[best].show, formatShare(at(layers[best].line, i), sums[i]))
 			}
 			switch {
 			case !ready:
-				headline(c, "正在读取…")
+				headline(c, tr("正在读取…", "Loading…"))
 			case top == 0:
-				headline(c, "这段时间没有流量")
+				headline(c, tr("这段时间没有流量", "No traffic in this period"))
 			case hover >= 0:
-				headline(c, fmt.Sprintf("%s：共 %s%s", d.stepName(hover), formatBytes(sums[hover]), most(hover)))
+				headline(c, fmt.Sprintf(tr("%s：共 %s%s", "%s: %s in all%s"), d.stepName(hover), formatBytes(sums[hover]), most(hover)))
 			default:
-				headline(c, fmt.Sprintf("%s最多：共 %s%s", d.stepName(peak), formatBytes(sums[peak]), most(peak)))
+				headline(c, fmt.Sprintf(tr("%s最多：共 %s%s", "%s was the most: %s in all%s"), d.stepName(peak), formatBytes(sums[peak]), most(peak)))
 			}
 		})
 
@@ -299,7 +299,7 @@ func (a *app) trendTogether(c *ui.Context, li *listing, canOpen bool) (seen, mis
 			}
 		})
 
-		chart := ui.Box(c).Height(156).Label("前几个合在一起的走势")
+		chart := ui.Box(c).Height(156).Label(tr("前几个合在一起的走势", "The top few, stacked"))
 		// The labels of the scale stand left of the plot.
 		const gutter = 56
 		pointed := -1
@@ -398,8 +398,8 @@ func (a *app) trendTogether(c *ui.Context, li *listing, canOpen bool) (seen, mis
 						continue
 					}
 					y := lines[k][hover].Y
-					p.FillPath((&ui.Path{}).Circle(hx, y, 4.5), l.surface)
-					p.FillPath((&ui.Path{}).Circle(hx, y, 3), layers[k].color)
+					fillCircle(p, hx, y, 4.5, l.surface)
+					fillCircle(p, hx, y, 3, layers[k].color)
 				}
 			}
 		})

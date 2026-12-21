@@ -70,6 +70,274 @@ func fadeArea(pt *ui.Painter, pts []ui.Point, base float32, color ui.Color, alph
 	pt.FillPathGradient(&path, g)
 }
 
+// ---- Marks drawn without masks ----
+//
+// A path is drawn from a mask of its shape, which the window rasterizes
+// into its mask atlas and keeps while the shape stays. A mark whose shape
+// changes at every paint, as a light running along a band or the line of
+// the last five minutes, would rasterize a mask at every paint: the atlas
+// fills, is emptied and fills again, and once it is at its largest the
+// paths are drawn on the CPU, frame after frame. The marks below are
+// rounded rectangles instead, turned or slanted by Painter.Transform,
+// which a GPU draws from their shapes, as many as they are, without a mask.
+
+// fine is how many times larger than they show the rectangles of these
+// marks are given: Painter.Fill rounds a rectangle's edges to whole pixels
+// before it is transformed, and so to sixteenths of one where it shows.
+const fine = 16
+
+// pixelX is x on the nearest edge between two of the display's pixels:
+// where marks side by side meet without a seam.
+func pixelX(p *ui.Painter, x float32) float32 {
+	s := p.Scale()
+	return float32(math.Round(float64(x*s))) / s
+}
+
+// fillCircle fills a circle of radius r around (cx, cy).
+func fillCircle(p *ui.Painter, cx, cy, r float32, c ui.Color) {
+	if r <= 0 || c.A == 0 {
+		return
+	}
+	p.Transform(ui.Scaling(1.0/fine, 1.0/fine), cx, cy, func() {
+		p.Fill(ui.Rect{X: cx - r*fine, Y: cy - r*fine, W: 2 * r * fine, H: 2 * r * fine}, c, r*fine)
+	})
+}
+
+// polyline strokes a line through pts, width wide, with round ends and
+// joins, as Painter.StrokePolyline does on a GPU: each segment a rounded
+// rectangle. They overlap at the joins, so the color is to be opaque.
+func polyline(p *ui.Painter, pts []ui.Point, width float32, c ui.Color) {
+	hw := width / 2
+	for i := 1; i < len(pts); i++ {
+		a, b := pts[i-1], pts[i]
+		dx, dy := float64(b.X-a.X), float64(b.Y-a.Y)
+		length := float32(math.Hypot(dx, dy))
+		turn := ui.Scaling(1.0/fine, 1.0/fine).Then(ui.Rotation(float32(math.Atan2(dy, dx) * 180 / math.Pi)))
+		p.Transform(turn, a.X, a.Y, func() {
+			p.Fill(ui.Rect{X: a.X - hw*fine, Y: a.Y - hw*fine, W: (length + width) * fine, H: width * fine}, c, hw*fine)
+		})
+	}
+}
+
+// slab fills with g the parallelogram whose sides stand upright at x0 and
+// x1, whose top runs from (x0, y0) to (x1, y1) and which is h high: across
+// x (at 90 degrees), or down its height (at 180), along its slant. Slabs
+// side by side meet where they share a side, and overlap nowhere, so that
+// translucent ones show as one shape; at an edge between two pixels
+// (pixelX) the side shows no seam.
+func slab(p *ui.Painter, x0, x1, y0, y1, h float32, g ui.LinearGradient) {
+	w := x1 - x0
+	if w <= 0 || h <= 0 {
+		return
+	}
+	slant := float32(math.Atan(float64((y1-y0)/w)) * 180 / math.Pi)
+	p.Transform(ui.Scaling(1, 1.0/fine).Then(ui.Skewing(0, slant)), x0, y0, func() {
+		r := ui.Rect{X: x0, Y: y0, W: w, H: h * fine}
+		if len(g.Stops) == 0 && g.From == g.To {
+			p.Fill(r, g.From, 0)
+		} else {
+			p.FillGradient(r, g, 0)
+		}
+	})
+}
+
+// bandCurve is the top of a band (band): a cubic from (x0, y0) to (x1, y1)
+// that leaves and arrives level, its y a function of its x.
+type bandCurve struct{ x0, y0, x1, y1 float32 }
+
+// at is the point of the curve at t, from 0 to 1.
+func (b bandCurve) at(t float32) (x, y float32) {
+	return b.x0 + (b.x1-b.x0)*t*(1.5-1.5*t+t*t), b.y0 + (b.y1-b.y0)*t*t*(3-2*t)
+}
+
+// yAt is the curve's y at x, and its slope there.
+func (b bandCurve) yAt(x float32) (y, slope float32) {
+	dx := b.x1 - b.x0
+	if dx <= 0 {
+		return b.y0, 0
+	}
+	// Its x grows with t, at least three quarters as fast as across the
+	// band, which Newton's steps follow to the t of x at once.
+	u := clamp01((x - b.x0) / dx)
+	t := u
+	for range 5 {
+		t = clamp01(t - (t*(1.5-1.5*t+t*t)-u)/(1.5-3*t+3*t*t))
+	}
+	_, y = b.at(t)
+	return y, (b.y1 - b.y0) * 6 * t * (1 - t) / (dx * (1.5 - 3*t + 3*t*t))
+}
+
+// fillBand fills the band of a link between x0 and x1 (band), from the
+// color from at its left end to to at its right, mixed in Oklab, as
+// slabs: the curve of its top in pieces short enough to look round, at
+// the edges between pixels, each as thick as the band.
+func fillBand(p *ui.Painter, x0, x1 float32, l flowLink, from, to ui.Color) {
+	h := max(l.H, 1)
+	top := bandCurve{x0, l.Y0, x1, l.Y1}
+	left, right := pixelX(p, x0), pixelX(p, x1)
+	n := int(math.Ceil(float64(max(x1-x0, abs32(l.Y1-l.Y0)) / 6)))
+	n = min(max(n, 4), 64)
+	xa := left
+	ya, _ := top.yAt(xa)
+	for i := 1; i <= n; i++ {
+		x, _ := top.at(float32(i) / float32(n))
+		xb := pixelX(p, x)
+		if i == n {
+			xb = right
+		}
+		if xb <= xa {
+			continue
+		}
+		yb, _ := top.yAt(xb)
+		w := xb - xa
+		slab(p, xa, xb, ya, yb, h, ui.LinearGradient{Angle: 90, From: from, To: to, Oklab: true,
+			Start: (left - xa) / w, End: (right - xa) / w})
+		xa, ya = xb, yb
+	}
+}
+
+func abs32(v float32) float32 { return float32(math.Abs(float64(v))) }
+
+// splinePoints is the curve through pts (smoothTo) as points along it, as
+// far as x reaches until: each piece of it between two points in steps of
+// about step DIPs, or fewer where it is straight.
+func splinePoints(out, pts []ui.Point, until, step float32) []ui.Point {
+	out = out[:0]
+	if len(pts) == 0 || pts[0].X > until {
+		return out
+	}
+	out = append(out, pts[0])
+	const t = 0.18
+	for i := 0; i+1 < len(pts); i++ {
+		p0, p1, p2, p3 := pts[max(i-1, 0)], pts[i], pts[i+1], pts[min(i+2, len(pts)-1)]
+		lo, hi := min(p1.Y, p2.Y), max(p1.Y, p2.Y)
+		c1 := ui.Point{X: p1.X + (p2.X-p0.X)*t, Y: min(max(p1.Y+(p2.Y-p0.Y)*t, lo), hi)}
+		c2 := ui.Point{X: p2.X - (p3.X-p1.X)*t, Y: min(max(p2.Y-(p3.Y-p1.Y)*t, lo), hi)}
+		// The control polygon is as long as the piece, or longer.
+		reach := dist(p1, c1) + dist(c1, c2) + dist(c2, p2)
+		n := min(max(int(math.Ceil(float64(reach/step))), 1), 32)
+		for j := 1; j <= n; j++ {
+			s := float32(j) / float32(n)
+			u := 1 - s
+			q := ui.Point{
+				X: u*u*u*p1.X + 3*u*u*s*c1.X + 3*u*s*s*c2.X + s*s*s*p2.X,
+				Y: u*u*u*p1.Y + 3*u*u*s*c1.Y + 3*u*s*s*c2.Y + s*s*s*p2.Y,
+			}
+			if q.X >= until {
+				last := out[len(out)-1]
+				if q.X > last.X {
+					q = ui.Point{X: until, Y: last.Y + (q.Y-last.Y)*(until-last.X)/(q.X-last.X)}
+				}
+				return append(out, q)
+			}
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// yAlong is the y of a line through points, ordered in x, at x: from the
+// point at or before x on, which it moves to.
+func yAlong(pts []ui.Point, at *int, x float32) float32 {
+	i := *at
+	for i+1 < len(pts) && pts[i+1].X < x {
+		i++
+	}
+	*at = i
+	if i+1 >= len(pts) || x <= pts[i].X {
+		return pts[i].Y
+	}
+	a, b := pts[i], pts[i+1]
+	return a.Y + (b.Y-a.Y)*(x-a.X)/max(b.X-a.X, 1e-6)
+}
+
+// fadeColumns fills between a line through points, ordered in x and close
+// enough together to look round (splinePoints), and a base line, as
+// fadeArea does: in a color that fades out toward the base, strongest
+// where the line is farthest from it, all above the base or all below. It
+// fills a column a pixel wide at each of the display's pixels, from the
+// line where it crosses the column's middle: the fade runs straight down
+// each, as it does in the area, and the line drawn over its edge hides
+// how that edge steps across a pixel where the line is steep.
+func fadeColumns(p *ui.Painter, pts []ui.Point, base float32, color ui.Color, alpha float32) {
+	if len(pts) < 2 {
+		return
+	}
+	below := false
+	far := base
+	for _, q := range pts {
+		below = below || q.Y > base
+	}
+	for _, q := range pts {
+		if below {
+			far = max(far, q.Y)
+		} else {
+			far = min(far, q.Y)
+		}
+	}
+	if abs32(far-base) < 0.5 {
+		return
+	}
+	strong, none := color.Alpha(alpha), color.Alpha(0)
+	right := pixelX(p, pts[len(pts)-1].X)
+	step := 1 / p.Scale()
+	at := 0
+	for xa := pixelX(p, pts[0].X); xa < right; {
+		xb := min(pixelX(p, xa+step), right)
+		if xb <= xa {
+			xb = right
+		}
+		y := yAlong(pts, &at, (xa+xb)/2)
+		if below {
+			if h := y - base; h > 0 {
+				slab(p, xa, xb, base, base, h, ui.LinearGradient{Angle: 180, From: none, To: strong, End: (far - base) / h})
+			}
+		} else if h := base - y; h > 0 {
+			slab(p, xa, xb, y, y, h, ui.LinearGradient{Angle: 180, From: strong, To: none, Start: (far - y) / h, End: 1})
+		}
+		xa = xb
+	}
+}
+
+// haloColumns fills a halo width wide around a line through points,
+// ordered in x and close enough together to look round (splinePoints),
+// with round ends, in a translucent color: all within width/2 of the line,
+// in columns a pixel wide, at each of the display's pixels, from its top
+// to its bottom where it crosses the column's middle. They overlap
+// nowhere, so that it shows as even as one stroke of it, and each is as
+// high as the halo there, however steep the line is beside it.
+func haloColumns(p *ui.Painter, pts []ui.Point, width float32, c ui.Color) {
+	if len(pts) == 0 || c.A == 0 {
+		return
+	}
+	hw := width / 2
+	right := pixelX(p, pts[len(pts)-1].X+hw)
+	step := 1 / p.Scale()
+	lo := 0
+	for xa := pixelX(p, pts[0].X-hw); xa < right; {
+		xb := min(pixelX(p, xa+step), right)
+		if xb <= xa {
+			xb = right
+		}
+		// Over and under the line here: the nearest and the farthest of
+		// the circles of radius hw around its points.
+		x := (xa + xb) / 2
+		for lo < len(pts) && pts[lo].X < x-hw {
+			lo++
+		}
+		top, bottom := float32(math.Inf(1)), float32(math.Inf(-1))
+		for i := lo; i < len(pts) && pts[i].X <= x+hw; i++ {
+			dx := pts[i].X - x
+			r := float32(math.Sqrt(float64(max(hw*hw-dx*dx, 0))))
+			top, bottom = min(top, pts[i].Y-r), max(bottom, pts[i].Y+r)
+		}
+		if bottom > top {
+			slab(p, xa, xb, top, top, bottom-top, ui.LinearGradient{From: c, To: c})
+		}
+		xa = xb
+	}
+}
+
 // arc continues a path along a circle around (cx, cy), from angle a0 to
 // a1, in radians clockwise from twelve o'clock: with a line from where the
 // path is to the arc's start, or a move to it when move is set.

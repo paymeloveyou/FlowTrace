@@ -1,11 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"embed"
-	"image"
-	"image/color"
-	"image/png"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -17,6 +13,22 @@ import (
 //
 //go:embed assets/kubai
 var kubai embed.FS
+
+//go:embed assets/app-mark.png
+var appMarkPNG []byte
+
+//go:embed assets/tray-icon.png
+var trayIconPNG []byte
+
+func mustBitmap(b []byte) *ui.Bitmap {
+	img, err := ui.DecodeBitmap(b)
+	if err != nil {
+		panic(err)
+	}
+	return img
+}
+
+var appMark = mustBitmap(appMarkPNG)
 
 func kubaiIcon(style, name string) *ui.SVG {
 	b, err := kubai.ReadFile("assets/kubai/" + style + "/" + name + ".svg")
@@ -54,28 +66,23 @@ var (
 	iconTrash        = kubaiIcon("line", "trash")
 	iconClose        = kubaiIcon("line", "x")
 	iconSearch       = kubaiIcon("line", "search")
+
+	// Drawn here in the line icons' manner, which has none such: a card
+	// given the whole window, given it back, and the window kept on top.
+	iconExpand = lineIcon("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5")
+	iconShrink = lineIcon("M9 4v5H4M15 4v5h5M15 20v-5h5M9 20v-5H4")
+	iconPin    = lineIcon("M9 4h6M10 4v5l-3 4h10l-3-4V4M12 13v7")
 )
 
-// trayIcon draws the notification area's icon: three bars of a chart, in
-// the indigo of proxied traffic, between its shade by day and by night, to
-// show on light and dark taskbars alike.
+// lineIcon is a line icon of one path, as the Kubai line icons are drawn:
+// 24 square, stroked 2 wide with round ends.
+func lineIcon(d string) *ui.SVG {
+	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">` +
+		`<path d="` + d + `" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`))
+}
+
+// trayIcon returns the notification area's icon: the Fluid F mark without
+// its backdrop, readable on both light and dark Windows taskbars.
 func trayIcon() []byte {
-	const size = 32
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	ink := color.NRGBA{R: 0x5f, G: 0x78, B: 0xe2, A: 0xff}
-	bars := []struct{ x, top int }{{4, 18}, {13, 9}, {22, 3}}
-	for _, b := range bars {
-		for y := b.top; y < 29; y++ {
-			for x := b.x; x < b.x+6; x++ {
-				// Round the top corners by a pixel.
-				if y == b.top && (x == b.x || x == b.x+5) {
-					continue
-				}
-				img.SetNRGBA(x, y, ink)
-			}
-		}
-	}
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
+	return trayIconPNG
 }

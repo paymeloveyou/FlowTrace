@@ -180,6 +180,12 @@ loop:
 				logf("%-24s %s connected=%v open=%d aggregate=%v up=%.0f B/s down=%.0f B/s mode=%s %s",
 					s.Name, s.Kernel, s.Connected, s.Open, s.Aggregate, s.UpRate, s.DownRate, s.ProcessMode, s.Err)
 			}
+			// A controller of the system proxy's program that wants a secret,
+			// which the search for sources could not open.
+			if p := c.Proxy(); p.AuthAddr != "" {
+				logf("controller with a secret at %s (%s): add it with -addr %s -kernel %s -secret ...",
+					p.AuthAddr, p.AuthKernel, p.AuthAddr, p.AuthKernel)
+			}
 		}
 	}
 

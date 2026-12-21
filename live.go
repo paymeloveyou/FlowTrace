@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -25,7 +26,7 @@ const (
 	flowTotal        // what moved over a period
 )
 
-var flowViewNames = []string{"实时", "累计"}
+func flowViewNames() []string { return []string{tr("实时", "Live"), tr("累计", "Totals")} }
 
 // liveCols are the stages a connection passes, left to right.
 var liveCols = [3]store.Dim{store.DimDomain, store.DimGroup, store.DimNode}
@@ -42,8 +43,23 @@ const (
 
 	liveCardH = 44
 	livePitch = liveCardH + 8
-	liveHead  = 22 // the stages' names, above their cards
+	liveHead  = 30 // the stages' names, above their cards
 	liveRows  = 4  // how many of the busiest connections are listed
+	// liveMostPlaces is how many names a column shows apart at the most,
+	// the rest one: a tall window shows that many.
+	liveMostPlaces = 20
+	// liveFill is how much of the height the fullest column fills at the
+	// most: a column of cards from edge to edge reads as a wall.
+	liveFill = 0.85
+	// liveSnug is how many names a column shows apart, if it has the room,
+	// before it leaves itself air.
+	liveSnug = 7
+	// liveNameH is how high a stage's name is, from which the room above the
+	// cards is measured.
+	liveNameH = 16
+	// flowMaxWidth is how wide the flow's page is at the most: wider than
+	// the other pages, as its columns read better far apart.
+	flowMaxWidth = 1600
 
 	// liveKnee and liveFull shape the logarithmic thickness of a live band
 	// (liveBandHeight): below liveKnee a trickle stays near the minimum width,
@@ -54,7 +70,7 @@ const (
 	// liveFrames is how many frames a second the cards glide at, and the
 	// lights run at when one of them is fast; slow lights look as smooth
 	// at liveFramesSlow, and in a window behind another the lights run at
-	// liveFramesAside.
+	// liveFramesAside. In one that does not show at all, nothing moves.
 	liveFrames      = 30
 	liveFramesSlow  = 20
 	liveFramesAside = 15
@@ -174,7 +190,17 @@ type liveState struct {
 	// last time at painted, without the view being built for each step.
 	phase   map[liveBandKey]float32
 	painted time.Time
-	stops   []ui.GradientStop // of a light, kept from one to the next
+	stops   []ui.GradientStop // of a slab of a light, kept from one to the next
+	trail   []liveTrailStop   // of a light, kept from one to the next
+	// links are the bands of each stage by their ends, filled again at
+	// each build: the view is built at every frame while cards glide.
+	links [2]map[[2]*liveNode]*liveLink
+	// curves are the curves of the bands lit in the last paint, by where
+	// they run, and curvesNext those of the paint under way: a band that
+	// stays where it is is measured once, not at every paint. spare are
+	// curves of bands no longer painted, to be measured anew.
+	curves, curvesNext map[[4]float32]*liveCurve
+	spare              []*liveCurve
 	// paints is how many times the lights were painted, and fps the frames
 	// a second they asked for the last time: for tests, whose window paints
 	// at each refresh.
@@ -220,7 +246,13 @@ func (a *app) readLive(now time.Time) {
 	s.up, s.down, s.open, s.active = 0, 0, 0, 0
 	for _, f := range s.flows {
 		proxied := f.Kind == tally.Proxy
+		// What a kernel counts by outbound is of its node alone: it is no
+		// domain's and no group's, and is not made one without a name.
+		outbound := outboundFlow(f)
 		for i, name := range [3]string{f.Domain, f.Group, f.Node} {
+			if outbound && i < 2 {
+				continue
+			}
 			n := s.nodes[i][name]
 			if n == nil {
 				n = &liveNode{name: name, place: -1, order: math.MaxInt}
@@ -258,6 +290,24 @@ func (a *app) readLive(now time.Time) {
 			}
 		}
 	}
+	// Where the lights of a band have run is kept while its ends are: the
+	// names gone, so is it, else every way that ever carried would stay.
+	known := func(col int, name string) bool {
+		_, ok := s.nodes[col][name]
+		return ok || name == liveRest
+	}
+	for key := range s.phase {
+		if !known(key.stage, key.from) || !known(key.stage+1, key.to) {
+			delete(s.phase, key)
+		}
+	}
+}
+
+// outboundFlow reports whether a flow is what a kernel that counts by
+// outbound says of one, as a v2ray or an Xray does: the traffic of a node,
+// of no host and no group.
+func outboundFlow(f collector.Flow) bool {
+	return f.Host == "" && f.Group == "" && f.Node != ""
 }
 
 // liveColumn gives the names of a stage their places: the busiest first,
@@ -334,7 +384,7 @@ func livePasses(n, before *liveNode) bool {
 // liveName is how a name of a stage shows.
 func liveName(col int, n *liveNode) string {
 	if n.name == liveRest {
-		return fmt.Sprintf("其他 %d 个", n.names)
+		return fmt.Sprintf(tr("其他 %d 个", "%d others"), n.names)
 	}
 	return displayName(liveCols[col], n.name)
 }
@@ -354,15 +404,15 @@ func liveRate(up, down float64, open int) string {
 	case up+down >= 1:
 		return "↓ " + formatRate(down) + "  ↑ " + formatRate(up)
 	case open > 0:
-		return fmt.Sprintf("%d 条连接，空闲", open)
+		return counted(open, "%d 条连接，空闲", "%d connection, idle", "%d connections, idle")
 	}
-	return "刚结束"
+	return tr("刚结束", "Just closed")
 }
 
 // flowBar is the controls of the flow's page: what it shows, and of a
 // period, between which two dimensions.
 func (a *app) flowBar(c *ui.Context) {
-	pageTitle(c, "流向")
+	pageTitle(c, tr("流向", "Flow"))
 	ui.Spacer(c)
 	if a.form.FlowView == flowTotal {
 		names := make([]string, len(flowPairs))
@@ -370,16 +420,19 @@ func (a *app) flowBar(c *ui.Context) {
 			names[i] = p.name()
 		}
 		name := names[a.form.Flow]
-		glassSelect(c, "pair", &name, names, rowHeight).Width(164).Label("流向的两端")
+		glassSelect(c, "pair", &name, names, rowHeight).Width(164).Label(tr("流向的两端", "Ends of the flow"))
 		for i := range names {
 			if names[i] == name && i != a.form.Flow {
 				a.form.Flow = i
 				c.Invalidate()
 			}
 		}
-		glassSegmented(c, "flowPeriod", &a.flowPeriod, rowHeight, periodNames...).Label("统计范围")
+		glassSegmented(c, "flowPeriod", &a.flowPeriod, rowHeight, periodNames()...).Label(tr("统计范围", "Range"))
 	}
-	glassSegmented(c, "flowView", &a.form.FlowView, rowHeight, flowViewNames...).Label("流向：此刻还是累计")
+	glassSegmented(c, "flowView", &a.form.FlowView, rowHeight, flowViewNames()...).Label(tr("流向：此刻还是累计", "Flow: live or totals"))
+	if a.form.FlowView == flowLive && glassIconButton(c.Key("solo"), iconExpand, tr("单独显示实时流向", "Show the live flow alone"), rowHeight).Clicked() {
+		a.setSolo(true)
+	}
 }
 
 // flowLive is the flow of this moment.
@@ -398,27 +451,46 @@ func (a *app) flowLive(c *ui.Context) {
 	dt = min(dt, 1.0/liveFrames)
 	s.frame = now
 	still := a.still(c)
-	connected := false
+	// listed is whether a kernel connected lists its connections, as the
+	// overview has it: one that counts by outbound has none to count, and
+	// with such kernels alone the page is of outbounds (byOutbound).
+	connected, listed := false, false
 	for _, st := range a.data.status {
-		connected = connected || st.Connected
+		if st.Connected {
+			connected = true
+			listed = listed || !st.Aggregate
+		}
 	}
+	byOutbound := connected && !listed
 
-	a.frame(c, false, func() { a.flowBar(c) }, func() {
-		card(c).Grow(1).Basis(0).Label("此刻的流向").Children(func() {
-			ui.Column(c).Gap(4).Children(func() {
+	flowCard := func() {
+		card(c).Grow(1).Basis(0).MinHeight(0).Label(tr("此刻的流向", "Live flow")).Children(func() {
+			ui.Column(c).Gap(8).Children(func() {
 				ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 					mark := l.good
 					if !connected {
 						mark = l.mute
 					}
 					dot(c, mark)
-					kicker(c, "实时 · 域名 → 策略组 → 节点")
+					if byOutbound {
+						kicker(c, tr("实时 · 按出站统计", "Live · by outbound"))
+					} else {
+						kicker(c, tr("实时 · 域名 → 策略组 → 节点", "Live · Domain → Group → Node"))
+					}
 					ui.Spacer(c)
-					if connected {
-						num(c, fmt.Sprintf("%d 条连接，%d 条在传输", s.open, s.active)).FontSize(11).TextColor(l.mute)
+					switch {
+					case byOutbound && s.active > 0:
+						num(c, fmt.Sprintf(tr("按出站统计，%d 个出站在传输", "By outbound, %d active"), s.active)).FontSize(11).TextColor(l.mute)
+					case byOutbound:
+						num(c, tr("按出站统计", "By outbound")).FontSize(11).TextColor(l.mute)
+					case connected:
+						num(c, counted(s.open, "%d 条连接", "%d connection", "%d connections")+fmt.Sprintf(tr("，%d 条在传输", ", %d active"), s.active)).FontSize(11).TextColor(l.mute)
+					}
+					if a.solo {
+						a.soloControls(c)
 					}
 				})
-				headline(c, a.liveHeadline(connected))
+				headline(c, a.liveHeadline(connected, byOutbound))
 			})
 			area := ui.Box(c).Grow(1).Basis(0).MinHeight(liveHead + 2*livePitch)
 			b := area.Bounds()
@@ -428,21 +500,41 @@ func (a *app) flowLive(c *ui.Context) {
 				w, h = 760, 360
 				c.Invalidate()
 			}
-			places := min(max(int((h-liveHead+8)/livePitch), 2), 10)
-			cardW := min(max((w-120)/3, 120), 200)
+			// As many names as the height has room for while it is short;
+			// once a column would hold more than liveSnug, only as many as fill
+			// liveFill of it, so that the fullest column keeps some air around it.
+			// Cards are as wide as a fifth or so of the width, a long name's room,
+			// within bounds.
+			fit := func(h float32) int { return int((h - liveHead + 8) / livePitch) }
+			places := min(max(fit(h*liveFill), min(fit(h), liveSnug), 2), liveMostPlaces)
+			cardW := min(max((w-120)/3, 120), min(max(200, w*0.17), 300))
 			colX := [3]float32{0, (w - cardW) / 2, w - cardW}
+
+			// In a window of which nothing shows nothing moves: the names
+			// take their places at once and the lights stand, while the bands
+			// and the numbers still follow each read, the view built for
+			// those alone.
+			run := !a.isUnseen()
 
 			// The names with a place, gliding to it.
 			var cols [3][]*liveNode
 			var most float64
 			glide := float32(1)
-			if !still && dt > 0 {
+			if !still && run && dt > 0 {
 				glide = 1 - float32(math.Exp(float64(-dt/0.14)))
 			}
 			moving := false
+			// The fullest column stands in the middle between the stages' names
+			// and the foot of the card, as much room above it as below, and the
+			// others in the middle of it.
+			fullest := 0
 			for i := range cols {
 				cols[i] = s.liveColumn(i, places)
-				top := liveHead + max((h-liveHead-float32(len(cols[i]))*livePitch+8)/2, 0)
+				fullest = max(fullest, len(cols[i]))
+			}
+			head := max(liveNameH+(h+cardPad-liveNameH-float32(fullest)*livePitch+8)/2, liveHead)
+			for i := range cols {
+				top := head + float32(fullest-len(cols[i]))*livePitch/2
 				for _, n := range cols[i] {
 					n.color, n.hi = a.liveHues(l, i, n)
 					to := top + float32(n.place)*livePitch
@@ -450,7 +542,7 @@ func (a *app) flowLive(c *ui.Context) {
 						n.y, n.placed = to, true
 					} else if d := to - n.y; d > 0.5 || d < -0.5 {
 						n.y += d * glide
-						moving = true
+						moving = moving || glide < 1
 					} else {
 						n.y = to
 					}
@@ -469,12 +561,19 @@ func (a *app) flowLive(c *ui.Context) {
 
 			// The bands between them, and which of them the pointer's name
 			// is on the way of.
-			var links [2]map[[2]*liveNode]*liveLink
-			for i := range links {
-				links[i] = map[[2]*liveNode]*liveLink{}
+			for i := range s.links {
+				if s.links[i] == nil {
+					s.links[i] = map[[2]*liveNode]*liveLink{}
+				}
+				clear(s.links[i])
 			}
+			links := s.links
 			over := at
 			for _, f := range s.flows {
+				// No way to its node is known of what is counted by outbound.
+				if outboundFlow(f) {
+					continue
+				}
 				ends := [3]*liveNode{at(0, f.Domain), at(1, f.Group), at(2, f.Node)}
 				lit := s.overCol >= 0 && ends[s.overCol] != nil && ends[s.overCol] == over(s.overCol, s.overName)
 				for i := range links {
@@ -531,7 +630,7 @@ func (a *app) flowLive(c *ui.Context) {
 						for _, k := range bands[i] {
 							key := liveBandKey{i, k.from.name, k.to.name}
 							lights := !still && liveLit(k, focus)
-							if lights {
+							if lights && run {
 								s.phase[key] += dt / livePeriod(k.rate)
 								running = true
 							}
@@ -542,10 +641,18 @@ func (a *app) flowLive(c *ui.Context) {
 						p.AnimationFrameRate(fps)
 						s.fps = fps
 					}
+					s.paintedCurves()
 				})
 				overCol, overName := -1, ""
 				for i := range cols {
-					title := dimNames[liveCols[i]]
+					title := dimName(liveCols[i])
+					if byOutbound {
+						// Outbounds alone: the stages before them are not told.
+						if i < 2 {
+							continue
+						}
+						title = tr("出站", "Outbound")
+					}
 					if n := len(s.nodes[i]); n > 0 {
 						title = fmt.Sprintf("%s · %d", title, n)
 					}
@@ -571,13 +678,23 @@ func (a *app) flowLive(c *ui.Context) {
 						}
 					}
 				}
-				if !connected || len(s.flows) == 0 {
-					text := "此刻没有连接"
-					if !connected {
-						text = "等待内核运行…"
+				switch {
+				case !connected || len(s.flows) == 0:
+					text := tr("此刻没有连接", "No connections now")
+					switch {
+					case !connected:
+						text = tr("等待内核运行…", "Waiting for a kernel…")
+					case byOutbound:
+						text = tr("此刻没有出站在传输", "No outbound is moving traffic now")
 					}
 					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Children(func() {
 						ui.Text(c, text).FontSize(13).TextColor(l.mute)
+					})
+				case byOutbound:
+					// Beside the outbounds, where the domains and the groups
+					// of other kernels stand: why there are none.
+					ui.Box(c).Absolute().Top(0).Left(0).Width(max(colX[2]-gapRow, 0)).Bottom(0).Center().PassThrough().Children(func() {
+						ui.Text(c, tr("v2ray / xray 只报告各出站的流量，没有域名和策略组", "v2ray / xray report only each outbound's traffic, with no domains or groups")).FontSize(12).TextColor(l.mute).TextAlign(ui.Center)
 					})
 				}
 				if overCol != s.overCol || overName != s.overName {
@@ -585,42 +702,82 @@ func (a *app) flowLive(c *ui.Context) {
 					c.Invalidate()
 				}
 			})
-			note(c, "带子越宽，此刻的流量越多；光点沿着带子走，越快越多。点一个名称，到排行里看它今天的明细。").FontSize(11)
+			if byOutbound {
+				note(c, tr("按出站统计的内核不列出连接。点一个出站，到排行里看它今天的明细。", "Kernels that count by outbound list no connections. Click an outbound to see today's details in Ranking.")).FontSize(11)
+			}
 
 			// The view again: soon while cards glide, else when the collector
 			// is next asked; not while nothing of the window shows, as it is
 			// built again when it does.
 			switch {
-			case c.WindowHidden():
+			case c.WindowHidden() || !run:
 			case !still && moving:
 				c.After(time.Second / liveFrames)
 			default:
 				c.After(liveEvery)
 			}
 		})
-		a.liveList(c, connected)
+	}
+	if a.solo {
+		a.soloFrame(c, func() {
+			flowCard()
+			a.errorLine(c)
+		})
+		return
+	}
+	a.frameOf(c, false, flowMaxWidth, func() { a.flowBar(c) }, func() {
+		flowCard()
+		a.liveList(c, connected, byOutbound)
 		a.errorLine(c)
 	})
 }
 
+// soloControls are the buttons of the card given the whole window: to keep
+// the window over the others, and to give the card back to its page, as
+// Escape does.
+func (a *app) soloControls(c *ui.Context) {
+	l := lookOf(c.Theme())
+	const h = 28
+	label, mark := tr("窗口置顶", "Keep on top"), l.mute
+	if a.pinned {
+		// On, it stays lit, its mark in the indigo the chosen page's has.
+		label, mark = tr("取消置顶", "Unpin from top"), l.proxy.Mix(l.proxyHi, 0.25)
+	}
+	pin := ui.ButtonBase(c.Key("solo-pin")).Size(h, h).Radius(h / 2).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).
+		Label(label).Tooltip(label)
+	if a.pinned || pin.Hovered() {
+		pin.Background(l.faint)
+	}
+	pin.Children(func() { ui.Icon(c, iconPin).Size(15, 15).TextColor(mark) })
+	if pin.Clicked() {
+		a.setPinned(!a.pinned)
+	}
+	if iconButton(c.Key("solo-exit"), iconShrink, tr("退出单独显示 (Esc)", "Exit (Esc)"), 28).Clicked() {
+		a.setSolo(false)
+	}
+}
+
 // liveHeadline says what moves now, or what the pointer is over carries.
-func (a *app) liveHeadline(connected bool) string {
+func (a *app) liveHeadline(connected, byOutbound bool) string {
 	s := &a.live
 	if !connected {
-		return "没有内核在运行"
+		return tr("没有内核在运行", "No kernel is running")
 	}
 	if s.overCol >= 0 {
 		if n := s.nodes[s.overCol][s.overName]; n != nil {
-			return liveName(s.overCol, n) + "：" + liveRate(n.up, n.down, n.open)
+			return liveName(s.overCol, n) + tr("：", ": ") + liveRate(n.up, n.down, n.open)
 		}
 	}
 	switch {
 	case s.up+s.down >= 1:
-		return "此刻 ↓ " + formatRate(s.down) + "  ↑ " + formatRate(s.up)
+		return tr("此刻 ↓ ", "Now ↓ ") + formatRate(s.down) + "  ↑ " + formatRate(s.up)
 	case s.open > 0:
-		return "此刻没有流量在走，连接都空闲着"
+		return tr("此刻没有流量在走，连接都空闲着", "No traffic is moving now; the connections are idle")
+	case byOutbound:
+		// A kernel that counts by outbound has no connections to have none of.
+		return tr("此刻没有流量在走", "No traffic is moving now")
 	}
-	return "此刻没有连接"
+	return tr("此刻没有连接", "No connections now")
 }
 
 // liveBandHeight is the thickness of a live band for rate, on a logarithmic
@@ -738,24 +895,24 @@ func (a *app) liveBand(p *ui.Painter, l *look, stage int, k *liveLink, x0, x1, t
 		}
 	}
 	shape := flowLink{Y0: top + k.y0, Y1: top + k.y1, H: k.h}
-	p.FillPathGradient(band(x0, x1, shape), ui.LinearGradient{Angle: 90, From: from.Alpha(alpha), To: to.Alpha(alpha), Oklab: true})
+	// In slabs (fillBand), not as a path: a band's thickness follows its
+	// rate, which changes at every read, and its ends follow the cards as
+	// they glide, at every frame.
+	fillBand(p, x0, x1, shape, from.Alpha(alpha), to.Alpha(alpha))
 	if !lights {
 		return
 	}
 	// The lights: the more traffic, the more of them on the way at once.
 	n := 1 + int(clamp01(float32(math.Log10(max(k.rate, 1)/8192)/2.5))*3)
 	const length = liveLight
-	mid := (x0 + x1) / 2
 	y0, y1 := shape.Y0+k.h/2, shape.Y1+k.h/2
+	middle := bandCurve{x0, y0, x1, y1}
 	hi := k.to.hi
 	// A light runs within its band: where the band slopes it is thinner
-	// across than it is high.
+	// across than it is high, and the light no higher than the band.
 	width := max(k.h*0.6, min(k.h, 2), 1.5)
-	var path ui.Path
-	path.MoveTo(x0, y0)
-	path.CubeTo(mid, y0, mid, y1, x1, y1)
-	path.Cap(ui.ButtCap)
-	curve := newLiveCurve(x0, y0, x1, y1)
+	high := max(k.h, width)
+	curve := a.live.curve(x0, y0, x1, y1)
 	for j := range n {
 		at := phase + float32(j)/float32(n)
 		at -= float32(math.Floor(float64(at)))
@@ -767,36 +924,96 @@ func (a *app) liveBand(p *ui.Painter, l *look, stage int, k *liveLink, x0, x1, t
 		}
 		// Brightest in the middle of its way.
 		glow := 0.45 + 0.55*float32(math.Sin(math.Pi*float64(clamp01(head-length/2))))
-		// One stroke, from its tail to a little past its head, of what
-		// shows of it on the band: a head with a tail that fades, along it
-		// from left to right, as the band runs. The stroke is trimmed by
-		// length and its gradient runs in x, across the stroke's box and
-		// half its width beyond on either side: each stop goes where its
-		// place along the curve is in x.
+		// What shows of it on the band, from its tail to a little past its
+		// head: a head with a tail that fades, along it from left to right,
+		// as the band runs. Its brightness is told at its ends and at each
+		// step of its trail, where they are along the curve in x.
 		from, to := head-length, head+length*liveLead
 		shown0, shown1 := max(from, 0), min(to, 1)
 		if shown1-shown0 < 1e-3 {
 			continue
 		}
-		left := curve.xAt(shown0) - width/2
-		span := curve.xAt(shown1) + width/2 - left
-		stop := func(at, alpha float32) ui.GradientStop {
-			return ui.GradientStop{Color: hi.Alpha(alpha * glow), At: (curve.xAt(at) - left) / span}
-		}
-		stops := append(a.live.stops[:0], stop(shown0, liveGlowAt((shown0-from)/(to-from))))
+		trail := append(a.live.trail[:0], liveTrailStop{curve.xAt(shown0), glow * liveGlowAt((shown0-from)/(to-from))})
 		for _, s := range liveTrail {
 			if at := from + s.at*(to-from); at > shown0 && at < shown1 {
-				stops = append(stops, stop(at, s.alpha))
+				trail = append(trail, liveTrailStop{curve.xAt(at), glow * s.alpha})
 			}
 		}
-		stops = append(stops, stop(shown1, liveGlowAt((shown1-from)/(to-from))))
+		trail = append(trail, liveTrailStop{curve.xAt(shown1), glow * liveGlowAt((shown1-from)/(to-from))})
+		// Its tail, where it is on the band, comes in over a few DIPs: the
+		// slabs it is drawn in end upright rather than across the band,
+		// which a sharp tail would show where the band slopes.
+		if shown0 > 0 && len(trail) > 1 {
+			soft := min(liveTailSoft, (trail[len(trail)-1].x-trail[0].x)/4)
+			if t0, t1 := trail[0], trail[1]; t0.x+soft < t1.x {
+				x := t0.x + soft
+				trail = slices.Insert(trail, 1, liveTrailStop{x, t0.alpha + (t1.alpha-t0.alpha)*(x-t0.x)/(t1.x-t0.x)})
+			}
+			trail[0].alpha = 0
+		}
+		a.live.trail = trail
+		a.liveLight(p, middle, trail, width, high, hi)
+	}
+}
+
+// liveTrailStop is how bright a light is at x, from 0 to 1.
+type liveTrailStop struct{ x, alpha float32 }
+
+// liveLight draws a light along the middle of a band, as bright along it as
+// its trail tells, in hi: in slabs (slab), short enough to follow the
+// curve, each as high as the light is thick across where it slopes, but
+// never higher than high. Their colors change as the trail's between its
+// stops, which a slab's gradient takes as its own where they fall in it.
+func (a *app) liveLight(p *ui.Painter, middle bandCurve, trail []liveTrailStop, width, high float32, hi ui.Color) {
+	first, last := trail[0].x, trail[len(trail)-1].x
+	brightness := func(x float32) float32 {
+		if x <= first {
+			return trail[0].alpha
+		}
+		for i := 1; i < len(trail); i++ {
+			if a, b := trail[i-1], trail[i]; x <= b.x {
+				return a.alpha + (b.alpha-a.alpha)*clamp01((x-a.x)/max(b.x-a.x, 1e-6))
+			}
+		}
+		return trail[len(trail)-1].alpha
+	}
+	// A slab, a few pixels wide, is as thick as the light is at its middle,
+	// and lies as far over the light's middle line as under it: where the
+	// light grows thicker or thinner across it, each of its edges is off
+	// by a quarter of that at most.
+	thick := func(x float32) (middleY, h float32) {
+		y, slope := middle.yAt(x)
+		return y, min(width*float32(math.Sqrt(float64(1+slope*slope))), high)
+	}
+	n := min(max(int(math.Ceil(float64((last-first)*p.Scale()/3))), 1), 32)
+	xa := pixelX(p, first)
+	ca, ha := thick(xa)
+	for i := 1; i <= n; i++ {
+		xb := pixelX(p, first+(last-first)*float32(i)/float32(n))
+		if xb <= xa {
+			continue
+		}
+		cb, hb := thick(xb)
+		w, h := xb-xa, (ha+hb)/2
+		stops := append(a.live.stops[:0], ui.GradientStop{Color: hi.Alpha(brightness(xa)), At: 0})
+		for _, s := range trail {
+			if s.x > xa && s.x < xb {
+				stops = append(stops, ui.GradientStop{Color: hi.Alpha(s.alpha), At: (s.x - xa) / w})
+			}
+		}
+		stops = append(stops, ui.GradientStop{Color: hi.Alpha(brightness(xb)), At: 1})
 		a.live.stops = stops
-		p.StrokePathGradient(path.Trim(shown0, shown1), width, ui.LinearGradient{Angle: 90, Stops: stops})
+		slab(p, xa, xb, ca-h/2, cb-h/2, h, ui.LinearGradient{Angle: 90, Stops: stops})
+		xa, ca, ha = xb, cb, hb
 	}
 }
 
 // liveLead is how far past its head a light reaches, in its length.
 const liveLead = 0.1
+
+// liveTailSoft is how many DIPs the tail of a light comes in over, where it
+// is on its band.
+const liveTailSoft = 3
 
 // liveTrail is how bright a light is along it, from its tail (0) to as far
 // past its head as it reaches (1): as five strokes of a tail that fades
@@ -830,6 +1047,47 @@ func newLiveCurve(x0, y0, x1, y1 float32) liveCurve {
 	return c
 }
 
+// liveCurvesMax is how many curves of bands a paint keeps for the next.
+const liveCurvesMax = 256
+
+// curve is the curve of a band from (x0, y0) to (x1, y1), for the paint
+// under way: the one of the last paint while the band stays there, else
+// measured anew. It is the paint's to read until the paint ends.
+func (s *liveState) curve(x0, y0, x1, y1 float32) *liveCurve {
+	key := [4]float32{x0, y0, x1, y1}
+	if c := s.curvesNext[key]; c != nil {
+		return c
+	}
+	c := s.curves[key]
+	if c == nil {
+		if n := len(s.spare); n > 0 {
+			c, s.spare = s.spare[n-1], s.spare[:n-1]
+		} else {
+			c = new(liveCurve)
+		}
+		*c = newLiveCurve(x0, y0, x1, y1)
+	}
+	if s.curvesNext == nil {
+		s.curvesNext = make(map[[4]float32]*liveCurve, 32)
+	}
+	if len(s.curvesNext) < liveCurvesMax {
+		s.curvesNext[key] = c
+	}
+	return c
+}
+
+// paintedCurves ends a paint: the curves of its bands are kept for the
+// next, and those of the bands it did not paint are spare.
+func (s *liveState) paintedCurves() {
+	for key, c := range s.curves {
+		if s.curvesNext[key] != c {
+			s.spare = append(s.spare, c)
+		}
+	}
+	clear(s.curves)
+	s.curves, s.curvesNext = s.curvesNext, s.curves
+}
+
 // xAt is the x of the curve at a fraction of its length.
 func (c *liveCurve) xAt(at float32) float32 {
 	for i := 1; i < len(c.at); i++ {
@@ -861,7 +1119,7 @@ func (a *app) liveNodeCard(c *ui.Context, col int, n *liveNode, x, w float32, li
 	busy := n.rate() >= 1
 	card := ui.ButtonBase(c.Key(fmt.Sprint("node", col, ":", n.name))).Absolute().Left(x).Top(n.y).Width(w).Height(liveCardH).
 		Padding(0, 11).Gap(9).AlignItems(ui.Center).
-		Label(dimNames[liveCols[col]] + " " + name)
+		Label(dimName(liveCols[col]) + " " + name)
 	hovered = card.Hovered()
 	// A capsule of glass drawn with gradients, tinted in the color of the
 	// node its traffic leaves by while it carries any: it reads nothing of what is
@@ -919,8 +1177,10 @@ func (a *app) liveOpen(col int, n *liveNode) {
 }
 
 // liveList is the connections that carry the most now: what each asks
-// for, whose it is, and the way the kernel sends it.
-func (a *app) liveList(c *ui.Context, connected bool) {
+// for, whose it is, and the way the kernel sends it. Of a kernel that
+// counts by outbound it lists the outbounds, which is all such a kernel
+// tells; byOutbound is whether there are such kernels alone.
+func (a *app) liveList(c *ui.Context, connected, byOutbound bool) {
 	l := lookOf(c.Theme())
 	s := &a.live
 	var rows []collector.Flow
@@ -930,13 +1190,17 @@ func (a *app) liveList(c *ui.Context, connected bool) {
 		}
 		rows = append(rows, f)
 	}
-	card(c).Gap(gapItem).Label("此刻最忙的连接").Children(func() {
-		kicker(c, "此刻最忙的连接")
+	title, none := tr("此刻最忙的连接", "Busiest connections now"), tr("没有正在传输的连接", "No connection is moving traffic")
+	if byOutbound {
+		title, none = tr("此刻最忙的出站", "Busiest outbounds now"), tr("没有正在传输的出站", "No outbound is moving traffic")
+	}
+	card(c).Gap(gapItem).Label(title).Children(func() {
+		kicker(c, title)
 		ui.Column(c).Height(liveRows * 30).Children(func() {
 			if len(rows) == 0 {
-				text := "没有正在传输的连接"
+				text := none
 				if !connected {
-					text = "等待内核运行…"
+					text = tr("等待内核运行…", "Waiting for a kernel…")
 				}
 				ui.Box(c).Fill().Center().Children(func() { note(c, text) })
 				return
@@ -944,12 +1208,20 @@ func (a *app) liveList(c *ui.Context, connected bool) {
 			for i, f := range rows {
 				// In the color of the node it leaves by, its group's icon too.
 				color := a.nodeColor(l, f.Node, f.Kind == tally.Proxy)
+				// An outbound is named by its node, and has no way to it.
+				outbound := outboundFlow(f)
 				host := displayName(store.DimHost, f.Host)
+				if outbound {
+					host = displayName(store.DimNode, f.Node)
+				}
 				ui.Row(c.Key(i)).Height(30).Padding(0, 4).Gap(gapRow).AlignItems(ui.Center).
 					Label(host + " " + formatRate(f.Up+f.Down)).Children(func() {
 					dot(c, color)
 					ui.Text(c, host).FontSize(12).FontWeight(600).SingleLine().TruncateMiddle().Grow(5).Basis(0).MinWidth(0)
 					way := displayName(store.DimGroup, f.Group) + " → " + displayName(store.DimNode, f.Node)
+					if outbound {
+						way = tr("按出站统计", "By outbound")
+					}
 					// The way: the process, its group's icon, then the names.
 					ui.Row(c).Gap(5).AlignItems(ui.Center).Grow(6).Basis(0).MinWidth(0).Children(func() {
 						if f.Process != "" {

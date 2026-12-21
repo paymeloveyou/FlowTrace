@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -80,7 +81,9 @@ func (f *fake) set(t *testing.T, change func()) {
 	change()
 	at := f.reads
 	f.mu.Unlock()
-	f.await(t, func() bool { return f.reads > at })
+	// Wait for the snapshot after the one that read the change, so that the
+	// collector has finished booking it before the test inspects the result.
+	f.await(t, func() bool { return f.reads > at+1 })
 }
 
 func (f *fake) await(t *testing.T, ok func() bool) {
@@ -145,6 +148,10 @@ func start(t *testing.T, local ...*fake) *harness {
 func (h *harness) run(t *testing.T, opt Options) {
 	t.Helper()
 	opt.Store, opt.Interval, opt.Flush, opt.Logf = h.st, 2*time.Millisecond, time.Hour, t.Logf
+	if opt.Listeners == nil {
+		// The ports of this computer's processes are none of a test's.
+		opt.Listeners = func(uint32) []string { return nil }
+	}
 	c, err := New(opt)
 	if err != nil {
 		t.Fatal(err)
@@ -209,13 +216,25 @@ func TestCollectsAndSurvivesARestartOfTheKernel(t *testing.T) {
 // first byte.
 func TestKernelThatStartsLaterIsCountedInFull(t *testing.T) {
 	h := start(t)
-	time.Sleep(10 * time.Millisecond) // the first look finds nothing
+	// The first look finds nothing.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		h.c.mu.Lock()
+		scanned := h.c.scanned
+		h.c.mu.Unlock()
+		if scanned {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the collector did not look in time")
+		}
+	}
 	f := &fake{key: "late", up: 70, dn: 80, conns: []kernel.Conn{conn("a", 70, 80)}}
 	h.mu.Lock()
 	h.local["late"] = f
 	h.mu.Unlock()
 	h.c.rescan <- struct{}{}
-	f.await(t, func() bool { return f.reads > 0 })
+	// The read after the first: the first is booked by then.
+	f.await(t, func() bool { return f.reads > 1 })
 	if got := h.total(t); got.Upload != 70 || got.Download != 80 {
 		t.Fatalf("booked %+v, want 70 up 80 down", got)
 	}
@@ -460,6 +479,7 @@ func TestOpenLocal(t *testing.T) {
 		`verge-mihomo`:                   {`pipe:verge-mihomo`, "verge-mihomo", KernelMihomo},
 		`sing-box:pipe:Hiddify\sing-box`: {`pipe:Hiddify\sing-box`, "Hiddify", KernelSingBox},
 		`sing-box:tcp:127.0.0.1:9090`:    {"singbox:127.0.0.1:9090", "127.0.0.1:9090", KernelSingBox},
+		`mihomo:tcp:127.0.0.1:9097`:      {"tcp:127.0.0.1:9097", "127.0.0.1:9097", KernelMihomo},
 		`v2ray:tcp:127.0.0.1:10085`:      {"v2ray:127.0.0.1:10085", "127.0.0.1:10085", KernelV2Ray},
 	} {
 		src := OpenLocal(id)
@@ -470,20 +490,17 @@ func TestOpenLocal(t *testing.T) {
 	}
 }
 
-// What the kernels' packages find is listed for OpenLocal, a pipe both
-// take for theirs once, as sing-box's.
+// What the prober found is listed as it is, and the APIs package v2ray
+// found after it.
 func TestListLocal(t *testing.T) {
 	got := listLocal(
-		[]string{`Sparkle\mihomo`, "clash-sing-box", "verge-mihomo"},
-		[]string{`pipe:Hiddify\sing-box`, "pipe:clash-sing-box", "tcp:127.0.0.1:9090"},
-		[]string{"tcp:127.0.0.1:10085", "tcp:127.0.0.1:9090"})
-	want := []string{`mihomo:Sparkle\mihomo`, "mihomo:verge-mihomo",
-		`sing-box:pipe:Hiddify\sing-box`, "sing-box:pipe:clash-sing-box", "sing-box:tcp:127.0.0.1:9090",
-		"v2ray:tcp:127.0.0.1:10085", "v2ray:tcp:127.0.0.1:9090"}
+		[]string{`mihomo:Sparkle\mihomo`, "sing-box:tcp:127.0.0.1:9090"},
+		[]string{"tcp:127.0.0.1:10085"})
+	want := []string{`mihomo:Sparkle\mihomo`, "sing-box:tcp:127.0.0.1:9090", "v2ray:tcp:127.0.0.1:10085"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("listed %q, want %q", got, want)
 	}
-	if got := listLocal(nil, nil, nil); len(got) != 0 {
+	if got := listLocal(nil, nil); len(got) != 0 {
 		t.Errorf("listed %q of nothing", got)
 	}
 }
@@ -825,6 +842,321 @@ func TestLocalToManualReplacesSource(t *testing.T) {
 	waitStatus(t, h.c, func(s Status) bool { return s.Key == key && !s.Local && s.Connected })
 }
 
+// hinted is a collector told which program the system proxy points to and
+// which ports that program listens on.
+type hinted struct {
+	*harness
+
+	mu        sync.Mutex
+	state     sysproxy.State
+	listening []string
+	step      int
+	hits      map[string]int // requests, by the server asked and what was asked
+}
+
+// serve is a port of the program that answers everything with a status.
+func (h *hinted) serve(t *testing.T, name string, status int) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		h.hits[name+": "+r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization")]++
+		h.mu.Unlock()
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://")
+}
+
+func (h *hinted) asked(what string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hits[what]
+}
+
+// all is every request there was, to say in an error.
+func (h *hinted) all() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return fmt.Sprint(h.hits)
+}
+
+// after changes what the collector is told, and returns what it knows of
+// the system proxy once it has looked at the sources since.
+func (h *hinted) after(t *testing.T, change func(s *sysproxy.State)) sysproxy.State {
+	t.Helper()
+	h.mu.Lock()
+	change(&h.state)
+	h.step++
+	// What bypasses the proxy is of no matter here: it tells the looks apart.
+	h.state.ProxyOverride = fmt.Sprint("step ", h.step)
+	want := h.state.ProxyOverride
+	h.mu.Unlock()
+	return h.hint(t, func(p sysproxy.State) bool { return p.ProxyOverride == want })
+}
+
+// hint waits for what the collector knows of the system proxy to be ok,
+// having it look at the sources again and again.
+func (h *hinted) hint(t *testing.T, ok func(sysproxy.State) bool) sysproxy.State {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p := h.c.Proxy()
+		if ok(p) {
+			return p
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the system proxy never got there: %+v", p)
+		}
+		select {
+		case h.c.rescan <- struct{}{}:
+		default:
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func startHinted(t *testing.T, opt Options) *hinted {
+	t.Helper()
+	h := &hinted{harness: openStore(t), hits: map[string]int{}}
+	opt.Proxy = func() sysproxy.State {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.state
+	}
+	opt.Listeners = func(pid uint32) []string {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if pid != h.state.OwnerPID {
+			return nil
+		}
+		return append([]string(nil), h.listening...)
+	}
+	if opt.Local == nil {
+		opt.Local = func() []string { return nil }
+	}
+	h.run(t, opt)
+	// The first look at the sources asks no port: no kernel has been
+	// connected to yet.
+	if p := h.after(t, func(*sysproxy.State) {}); p.AuthAddr != "" {
+		t.Fatalf("a hint with no system proxy: %+v", p)
+	}
+	return h
+}
+
+// The program the system proxy points to serves its API with a secret: no
+// source is found, and the collector says where the API is and which
+// kernel's, asking each port of the program once in a while and the proxy's
+// own never.
+func TestAuthHint(t *testing.T) {
+	h := startHinted(t, Options{})
+	// The ports of a sing-box: its proxy, its API with a secret, another
+	// that answers something else, and one that says nothing at all.
+	inbound := h.serve(t, "proxy", http.StatusUnauthorized)
+	api := h.serve(t, "api", http.StatusUnauthorized)
+	other := h.serve(t, "other", http.StatusBadRequest)
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	h.mu.Lock()
+	h.listening = []string{inbound, api, other, silent.Addr().String()}
+	h.mu.Unlock()
+	const (
+		askedAPI   = "api: GET /version "
+		askedOther = "other: GET /version "
+		askedProxy = "proxy: GET /version "
+	)
+
+	on := func(owner string) func(*sysproxy.State) {
+		return func(s *sysproxy.State) {
+			s.Mode, s.ProxyEnabled, s.ProxyServer, s.Loopback = sysproxy.ModeSystemProxy, true, inbound, true
+			s.Port, s.OwnerPID, s.OwnerProcess = portOf(inbound), 4242, owner
+		}
+	}
+	p := h.after(t, on("sing-box.exe"))
+	if p.AuthAddr != api || p.AuthKernel != KernelSingBox {
+		t.Fatalf("hint %q %q, want the API at %s of a sing-box", p.AuthAddr, p.AuthKernel, api)
+	}
+	// Without a secret, and not the proxy's own port.
+	if h.asked(askedAPI) != 1 || h.asked(askedOther) != 1 || h.asked(askedProxy) != 0 {
+		t.Errorf("asked %s", h.all())
+	}
+	// What the collector hands out says so too, and the rest is as it was read.
+	want := sysproxy.State{Mode: sysproxy.ModeSystemProxy, ProxyEnabled: true, ProxyServer: inbound, ProxyOverride: p.ProxyOverride,
+		Loopback: true, Port: portOf(inbound), OwnerPID: 4242, OwnerProcess: "sing-box.exe", AuthAddr: api, AuthKernel: KernelSingBox}
+	if !reflect.DeepEqual(p, want) {
+		t.Errorf("proxy %+v, want %+v", p, want)
+	}
+
+	// The sources are looked at again and again: the ports are not asked
+	// again for it.
+	for range 20 {
+		if p = h.after(t, func(*sysproxy.State) {}); p.AuthAddr != api {
+			t.Fatalf("hint %q after another look", p.AuthAddr)
+		}
+	}
+	if h.asked(askedAPI) != 1 || h.asked(askedOther) != 1 || h.asked(askedProxy) != 0 {
+		t.Errorf("asked again: %s", h.all())
+	}
+
+	// A program named after a mihomo, or after no kernel, has mihomo's API;
+	// a v2ray's and an Xray's API takes no secret.
+	for owner, kernel := range map[string]string{"mihomo.exe": KernelMihomo, "verge-mihomo.exe": KernelMihomo, "clash-sing-box.exe": KernelSingBox,
+		"my-proxy.exe": KernelMihomo, "": KernelMihomo} {
+		if p = h.after(t, on(owner)); p.AuthAddr != api || p.AuthKernel != kernel {
+			t.Errorf("served by %q: hint %q %q, want %q", owner, p.AuthAddr, p.AuthKernel, kernel)
+		}
+	}
+	for _, owner := range []string{"xray.exe", "v2ray.exe"} {
+		if p = h.after(t, on(owner)); p.AuthAddr != "" || p.AuthKernel != "" {
+			t.Errorf("served by %q: hint %q %q", owner, p.AuthAddr, p.AuthKernel)
+		}
+	}
+	// Nor is there one without a system proxy, without a program found to
+	// serve it, or for a program that listens nowhere else.
+	p = h.after(t, func(s *sysproxy.State) { on("sing-box.exe")(s); s.ProxyEnabled = false })
+	if p.AuthAddr != "" || p.AuthKernel != "" {
+		t.Errorf("without a system proxy: hint %q %q", p.AuthAddr, p.AuthKernel)
+	}
+	p = h.after(t, func(s *sysproxy.State) { on("")(s); s.OwnerPID = 0 })
+	if p.AuthAddr != "" || p.AuthKernel != "" {
+		t.Errorf("without a program: hint %q %q", p.AuthAddr, p.AuthKernel)
+	}
+	h.mu.Lock()
+	h.listening = []string{inbound}
+	h.mu.Unlock()
+	if p = h.after(t, on("sing-box.exe")); p.AuthAddr != "" {
+		t.Errorf("for a program with a proxy port alone: hint %q", p.AuthAddr)
+	}
+	// An API that answers the proxy's own port is not asked either.
+	if h.asked(askedProxy) != 0 {
+		t.Errorf("the proxy's port was asked: %s", h.all())
+	}
+	h.mu.Lock()
+	h.listening = []string{inbound, api, other}
+	h.mu.Unlock()
+	if p = h.after(t, on("sing-box.exe")); p.AuthAddr != api || p.AuthKernel != KernelSingBox {
+		t.Fatalf("hint %q %q once the program listens there again", p.AuthAddr, p.AuthKernel)
+	}
+
+	// The user adds the controller: it is theirs to see to from then on,
+	// though it does not answer the secret given, and however its address is
+	// written.
+	for _, m := range []Manual{
+		{Kernel: KernelSingBox, Addr: api, Secret: "wrong"},
+		{Kernel: KernelMihomo, Addr: "http://localhost:" + fmt.Sprint(portOf(api)) + "/", Secret: "wrong"},
+	} {
+		h.c.SetManual([]Manual{m})
+		if p = h.after(t, func(*sysproxy.State) {}); p.AuthAddr != "" || p.AuthKernel != "" {
+			t.Errorf("with %+v added: hint %q %q", m, p.AuthAddr, p.AuthKernel)
+		}
+	}
+	// A controller added elsewhere is another: here, at a port of this
+	// computer where no one listens.
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := closed.Addr().String()
+	closed.Close()
+	h.c.SetManual([]Manual{{Kernel: KernelSingBox, Addr: elsewhere}})
+	if p = h.after(t, func(*sysproxy.State) {}); p.AuthAddr != api {
+		t.Errorf("with a controller elsewhere added: hint %q", p.AuthAddr)
+	}
+
+	// The program is read already, at another port of its own: nothing is
+	// left to add.
+	read := controller(t, "sing-box 1.14.8", "")
+	h.mu.Lock()
+	h.listening = []string{inbound, api, other, read}
+	h.mu.Unlock()
+	h.c.SetManual([]Manual{{Kernel: KernelSingBox, Addr: read}})
+	waitStatus(t, h.c, func(s Status) bool { return s.Key == "singbox:"+read && s.Connected })
+	if p = h.after(t, func(*sysproxy.State) {}); p.AuthAddr != "" || p.AuthKernel != "" {
+		t.Errorf("with the program read: hint %q %q", p.AuthAddr, p.AuthKernel)
+	}
+	// A kernel read at a port that is not the program's is another kernel.
+	h.mu.Lock()
+	h.listening = []string{inbound, api, other}
+	h.mu.Unlock()
+	if p = h.after(t, func(*sysproxy.State) {}); p.AuthAddr != api {
+		t.Errorf("with another kernel read: hint %q", p.AuthAddr)
+	}
+}
+
+// A kernel read through its pipe does not say which program it is: one of
+// the kind the system proxy's program is named after is taken for it, and
+// its API with a secret is nothing to add.
+func TestAuthHintOfAKernelReadThroughItsPipe(t *testing.T) {
+	f := &fake{key: `pipe:Hiddify\sing-box`, down: true}
+	h := startHinted(t, Options{
+		Local: func() []string { return []string{"it"} },
+		Open:  func(string) kernel.Source { return plain{f, KernelSingBox} },
+	})
+	inbound := h.serve(t, "proxy", http.StatusUnauthorized)
+	api := h.serve(t, "api", http.StatusForbidden) // refused, as well
+	h.mu.Lock()
+	h.listening = []string{api, inbound}
+	h.mu.Unlock()
+	on := func(owner string) func(*sysproxy.State) {
+		return func(s *sysproxy.State) {
+			s.Mode, s.ProxyEnabled, s.ProxyServer, s.Loopback = sysproxy.ModeSystemProxy, true, inbound, true
+			s.Port, s.OwnerPID, s.OwnerProcess = portOf(inbound), 77, owner
+		}
+	}
+	// The pipe does not answer: the program is not read.
+	if p := h.after(t, on("sing-box.exe")); p.AuthAddr != api || p.AuthKernel != KernelSingBox {
+		t.Fatalf("hint %q %q with a pipe that does not answer", p.AuthAddr, p.AuthKernel)
+	}
+	f.mu.Lock()
+	f.down = false
+	f.mu.Unlock()
+	waitStatus(t, h.c, func(s Status) bool { return s.Connected })
+	for owner, hint := range map[string]string{
+		"sing-box.exe": "", "SingBox-windows-amd64.exe": "",
+		"my-proxy.exe": "", // which may be the sing-box
+		"mihomo.exe":   api,
+	} {
+		if p := h.after(t, on(owner)); p.AuthAddr != hint {
+			t.Errorf("served by %q, with a sing-box read through its pipe: hint %q, want %q", owner, p.AuthAddr, hint)
+		}
+	}
+	if n := h.asked("proxy: GET /version "); n != 0 {
+		t.Errorf("the proxy's port was asked %d times", n)
+	}
+}
+
+// What a source's key says of where its controller is.
+func TestControllerAddr(t *testing.T) {
+	for key, want := range map[string]string{
+		"tcp:127.0.0.1:9090":     "127.0.0.1:9090",
+		"singbox:127.0.0.1:9090": "127.0.0.1:9090",
+		"v2ray:127.0.0.1:10085":  "127.0.0.1:10085",
+		"tcp:localhost:9090":     "127.0.0.1:9090",
+		"tcp:LocalHost:9090":     "127.0.0.1:9090",
+		"tcp:127.0.0.2:9090":     "127.0.0.1:9090",
+		"tcp:[::1]:9090":         "127.0.0.1:9090",
+		"tcp:192.168.1.1:9090":   "192.168.1.1:9090",
+		"tcp:router.lan:9090":    "router.lan:9090",
+		"tcp:router.lan":         "router.lan",
+	} {
+		if got, tcp := controllerAddr(key); got != want || !tcp {
+			t.Errorf("controllerAddr(%q) = %q, %v; want %q", key, got, tcp, want)
+		}
+	}
+	for _, key := range []string{`pipe:Sparkle\mihomo`, "pipe:sing-box", "k", ""} {
+		if got, tcp := controllerAddr(key); tcp || got != "" {
+			t.Errorf("controllerAddr(%q) = %q, %v", key, got, tcp)
+		}
+	}
+	for addr, want := range map[string]uint16{"127.0.0.1:9090": 9090, "[::1]:80": 80, "127.0.0.1": 0, "127.0.0.1:port": 0, "": 0} {
+		if got := portOf(addr); got != want {
+			t.Errorf("portOf(%q) = %d, want %d", addr, got, want)
+		}
+	}
+}
+
 func waitStatus(t *testing.T, c *Collector, ok func(Status) bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -837,4 +1169,65 @@ func waitStatus(t *testing.T, c *Collector, ok func(Status) bool) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("status never got there: %+v", c.Status())
+}
+
+// A kernel found on this computer is called after the application that runs
+// it, asked once when it is found; one no application is known for keeps
+// the name it gives itself.
+func TestLocalKernelCalledAfterItsApp(t *testing.T) {
+	party := &fake{key: `pipe:MihomoParty\mihomo-admin-alice-11936`}
+	bare := &fake{key: "tcp:127.0.0.1:9090"}
+	srcs := map[string]*fake{"party": party, "bare": bare}
+	var mu sync.Mutex
+	asked := map[string]int{}
+	opens := 0
+	h := openStore(t)
+	h.run(t, Options{
+		Local: func() []string { return []string{"party", "bare"} },
+		Open: func(name string) kernel.Source {
+			mu.Lock()
+			opens++
+			mu.Unlock()
+			return plain{srcs[name], KernelMihomo}
+		},
+		AppName: func(_ *sysproxy.Snapshot, key string) string {
+			mu.Lock()
+			defer mu.Unlock()
+			asked[key]++
+			if key == party.key {
+				return "Clash Party"
+			}
+			return ""
+		},
+	})
+	party.await(t, func() bool { return party.reads > 1 })
+	bare.await(t, func() bool { return bare.reads > 1 })
+	// Looked for again: found as they were, and not asked of again.
+	h.c.SetManual(nil)
+	party.await(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return opens >= 4
+	})
+	names := map[string]string{}
+	for _, s := range h.c.Status() {
+		names[s.Key] = s.Name
+	}
+	if names[party.key] != "Clash Party" || names[bare.key] != bare.key {
+		t.Errorf("names %q", names)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if asked[party.key] != 1 || asked[bare.key] != 1 {
+		t.Errorf("asked %v, want once each", asked)
+	}
+}
+
+func TestLocalAppNameOfKeys(t *testing.T) {
+	// Nothing listens or serves at these: no application, and no fuss.
+	for _, key := range []string{"", "pipe", `pipe:FlowTraceTest\none`, "tcp:127.0.0.1:1", "tcp:localhost:1", "tcp:10.0.0.1:9090", "tcp:127.0.0.1:x", "v2ray:[::1]:1"} {
+		if got := LocalAppName(sysproxy.TakeSnapshot(), key); got != "" {
+			t.Errorf("LocalAppName(%q) = %q", key, got)
+		}
+	}
 }

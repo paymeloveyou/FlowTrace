@@ -1,14 +1,21 @@
 package main
 
 import (
+	"strings"
 	"time"
 
+	"flowtrace/internal/collector"
+	"flowtrace/internal/sysproxy"
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 )
 
-const unattributedHelp = "未归属：两次读取之间就已经结束的连接所产生的流量。" +
-	"内核的总量里有它，但已无从得知它属于哪个域名和节点，所以单独列出，保证总数不丢。"
+func unattributedHelp() string {
+	return tr(
+		"未归属：两次读取之间就已经结束的连接所产生的流量。内核的总量里有它，但已无从得知它属于哪个域名和节点，所以单独列出，保证总数不丢。",
+		"Unattributed: traffic from connections that closed between two polls. It is counted in the kernel's total, though no longer tied to any domain or node, so it is shown on its own to keep the total intact.",
+	)
+}
 
 // unattributedMuch is the part of all traffic, one in so many, from which
 // on what is booked to no one is said under the ranking too.
@@ -18,6 +25,11 @@ func (a *app) view(c *ui.Context) {
 	// Asked here for less motion, nothing animates, as when Windows asks.
 	if a.calm {
 		c.DisableAnimations()
+	}
+	// The live flow's card has the window alone while it shows: a click on
+	// a name of it, which opens the ranking, gives the window back.
+	if a.solo && (a.page != pageFlow || a.form.FlowView != flowLive) {
+		a.setSolo(false)
 	}
 	a.turn()
 	a.ask(false)
@@ -41,12 +53,13 @@ func (a *app) view(c *ui.Context) {
 		if tb := c.TitleBar(); tb.Height > 0 {
 			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(tb.Height).DragWindow()
 		}
-		// The page, right of the sidebar's pane; the pane floats over the
-		// window, and is built after the page so that it is painted over
-		// it.
-		// The page's own inset then sets its cards as far from the pane as
-		// from one another.
-		page := ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Left(inset + sidebarWidth)
+		// The page fills the area right of the flush docked sidebar, or the
+		// window where a card has it alone.
+		left := float32(sidebarWidth)
+		if a.solo {
+			left = 0
+		}
+		page := ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Left(left)
 		a.drawn = a.drawIn(c, page)
 		page.Children(func() {
 			switch a.page {
@@ -62,7 +75,9 @@ func (a *app) view(c *ui.Context) {
 				a.ranking(c)
 			}
 		})
-		a.sidebar(c)
+		if !a.solo {
+			a.sidebar(c)
+		}
 		// The sidebar, or a click on a chart, may have chosen another page
 		// just now: show it in the next frame.
 		if a.page != a.shown {
@@ -80,7 +95,9 @@ const (
 	appearanceDark
 )
 
-var appearanceNames = []string{"跟随系统", "浅色", "深色"}
+func appearanceNames() []string {
+	return []string{tr("跟随系统", "System"), tr("浅色", "Light"), tr("深色", "Dark")}
+}
 
 // appearanceSetting is the store's setting of the appearance chosen:
 // "light", "dark", or "system", which none kept is too.
@@ -113,7 +130,7 @@ func (a *app) keepAppearance(c *ui.Context) {
 		a.applyAppearance(a.appearance)
 	}
 	if err := a.st.SetSetting(appearanceSetting, appearanceValues[a.appearance]); err != nil {
-		a.settingsErr = "保存设置失败：" + err.Error()
+		a.settingsErr = tr("保存设置失败：", "Could not save the setting: ") + err.Error()
 	}
 	// This frame was built in the appearance before.
 	c.Invalidate()
@@ -140,6 +157,11 @@ func (a *app) turn() bool {
 		return false
 	}
 	a.shown, a.selected = a.page, -1
+	// The treemap's zoom is of the ranking as it was left: another page, or
+	// the ranking opened anew, starts without one.
+	a.mapZoom.clear()
+	// So are the tiles expanded in place in it.
+	a.mapExp.clear()
 	// The ranking opened from a chart starts where the chart pointed.
 	if !a.arrived {
 		a.steps, a.byIndex, a.query = nil, 0, ""
@@ -152,47 +174,47 @@ func (a *app) turn() bool {
 
 // ---- The sidebar ----
 
-// sidebar is the pages and, under them, the kernels being read and the
-// last minute of their traffic: a pane of liquid glass floating over the
-// window, an island with a deep shadow under it, inset from the window's
-// edges as the page's cards are, so that its top and bottom are level
-// with theirs. What is in it is sidebarPad in, its corners concentric
-// with the pane's.
+// sidebar is the navigation rail docked flush against the window's left,
+// top and bottom edges, separated from the page by a crisp hairline. At its
+// foot sits a slim status strip for connected kernels and live rates.
 func (a *app) sidebar(c *ui.Context) {
 	l := lookOf(c.Theme())
-	side := applyGlass(ui.Column(c).Absolute().Top(inset).Left(inset).Bottom(inset).Width(sidebarWidth).
-		Padding(sidebarPad).Radius(paneRadius), l, glassKindSidebar)
-	if c.TitleBar().Height > 0 {
+	tb := c.TitleBar()
+	topPad := float32(12)
+	if tb.Left > 0 && tb.Height > topPad {
+		topPad = tb.Height
+	}
+	var bg ui.Color
+	switch {
+	case c.Preferences().ReduceTransparency:
+		bg = specOf(glassKindSidebar, l.dark).solid
+	case l.dark:
+		bg = ui.RGBA(18, 21, 28, 0.72)
+	default:
+		bg = ui.RGBA(236, 234, 228, 0.72)
+	}
+	divider := l.line
+	if c.Preferences().HighContrast {
+		divider = specOf(glassKindSidebar, l.dark).solidEdge
+	}
+	side := ui.Column(c).Absolute().Top(0).Left(0).Bottom(0).Width(sidebarWidth).
+		Padding(topPad, sidebarPad, sidebarPad, sidebarPad).Background(bg)
+	if tb.Height > 0 {
 		side.DragWindow()
 	}
 	side.Children(func() {
-		ui.Row(c).Height(rowHeight+4).Padding(0, 8).Gap(10).AlignItems(ui.Center).Children(func() {
-			// The mark: a crystal in the colors of traffic, from a light indigo
-			// through the indigo of the proxies to the sand of what goes direct,
-			// light along its upper left and over its top, glowing a little.
-			white := ui.RGB(255, 255, 255)
-			ui.Box(c).Size(30, 30).Radius(concentric(paneRadius, sidebarPad)-3).Shrink(0).Center().
-				LinearGradient(ui.LinearGradient{Angle: 135, Oklab: true, Stops: []ui.GradientStop{
-					{Color: ui.Hex("#8397e8"), At: 0}, {Color: ui.Hex("#4b64cf"), At: 0.52}, {Color: ui.Hex("#c29b62"), At: 1},
-				}}).
-				Border(1, white).BorderLinearGradient(rimGradient(white.Alpha(0.85), white.Alpha(0.18), white.Alpha(0.42))).
-				InsetShadow(0, 1, 1, 0, white.Alpha(0.55)).
-				Shadow(0, 4, 12, -2, ui.RGBA(75, 100, 207, 0.40)).Shadow(0, 1, 2, 0, l.shadowNear).
-				Draw(func(p *ui.Painter, r ui.Rect) {
-					// The light over its top, within its border.
-					p.FillGradient(ui.Rect{X: r.X + 1, Y: r.Y + 1, W: r.W - 2, H: r.H * 0.5},
-						ui.LinearGradient{Angle: 180, From: white.Alpha(0.38), To: white.Alpha(0)}, 8)
-				}).Children(func() {
-				ui.Icon(c, iconLive).Size(18, 18).TextColor(white)
-			})
+		// Crisp 1px right divider separating the flush rail from the page.
+		ui.Box(c).Absolute().Top(0).Bottom(0).Right(0).Width(1).PassThrough().Background(divider)
+		ui.Row(c).Height(rowHeight).Padding(0, 6).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Image(c, appMark).Size(30, 30).Shrink(0)
 			ui.Text(c, "FlowTrace").FontSize(15).FontWeight(600).NoWrap()
 		})
-		ui.Column(c).Padding(gapRow, 0, 0, 0).Gap(2).Label("页面").Children(func() {
-			a.navItem(c, pageOverview, iconOverview, "总览")
-			a.navItem(c, pageHistory, iconHistory, "历史")
-			a.navItem(c, pageFlow, iconFlow, "流向")
-			a.navItem(c, pageRank, iconRank, "排行")
-			a.navItem(c, pageSettings, iconSettings, "来源与设置")
+		ui.Column(c).Padding(gapRow, 0, 0, 0).Gap(2).Label(tr("页面", "Pages")).Children(func() {
+			a.navItem(c, pageOverview, iconOverview, tr("总览", "Overview"))
+			a.navItem(c, pageHistory, iconHistory, tr("历史", "History"))
+			a.navItem(c, pageFlow, iconFlow, tr("流向", "Flow"))
+			a.navItem(c, pageRank, iconRank, tr("排行", "Ranking"))
+			a.navItem(c, pageSettings, iconSettings, tr("设置", "Settings"))
 		})
 		ui.Spacer(c)
 		a.statusFoot(c)
@@ -201,13 +223,12 @@ func (a *app) sidebar(c *ui.Context) {
 
 func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 	l := lookOf(c.Theme())
-	// The items' corners follow the pane's, sidebarPad in.
-	radius := concentric(paneRadius, sidebarPad)
-	item := ui.RadioBase(c.Key(id), &a.page, id).Height(38).Padding(0, 12).Gap(10).Radius(radius).AlignItems(ui.Center)
+	radius := float32(sidebarItemRadius)
+	item := ui.RadioBase(c.Key(id), &a.page, id).Height(36).Padding(0, 10).Gap(10).Radius(radius).AlignItems(ui.Center)
 	chosen := a.page == id
 	switch {
 	case chosen:
-		// The page chosen is a raised lens of bright glass on the pane.
+		// The page chosen is a raised lens of bright glass on the rail.
 		applyLiquidDrop(item, l, radius)
 	case item.Hovered():
 		// Under the pointer, a sheet of light.
@@ -218,7 +239,7 @@ func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 		item.Background(sheet)
 	}
 	item.Children(func() {
-		mark := ui.Icon(c, icon).Size(18, 18)
+		mark := ui.Icon(c, icon).Size(17, 17)
 		name := ui.Text(c, label).FontSize(13).SingleLine()
 		if chosen {
 			name.FontWeight(600)
@@ -231,61 +252,124 @@ func (a *app) navItem(c *ui.Context, id string, icon *ui.SVG, label string) {
 	})
 }
 
-// statusFoot shows, under the pages, the kernels read, a line of the last
-// minute of traffic and the rates now.
+// footPadX is the sidebar's foot's margin within its glass, each side, and
+// footInner how wide what it says may be.
+const (
+	footPadX  = 10
+	footInner = sidebarWidth - 2*sidebarPad - 2*footPadX
+	// footDot is how far a kernel's name stands from the foot's edge: its
+	// dot, and the gap after it.
+	footDot = 8 + 6
+)
+
+// statusFoot shows a slim status panel at the foot of the sidebar, on the
+// same liquid glass as the cards of the pages (card): the kernels connected,
+// how this computer sends its traffic to them and the connections open, the
+// rate now each way; and today's traffic and the share of it proxied, so
+// that they are in sight on every page.
 func (a *app) statusFoot(c *ui.Context) {
 	l := lookOf(c.Theme())
+	d := &a.data
 	live := a.col.Live(a.now())
-	// A well sunk into the pane, its corners following the pane's.
-	applyRecessedWell(ui.Column(c).Padding(12).Gap(10), l, concentric(paneRadius, sidebarPad)).Children(func() {
-		connected := 0
-		for _, s := range a.data.status {
+	panel := ui.Column(c).Padding(8, footPadX).Gap(6).Radius(cardRadius).
+		Material(liquidGlass{Kind: glassKindSurface, HoverGlow: true})
+	glassShadow(panel, l, glassKindSurface).Children(func() {
+		connected, open, listed := 0, 0, false
+		for _, s := range d.status {
 			if !s.Connected {
 				continue
 			}
 			connected++
-			ui.Row(c.Key(s.Key)).Gap(gapItem).AlignItems(ui.Center).Children(func() {
-				glowDot(c, l.good)
-				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-					ui.Text(c, s.Name).FontSize(12).FontWeight(600).SingleLine()
-					if s.Version != "" {
-						ui.Text(c, kernelVersion(s)).FontSize(11).TextColor(l.mute).SingleLine()
+			// One that counts by outbound has no connections to count.
+			if !s.Aggregate {
+				open, listed = open+s.Open, true
+			}
+			// The kernel beside the client's name, or under it, after the
+			// dot, where the two take more room than there is; a name longer
+			// than the foot is cut.
+			kernel := footKernel(s)
+			nameW, _ := c.MeasureText(0, ui.Span{Text: s.Name, Size: 12, Weight: 600})
+			kernelW, _ := c.MeasureText(0, ui.Span{Text: kernel, Size: 10.5})
+			under := kernel != "" && footDot+nameW+6+kernelW > footInner
+			ui.Column(c.Key(s.Key)).Gap(1).Children(func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					glowDot(c, l.good)
+					ui.Text(c, s.Name).FontSize(12).FontWeight(600).SingleLine().Grow(1).Basis(0).MinWidth(0)
+					if kernel != "" && !under {
+						ui.Text(c, kernel).FontSize(10.5).TextColor(l.mute).NoWrap()
 					}
 				})
+				if under {
+					ui.Text(c, kernel).FontSize(10.5).TextColor(l.mute).SingleLine().Margin(0, 0, 0, footDot)
+				}
 			})
 		}
 		if connected == 0 {
 			ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 				dot(c, l.mute)
-				note(c, "等待内核运行…")
+				note(c, tr("等待内核运行…", "Waiting for a kernel…"))
 			})
 			return
 		}
-		// The last minute, downloads, as a quiet line.
-		minute := live[len(live)-60:]
-		ui.Box(c).Height(26).Label("最近一分钟的下载速度").Draw(func(p *ui.Painter, r ui.Rect) {
-			var top float64
-			for _, s := range minute {
-				top = max(top, s.Down)
+		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+			note(c, proxyModeShort(d.proxy.Mode)).FontSize(10.5).SingleLine().Shrink(1).MinWidth(0)
+			if listed {
+				ui.Spacer(c)
+				num(c, counted(open, "%d 个连接", "%d connection", "%d connections")).FontSize(10.5).TextColor(l.mute)
 			}
-			pts := make([]ui.Point, len(minute))
-			for i, s := range minute {
-				v := float32(0)
-				if top > 0 {
-					v = float32(s.Down / top)
-				}
-				pts[i] = ui.Point{X: r.X + r.W*float32(i)/float32(len(minute)-1), Y: r.Y + r.H - 2 - (r.H-4)*v}
-			}
-			// In the indigo of the proxies, lighter towards now.
-			fadeArea(p, pts, r.Y+r.H, l.proxy, 0.26)
-			p.StrokePathGradient(curve(pts), 1.4, ui.LinearGradient{Angle: 90, From: l.proxy.Alpha(0.55), To: l.proxyHi, Oklab: true})
 		})
 		down, up := rateNow(live)
-		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Children(func() {
-			rate(c, iconDown, formatRate(down), "下载速度")
-			rate(c, iconUp, formatRate(up), "上传速度")
+		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
+			rate(c, iconDown, formatRate(down), tr("下载速度", "Download speed"))
+			ui.Spacer(c)
+			rate(c, iconUp, formatRate(up), tr("上传速度", "Upload speed"))
+		})
+
+		footRule(c)
+		all := d.today.All().Bytes()
+		ui.Row(c).Gap(gapItem).AlignItems(ui.Baseline).Label(tr("今天 ", "Today ") + formatBytes(all)).Children(func() {
+			ui.Text(c, tr("今天", "Today")).FontSize(11).TextColor(l.mute).NoWrap()
+			num(c, formatBytes(all)).FontSize(12).FontWeight(600)
+			ui.Spacer(c)
+			if all > 0 {
+				num(c, tr("代理 ", "Proxy ")+percent(float64(d.today.Proxy.Bytes())/float64(all))).FontSize(10.5).TextColor(l.mute)
+			}
 		})
 	})
+}
+
+// footKernel is the kernel beside the name of a source in the sidebar's
+// foot, and its version: the client is named, the kernel it runs is not
+// otherwise. A source named after its kernel has the version alone.
+func footKernel(s collector.Status) string {
+	kernel := kernelVersion(s)
+	if s.Version != "" {
+		if name := strings.TrimSuffix(kernel, " "+s.Version); strings.HasPrefix(strings.ToLower(s.Name), strings.ToLower(name)) {
+			return s.Version
+		}
+	}
+	return kernel
+}
+
+// footRule is a hairline between the parts of the sidebar's foot.
+func footRule(c *ui.Context) {
+	ui.Box(c).Height(1).Background(lookOf(c.Theme()).line)
+}
+
+// proxyModeShort is how this computer sends its traffic to a proxy, in a
+// few words.
+func proxyModeShort(m sysproxy.Mode) string {
+	switch m {
+	case sysproxy.ModeSystemProxy:
+		return tr("系统代理", "System proxy")
+	case sysproxy.ModePAC:
+		return tr("PAC 脚本", "PAC")
+	case sysproxy.ModeTUN:
+		return tr("虚拟网卡 (TUN)", "TUN")
+	case sysproxy.ModeBoth:
+		return tr("系统代理 + TUN", "Proxy + TUN")
+	}
+	return tr("未设系统代理", "No proxy set")
 }
 
 // glowDot is a dot whose color glows: a kernel that is connected.
@@ -305,38 +389,93 @@ func rate(c *ui.Context, icon *ui.SVG, value, label string) {
 
 // ---- A page ----
 
-// frame is a page: its body, and over the top of it a row with the page's
-// title at one end and its controls of glass at the other. A body that
-// scrolls goes under the row, blurring the more the nearer the top, and
-// the controls bend it as it passes under them.
+// frame is a page: a dedicated top window drag strip clear of caption
+// buttons, a page header row aligned 100% left-to-right with the content
+// column below it, and a centered body bounded to contentMaxWidth on wide
+// and fullscreen displays. Scrollable pages scroll cleanly beneath the
+// header with a soft progressive blur.
 func (a *app) frame(c *ui.Context, scrolls bool, bar, body func()) {
-	// The row stands in the title bar, clear of the window's buttons.
+	a.frameOf(c, scrolls, contentMaxWidth, bar, body)
+}
+
+// frameOf is a frame whose header and body are most wide at the most.
+func (a *app) frameOf(c *ui.Context, scrolls bool, most float32, bar, body func()) {
 	tb := c.TitleBar()
-	top, right := float32(inset), float32(inset)
+	top := float32(pagePad)
 	if tb.Height > 0 {
-		right += tb.Right
+		top = tb.Height + 4
 	}
 	under := top + rowHeight + gapRow
 	if scrolls {
-		ui.Scroll(c.Key(a.page)).Fill().Padding(under, inset, inset, inset).ScrollbarInsets(under, 0, 0).Gap(inset).Children(body)
+		ui.Scroll(c.Key(a.page)).Fill().Padding(under, pagePad, pagePad, pagePad).ScrollbarInsets(under, 0, 0).Children(func() {
+			ui.Row(c).Justify(ui.Center).Children(func() {
+				ui.Column(c).Grow(1).Basis(0).MaxWidth(most).MinWidth(0).Gap(inset).Children(body)
+			})
+		})
 		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(top + rowHeight + 10).PassThrough().
 			Material(glass.Blur{Radius: 10, Mask: &ui.LinearGradient{
 				From: ui.RGB(0, 0, 0), To: ui.Transparent, Angle: 180, Start: 0.4, End: 1,
 			}})
 	} else {
-		ui.Column(c).Fill().Padding(under, inset, inset, inset).Gap(inset).Children(body)
+		ui.Row(c).Fill().Padding(under, pagePad, pagePad, pagePad).Justify(ui.Center).AlignItems(ui.Stretch).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).MaxWidth(most).MinWidth(0).MinHeight(0).Gap(inset).Children(body)
+		})
 	}
-	// The band the row stands in moves the window, as a title bar does: it
-	// takes the press wherever no control of the row does. The row itself
-	// lets the pointer through, so a handle of its own would take nothing.
+	// The band above the body moves the window, as a title bar does: it takes
+	// the press wherever no control of the header row does.
 	if tb.Height > 0 {
 		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(under).DragWindow()
 	}
-	row := ui.Row(c).Absolute().Top(top).Left(inset).Right(right).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).PassThrough()
+	barWrap := ui.Row(c).Absolute().Top(top).Left(0).Right(0).Padding(0, pagePad).Height(rowHeight).Justify(ui.Center).PassThrough()
 	if tb.Height > 0 {
-		row.DragWindow()
+		barWrap.DragWindow()
 	}
-	row.Children(bar)
+	barWrap.Children(func() {
+		row := ui.Row(c).Grow(1).Basis(0).MaxWidth(most).MinWidth(0).Height(rowHeight).Gap(gapItem).AlignItems(ui.Center).PassThrough()
+		if tb.Height > 0 {
+			row.DragWindow()
+		}
+		row.Children(bar)
+	})
+}
+
+// soloFrame is the window given to one card: no sidebar and no page
+// header, the card filling the window under the strip its buttons are in,
+// which moves the window.
+func (a *app) soloFrame(c *ui.Context, body func()) {
+	top := float32(pagePad)
+	if tb := c.TitleBar(); tb.Height > 0 {
+		top = tb.Height
+	}
+	ui.Column(c).Fill().Padding(top, pagePad, pagePad, pagePad).MinHeight(0).Gap(inset).Children(body)
+	if c.TitleBar().Height > 0 {
+		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(top).DragWindow()
+	}
+	c.OnWindowShortcut(0, ui.KeyEscape, func() { a.setSolo(false) })
+}
+
+// setSolo gives the live flow's card the whole window, or gives it back to
+// its page: the window may be smaller while the card has it, and is let
+// down from over the others when it gives it back.
+func (a *app) setSolo(on bool) {
+	if a.solo == on {
+		return
+	}
+	a.solo = on
+	if !on && a.pinned {
+		a.setPinned(false)
+	}
+	if a.soloWindow != nil {
+		a.soloWindow(on)
+	}
+}
+
+// setPinned keeps the window over the others, or lets it down.
+func (a *app) setPinned(on bool) {
+	a.pinned = on
+	if a.pinWindow != nil {
+		a.pinWindow(on)
+	}
 }
 
 func pageTitle(c *ui.Context, title string) ui.Element {
@@ -345,12 +484,15 @@ func pageTitle(c *ui.Context, title string) ui.Element {
 
 func (a *app) errorLine(c *ui.Context) {
 	if a.data.err != "" {
-		ui.Text(c, "读取数据时出错："+a.data.err).FontSize(12).TextColor(c.Theme().Danger).Padding(0, 4)
+		ui.Text(c, tr("读取数据时出错：", "Error reading data: ")+a.data.err).FontSize(12).TextColor(c.Theme().Danger).Padding(0, 4)
 	}
 }
 
 // liveTick is how often the window draws the live rate anew.
 const liveTick = time.Second
+
+// unseenEvery is how often the window asks whether any of it shows.
+const unseenEvery = 250 * time.Millisecond
 
 // refreshEvery is how often the window reads the store again while it
 // shows, at the most: a question that takes long is asked less often, so

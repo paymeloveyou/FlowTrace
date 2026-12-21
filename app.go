@@ -24,11 +24,29 @@ const (
 	pageSettings = "settings"
 )
 
-// dimNames are what the interface calls the dimensions.
-var dimNames = map[store.Dim]string{
-	store.DimGroup: "策略组", store.DimRule: "规则", store.DimDomain: "域名", store.DimHost: "主机名",
-	store.DimNode: "节点", store.DimProcess: "进程",
+// dimName is what the interface calls a dimension.
+func dimName(d store.Dim) string {
+	if english.Load() {
+		return dimNamesEN[d]
+	}
+	return dimNamesZH[d]
 }
+
+var (
+	dimNamesZH = map[store.Dim]string{
+		store.DimGroup: "策略组", store.DimRule: "规则", store.DimDomain: "域名", store.DimHost: "主机名",
+		store.DimNode: "节点", store.DimProcess: "进程",
+	}
+	dimNamesEN = map[store.Dim]string{
+		store.DimGroup: "Group", store.DimRule: "Rule", store.DimDomain: "Domain", store.DimHost: "Host",
+		store.DimNode: "Node", store.DimProcess: "Process",
+	}
+	// dimNounsEN are the dimensions as English counts name them.
+	dimNounsEN = map[store.Dim]string{
+		store.DimGroup: "groups", store.DimRule: "rules", store.DimDomain: "domains", store.DimHost: "hosts",
+		store.DimNode: "nodes", store.DimProcess: "processes",
+	}
+)
 
 // dimIcon is the icon beside the names of a dimension.
 func dimIcon(d store.Dim) *ui.SVG {
@@ -56,11 +74,15 @@ var drillDims = []store.Dim{store.DimDomain, store.DimHost, store.DimGroup, stor
 
 // periods are the spans the overview and the flow look at: today, the
 // last 7 days, the last 30, with the ranking's ranges of the same span.
-var (
-	periodNames  = []string{"今天", "7 天", "30 天"}
-	periodLabels = []string{"今天", "近 7 天", "近 30 天"}
-	periodRanges = []int{rangeToday, range7Days, range30Days}
-)
+var periodRanges = []int{rangeToday, range7Days, range30Days}
+
+func periodNames() []string {
+	return []string{tr("今天", "Today"), tr("7 天", "7 days"), tr("30 天", "30 days")}
+}
+
+func periodLabels() []string {
+	return []string{tr("今天", "today"), tr("近 7 天", "the last 7 days"), tr("近 30 天", "the last 30 days")}
+}
 
 // periodSpan is the time a period covers at now.
 func periodSpan(period int, now time.Time) (from, to time.Time) {
@@ -109,10 +131,23 @@ type app struct {
 	// applyAppearance has the system draw the app light, dark or as it is
 	// itself: the window's buttons, the menus.
 	applyAppearance func(appearance int)
+	// unseen reports whether nothing of the open window shows on a screen:
+	// under other windows, on another desktop, off the screens, the screen
+	// locked or off. What only moves to be looked at stands still then, and
+	// the window is drawn again when it shows. Tests leave it out.
+	unseen func() bool
+	// soloWindow lets the window be small while a card has it alone, or
+	// gives it back its usual least size; pinWindow keeps it over the
+	// others or lets it down. Tests leave them out.
+	soloWindow func(on bool)
+	pinWindow  func(on bool)
 
 	page    string
 	shown   string // the page the view last built
 	arrived bool   // the page was opened at a place of it, which turn keeps
+	// solo is whether the live flow's card has the window alone (setSolo),
+	// and pinned whether the window is kept over the others meanwhile.
+	solo, pinned bool
 	// inline answers questions on the main thread, for tests.
 	inline bool
 
@@ -120,17 +155,11 @@ type app struct {
 	period     int
 	flowPeriod int
 
-	// The history: how much of the year shows, and the days chosen.
-	histSpan       int
-	selFrom, selTo time.Time
-	selecting      bool
-	selAnchor      time.Time
-
 	// The ranking.
-	rangeName  string // one of rangeNames
+	rangeName  string // one of rangeNames()
 	customFrom time.Time
 	customTo   time.Time
-	source     string // a source's label, or allSources
+	source     string // a source's label, or allSources()
 	byIndex    int    // which of the page's dimensions
 	steps      []step // what was chosen on the way in
 	table      ui.ListState
@@ -147,6 +176,11 @@ type app struct {
 	lining    bool
 	// mapExp holds an in-place expanded tile of the ranking treemap.
 	mapExp mapExpand
+	// mapZoom holds the zoom of the ranking treemap between the levels of a
+	// drill-down: the transition under way, and the tiles looked into on the
+	// way in, to zoom back out about. It lasts while the treemap shows the
+	// same range, source and search.
+	mapZoom mapZoomState
 
 	// The forms things show in, and what of them the store keeps.
 	form      forms
@@ -163,10 +197,17 @@ type app struct {
 	settingsErr        string
 	process            bool
 	login              bool
+	// secretInput is the field the secret of that controller is typed in,
+	// for the focus to be sent to.
+	secretInput ui.Handle
 
 	// appearance is whether the window is light, dark or as the system is,
 	// and appearanceKept what of it the store keeps.
 	appearance, appearanceKept int
+	// language is the language chosen in the settings (languageSystem and
+	// on), languageKept the one MyGo was told, and setLocale tells it.
+	language, languageKept int
+	setLocale              func(tag string)
 
 	// Motion: calm is the user's asking for less of it here, kept in the
 	// store; drawn is how far the page's charts have drawn themselves in,
@@ -207,7 +248,7 @@ type app struct {
 	data data
 }
 
-const allSources = "全部来源"
+func allSources() string { return tr("全部来源", "All sources") }
 
 // data is the answer to one question, as the view shows it.
 type data struct {
@@ -223,16 +264,20 @@ type data struct {
 	active    []string
 	hasActive bool
 
+	// What the sidebar's foot says on every page: today's traffic, the
+	// overview's own where it is the page.
+	today store.Totals
+
 	ov   overviewData
 	hist historyData
 	flow flowData
 
 	// The ranking.
-	totals store.Totals
-	bars   []bar
-	rows   []store.Row
-	cut    bool               // there are more rows than were read
-	spark  map[string][]int64 // the traffic of rows over the range, step by step
+	totals     store.Totals
+	bars       []bar
+	rows       []store.Row
+	cut        bool               // there are more rows than were read
+	spark      map[string][]int64 // the traffic of rows over the range, step by step
 	by         store.Dim
 	rankFilter store.Filter
 	// What the lines are of: the traffic chosen, from lineFrom on, by the
@@ -299,7 +344,7 @@ func newApp(st *store.Store, col backend, path string) *app {
 	calm, _ := st.Setting(calmSetting)
 	a := &app{
 		st: st, col: col, now: time.Now, path: path, calm: calm == "1", drawn: 1,
-		page: pageOverview, rangeName: rangeNames[rangeToday], source: allSources,
+		page: pageOverview, rangeName: rangeNames()[rangeToday], source: allSources(),
 		customFrom: midnight(now).AddDate(0, 0, -6), customTo: midnight(now),
 		selected: -1, hot: map[string]int{},
 		sort:   ui.SortOrder{Column: colTotal, Descending: true},
@@ -364,7 +409,7 @@ func (a *app) by() store.Dim {
 }
 
 func (a *app) rangeIndex() int {
-	for i, name := range rangeNames {
+	for i, name := range rangeNames() {
 		if name == a.rangeName {
 			return i
 		}
@@ -375,7 +420,7 @@ func (a *app) rangeIndex() int {
 // rank opens the ranking at a dimension, over a range, with choices made.
 func (a *app) rank(by store.Dim, rng int, steps ...step) {
 	a.page, a.arrived = pageRank, true
-	a.rangeName = rangeNames[rng]
+	a.rangeName = rangeNames()[rng]
 	a.steps = steps
 	a.byIndex, a.selected, a.query = 0, -1, ""
 	for i, d := range a.dims() {
@@ -522,6 +567,11 @@ func (r request) run() data {
 	d.sources = known
 	d.first, d.hasFirst, err = r.st.Span()
 	note(err)
+	if r.page != pageOverview {
+		today := midnight(r.now)
+		d.today, err = r.st.Totals(store.Filter{From: today, To: today.AddDate(0, 0, 1)})
+		note(err)
+	}
 	if r.slots {
 		d.active, d.hasActive = r.activeNodes(note), true
 	}
@@ -529,6 +579,7 @@ func (r request) run() data {
 	switch r.page {
 	case pageOverview:
 		d.ov = r.overview(note)
+		d.today = d.ov.today
 	case pageHistory:
 		d.hist = r.history(note)
 	case pageFlow:
@@ -544,7 +595,7 @@ func (r request) run() data {
 	default:
 		where := map[store.Dim]string{}
 		for _, key := range known {
-			if r.source != allSources && sourceLabel(key) == r.source {
+			if r.source != allSources() && sourceLabel(key) == r.source {
 				where[store.DimSource] = key
 			}
 		}
@@ -927,30 +978,75 @@ func (a *app) open(name string) {
 	a.byIndex, a.selected, a.query = 0, -1, ""
 }
 
-// openSub looks into a child inside an expanded treemap tile: first the
-// parent of the current dimension, then the child of subDim.
-func (a *app) openSub(parent string, subDim store.Dim, child string) {
+// openPath looks into the names expanded in place in the treemap, the
+// outermost first: each is a choice made on the way in, as far as a
+// dimension is left to list by after it. The page it shows is the names'
+// own, with nothing expanded in it.
+func (a *app) openPath(path []expandLevel) {
+	for i := range path {
+		if len(a.steps) >= len(drillDims)-1 {
+			break
+		}
+		a.steps = append(a.steps, step{Dim: path[i].dim, Name: path[i].key})
+	}
 	a.mapExp.clear()
-	a.steps = append(a.steps, step{Dim: a.by(), Name: parent}, step{Dim: subDim, Name: child})
 	a.byIndex, a.selected, a.query = 0, -1, ""
 }
 
-// nextDrillDim is the first dimension available once a name of the current
-// dimension is chosen.
-func (a *app) nextDrillDim() (store.Dim, bool) {
-	cur := a.by()
-	for _, d := range drillDims {
-		taken := d == cur || (cur == store.DimHost && d == store.DimDomain)
-		for _, s := range a.steps {
-			if s.Dim == d || (s.Dim == store.DimHost && d == store.DimDomain) {
-				taken = true
-			}
+// listPath lists the names inside the deepest of path, levels expanded in
+// place in the treemap: on the page of that name, as openPath opens it, by
+// the dimension its tile showed them by. That is the first left to list by,
+// but where the domain's one host was skipped for another.
+func (a *app) listPath(path []expandLevel) {
+	if len(path) == 0 {
+		return
+	}
+	by := path[len(path)-1].subDim
+	a.openPath(path)
+	a.form.Rank = rankList
+	for i, d := range a.dims() {
+		if d == by {
+			a.byIndex = i
 		}
-		if !taken {
+	}
+}
+
+// nextExpandDim is the first dimension left to look into below the names
+// expanded in place in the treemap: the one after those chosen on the way
+// in (a.steps), the one listed (a.by()), and those of frames, each the
+// dimension of a tile expanded and the one that shows inside it. With no
+// frames it is what shows inside a tile of the treemap itself; with frames,
+// what shows inside a tile of the deepest of them.
+func (a *app) nextExpandDim(frames []expandLevel) (store.Dim, bool) {
+	taken := a.expandTaken(frames)
+	for _, d := range drillDims {
+		if !taken(d) {
 			return d, true
 		}
 	}
 	return 0, false
+}
+
+// expandTaken says of a dimension whether it is looked into already on the
+// way down to the names inside frames: chosen on the way in (a.steps), the
+// one listed (a.by()), or that of a tile of frames or of what shows inside
+// it. A host is of one domain: no domains to tell apart in it. And a domain
+// whose one host of its own name was skipped (skippedHost) has had its hosts
+// looked into all the same: they are not gone back to below it.
+func (a *app) expandTaken(frames []expandLevel) func(store.Dim) bool {
+	by := a.by()
+	return func(d store.Dim) bool {
+		takes := func(x store.Dim) bool { return x == d || (x == store.DimHost && d == store.DimDomain) }
+		taken := takes(by)
+		for _, s := range a.steps {
+			taken = taken || takes(s.Dim)
+		}
+		for i := range frames {
+			f := &frames[i]
+			taken = taken || takes(f.dim) || takes(f.subDim) || (f.skippedHost && takes(store.DimHost))
+		}
+		return taken
+	}
 }
 
 // back returns to the n first choices.
@@ -975,11 +1071,11 @@ func displayName(d store.Dim, name string) string {
 	}
 	switch d {
 	case store.DimProcess:
-		return "（未识别进程）"
+		return tr("（未识别进程）", "(unknown process)")
 	case store.DimHost, store.DimDomain:
-		return "（无域名）"
+		return tr("（无域名）", "(no domain)")
 	}
-	return "（未知）"
+	return tr("（未知）", "(unknown)")
 }
 
 // kindOf says how a row's traffic left, for a tag beside its name.
@@ -988,11 +1084,11 @@ func kindOf(r store.Row) string {
 	case r.Bytes() == 0:
 		return ""
 	case r.Proxied == 0:
-		return "直连"
+		return tr("直连", "Direct")
 	case r.Proxied >= r.Bytes():
-		return "代理"
+		return tr("代理", "Proxy")
 	}
-	return "混合"
+	return tr("混合", "Mixed")
 }
 
 // proxiedMostly is whether most of a row's traffic went through a proxy:

@@ -166,23 +166,22 @@ func TestRankingForms(t *testing.T) {
 	tt.Frame()
 	tt.Advance(expandOpenSettle + 50*time.Millisecond)
 	tt.Frame()
-	if !a.mapExp.active || len(a.steps) != 0 || !tt.HasText("rr3---sn-abc.googlevideo.com") {
-		t.Errorf("expanded: active=%v steps=%+v texts=%q", a.mapExp.active, a.steps, tt.Texts())
+	if a.mapExp.depth() != 1 || len(a.steps) != 0 || !tt.HasText("rr3---sn-abc.googlevideo.com") {
+		t.Errorf("expanded: depth=%d steps=%+v texts=%q", a.mapExp.depth(), a.steps, tt.Texts())
 	}
-	// Clicking "明细" in the expanded header enters the full drill-down page.
-	if err := tt.Click("查看 googlevideo.com 的明细"); err != nil {
+	// The container has no button to the page of the domain: a click on its
+	// bar collapses it, and the page stays the one it was.
+	if _, ok := tt.Find("查看 googlevideo.com 的明细"); ok {
+		t.Errorf("the container has a button to the page of its name: %q", tt.Texts())
+	}
+	if err := tt.Click("收起 googlevideo.com"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
+	tt.Advance(expandCloseSettle + 50*time.Millisecond)
 	tt.Frame()
-	if len(a.steps) != 1 || a.steps[0] != (step{store.DimDomain, "googlevideo.com"}) || a.by() != store.DimHost {
-		t.Errorf("steps %+v, by %v", a.steps, a.by())
-	}
-	if err := tt.Click("返回排行"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("域名"); err != nil {
-		t.Fatal(err)
+	if a.mapExp.active() || len(a.steps) != 0 || a.by() != store.DimDomain {
+		t.Errorf("collapsed: expanded %+v, steps %+v, by %v", a.mapExp.frames, a.steps, a.by())
 	}
 
 	// As a line each: when each was busy, read under the pointer.
@@ -571,7 +570,7 @@ func TestHistorySpans(t *testing.T) {
 
 	// An average day of the week: today, a Monday, is not over, and the
 	// one Monday before it on record is the average.
-	if err := tt.Click("星期几"); err != nil {
+	if err := tt.Click("按天"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -583,12 +582,12 @@ func TestHistorySpans(t *testing.T) {
 	want := monday.All().Bytes()
 	if len(spans) != 7 || spans[0].label != "周一" || !spans[0].lit || spans[6].label != "周日" ||
 		abs(spans[0].proxy+spans[0].dir-want) > 2 || !hasTextContaining(tt, "最多，平均 ") {
-		t.Errorf("weekdays %+v, an average Monday %d: %q", spans, want, tt.Texts())
+		t.Errorf("weekdays() %+v, an average Monday %d: %q", spans, want, tt.Texts())
 	}
-	snapshot(t, tt, "history-weekdays")
+	snapshot(t, tt, "history-weekdays()")
 	tt.SetDark(true)
 	tt.Frame()
-	snapshot(t, tt, "history-weekdays-dark")
+	snapshot(t, tt, "history-weekdays()-dark")
 }
 
 func abs(v int64) int64 {
@@ -723,6 +722,14 @@ func TestFlowLive(t *testing.T) {
 	if _, ok := s.nodes[2]["美国 02"]; ok || len(s.nodes[0]) != 1 {
 		t.Errorf("still %d domains after their connections closed", len(s.nodes[0]))
 	}
+	// And where the lights of its bands had run goes with it.
+	for key := range s.phase {
+		for col, name := range [2]string{key.from, key.to} {
+			if _, ok := s.nodes[key.stage+col][name]; !ok && name != liveRest {
+				t.Errorf("the lights of %+v are kept after %q went", key, name)
+			}
+		}
+	}
 
 	// Asked for less motion, nothing runs once the view is built again:
 	// the bands alone tell.
@@ -793,9 +800,10 @@ func TestLiveColumnKeepsPlaces(t *testing.T) {
 
 // The lights run as they are painted, the view built for the collector's
 // reads alone, twice a second: at 30 frames a second for fast lights, 20 for
-// slow ones, 15 in a window behind another, none in one hidden or with less
-// motion. The window of a test paints at each refresh, whatever the frames
-// asked: what the lights asked for is told by s.fps.
+// slow ones, 15 in a window behind another, none in one of which nothing
+// shows, hidden or with less motion. The window of a test paints at each
+// refresh, whatever the frames asked: what the lights asked for is told by
+// s.fps.
 func TestFlowLiveFrames(t *testing.T) {
 	a, back := newTestApp(t)
 	views := 0
@@ -824,9 +832,31 @@ func TestFlowLiveFrames(t *testing.T) {
 	tt.SetSize(1600, 900)
 	tt.Advance(time.Second)
 	check("fast lights, wide", liveFrames)
+	// Behind another window, where it shows, they run on, slower; ...
 	tt.SetWindowActive(false)
 	tt.Advance(100 * time.Millisecond)
 	check("behind another window", liveFramesAside)
+	// ... where nothing of it shows nothing is built or painted once the
+	// window is drawn again, as the window is when that changes; ...
+	unseen := true
+	a.unseen = func() bool { return unseen }
+	tt.Frame()
+	tt.Advance(time.Second)
+	phase := fmt.Sprint(s.phase)
+	if built, painted := second(); built != 0 || painted != 0 || fmt.Sprint(s.phase) != phase {
+		t.Errorf("nothing of the window shows: %d views built, %d paints in a second, lights at %s from %s",
+			built, painted, fmt.Sprint(s.phase), phase)
+	}
+	// ... and when some of it shows again, they run on from where they stood.
+	unseen = false
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+	check("showing again", liveFramesAside)
+	for key, at := range s.phase {
+		if !strings.Contains(phase, fmt.Sprint(key)) || at == 0 {
+			t.Errorf("the lights of %+v start anew at %v", key, at)
+		}
+	}
 	tt.SetWindowActive(true)
 	tt.Advance(100 * time.Millisecond)
 	check("in front again", liveFrames)
@@ -853,7 +883,7 @@ func TestFlowLiveFrames(t *testing.T) {
 	// With less motion the lights stop once the view is built again.
 	a.calm = true
 	tt.Advance(time.Second)
-	phase := fmt.Sprint(s.phase)
+	phase = fmt.Sprint(s.phase)
 	if built, painted := second(); built > 3 || painted > built+1 || fmt.Sprint(s.phase) != phase {
 		t.Errorf("with less motion: %d views built, %d paints in a second, lights at %s from %s",
 			built, painted, fmt.Sprint(s.phase), phase)
@@ -893,6 +923,27 @@ func TestFlowLiveGlides(t *testing.T) {
 	if len(ys) < 5 || ys[1] < from-(from-to)/2 {
 		t.Errorf("from %v to %v by %v", from, to, ys)
 	}
+
+	// Where nothing of the window shows, a name takes its place at once as
+	// it falls back: it does not glide there.
+	a.unseen = func() bool { return true }
+	back.flows[2].Down, back.flows[0].Down = 0, 400<<20
+	ys = ys[:0]
+	for range 8 * 60 {
+		tt.Advance(time.Second / 60)
+		if len(ys) == 0 || n.y != ys[len(ys)-1] {
+			ys = append(ys, n.y)
+		}
+	}
+	if n.place == 0 || len(ys) < 2 {
+		t.Fatalf("github.com stays at %d, %v", n.place, ys)
+	}
+	for i := 1; i < len(ys); i++ {
+		if d := ys[i] - ys[i-1]; d < livePitch/2 && d > -livePitch/2 {
+			t.Errorf("unseen, github.com glides by %v", ys)
+			break
+		}
+	}
 }
 
 // In the smallest window the live flow keeps its three stages, with fewer
@@ -913,6 +964,108 @@ func TestFlowLiveSmall(t *testing.T) {
 	}
 	tt.Advance(900 * time.Millisecond)
 	capture(t, tt, "flow-live-small")
+}
+
+// In a tall and wide window the live flow is wider than the other pages,
+// its cards wider, and it shows as many names apart as the height has room
+// for; the stages' names stand over the cards, not far above them.
+func TestFlowLiveTall(t *testing.T) {
+	a, back := newTestApp(t)
+	back.flows = nil
+	for i := range 30 {
+		host := fmt.Sprintf("www.site%02d.com", i)
+		back.flows = append(back.flows, collector.Flow{Dims: tally.Dims{Kind: tally.Proxy, Host: host, Domain: tally.DomainOf(host),
+			Node: "香港 01", Group: "🚀 节点选择"}, Down: float64((40 - i) << 10), Open: 1})
+	}
+	tt := ui.NewTester(a.view, 2400, 1400)
+	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if n := countText(tt, "域名 site"); n <= 10 || n >= 30 {
+		t.Errorf("%d domains apart in a tall window: %q", n, tt.Texts())
+	}
+	if !hasTextContaining(tt, "其他 ") {
+		t.Errorf("no rest of the domains: %q", tt.Texts())
+	}
+	kicker, _ := tt.Find("实时 · 域名 → 策略组 → 节点")
+	node, ok := tt.Find("节点 香港 01")
+	if !ok || node.X+node.W-kicker.X <= contentMaxWidth || node.W <= 200 {
+		t.Errorf("the flow in a wide window: kicker %+v, node %+v", kicker, node)
+	}
+	// One group: its stage's name is over the cards, as the domains' is.
+	head, _ := tt.Find("策略组 · 1")
+	first, _ := tt.Find("域名 site00.com")
+	card, _ := tt.Find("此刻的流向")
+	last := first
+	for i := range 30 {
+		if at, ok := tt.Find(fmt.Sprintf("域名 site%02d.com", i)); ok && at.Y > last.Y {
+			last = at
+		}
+	}
+	// The rest is one more, under the last of them.
+	above, below := first.Y-head.Y-head.H, card.Y+card.H-last.Y-last.H-livePitch
+	if above < 8 || above-below > 2 || below-above > 2 {
+		t.Errorf("%v above the cards and %v below them: name %+v, card %+v", above, below, head, card)
+	}
+	snapshot(t, tt, "flow-live-tall")
+}
+
+// The live flow's card can have the window alone: no sidebar, no header,
+// no list under it, and two buttons on it, one that keeps the window over
+// the others and one that gives the card back, as Escape does.
+func TestFlowLiveSolo(t *testing.T) {
+	a, _ := newTestApp(t)
+	var solo, pinned []bool
+	a.soloWindow = func(on bool) { solo = append(solo, on) }
+	a.pinWindow = func(on bool) { pinned = append(pinned, on) }
+	tt := ui.NewTester(a.view, 1060, 740)
+	if err := tt.Click("流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("单独显示实时流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	kicker, _ := tt.Find("实时 · 域名 → 策略组 → 节点")
+	if !a.solo || fmt.Sprint(solo) != "[true]" || tt.HasText("总览") || tt.HasText("此刻最忙的连接") || kicker.X > 2*pagePad+cardPad {
+		t.Fatalf("alone: %v, window %v, kicker %+v: %q", a.solo, solo, kicker, tt.Texts())
+	}
+	snapshot(t, tt, "flow-live-solo")
+
+	if err := tt.Click("窗口置顶"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("取消置顶"); !a.pinned || fmt.Sprint(pinned) != "[true]" || !ok {
+		t.Errorf("pinned: %v, window %v", a.pinned, pinned)
+	}
+
+	// Escape gives the card back, and lets the window down.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	if a.solo || a.pinned || fmt.Sprint(solo) != "[true false]" || fmt.Sprint(pinned) != "[true false]" || !tt.HasText("总览") || !tt.HasText("此刻最忙的连接") {
+		t.Fatalf("given back: %v %v, window %v %v: %q", a.solo, a.pinned, solo, pinned, tt.Texts())
+	}
+
+	// A name clicked while the card is alone opens the ranking, with the
+	// sidebar.
+	if err := tt.Click("单独显示实时流向"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("节点 香港 01"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	if a.solo || a.page != pageRank || !tt.HasText("总览") || fmt.Sprint(solo) != "[true false true false]" {
+		t.Errorf("a name opened: solo %v on %s, window %v", a.solo, a.page, solo)
+	}
 }
 
 // countText is how many of the texts shown hold part.

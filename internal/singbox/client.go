@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"flowtrace/internal/clashjson"
 	"flowtrace/internal/kernel"
 )
 
@@ -25,6 +27,11 @@ type Client struct {
 	base      string // URL prefix of the controller
 	secret    string
 	http      *http.Client
+
+	// parser reads /connections, keeping what one reading needs of the
+	// last: it is read twice a second.
+	parseMu sync.Mutex
+	parser  clashjson.Parser
 }
 
 var (
@@ -80,27 +87,39 @@ func (c *Client) Name() string   { return c.name }
 func (c *Client) Kernel() string { return "sing-box" }
 func (c *Client) Close()         { c.http.CloseIdleConnections() }
 
-func (c *Client) get(ctx context.Context, path string, out any) error {
+// send asks the controller for path. The body of the response is the
+// caller's to read and close, once the controller answered with success.
+func (c *Client) send(ctx context.Context, path string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if c.secret != "" {
 		req.Header.Set("Authorization", "Bearer "+c.secret)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		io.Copy(io.Discard, resp.Body)
-		return kernel.ErrUnauthorized
+		resp.Body.Close()
+		return nil, kernel.ErrUnauthorized
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("GET %s: %s: %s", path, resp.Status, strings.TrimSpace(string(msg)))
+		resp.Body.Close()
+		return nil, fmt.Errorf("GET %s: %s: %s", path, resp.Status, strings.TrimSpace(string(msg)))
 	}
+	return resp, nil
+}
+
+func (c *Client) get(ctx context.Context, path string, out any) error {
+	resp, err := c.send(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
@@ -132,52 +151,21 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 	}
 }
 
-// wire is /connections as sing-box writes it.
-type wire struct {
-	DownloadTotal int64 `json:"downloadTotal"`
-	UploadTotal   int64 `json:"uploadTotal"`
-	Connections   []struct {
-		ID       string `json:"id"`
-		Upload   int64  `json:"upload"`
-		Download int64  `json:"download"`
-		Metadata struct {
-			Host          string `json:"host"`
-			SniffHost     string `json:"sniffHost"`
-			DestinationIP string `json:"destinationIP"`
-			Process       string `json:"process"`
-			ProcessPath   string `json:"processPath"`
-		} `json:"metadata"`
-		Chains      []string `json:"chains"`
-		Rule        string   `json:"rule"`
-		RulePayload string   `json:"rulePayload"`
-	} `json:"connections"`
-}
-
+// Snapshot reads /connections. sing-box writes, as mihomo does, chains
+// from the outbound that carries a connection up to the group the rule
+// named, and host with the sniffed domain in it, as it writes no
+// sniffHost. The process is named by its path (processName), and the rule
+// is kept without what it did (normalizeRule).
 func (c *Client) Snapshot(ctx context.Context) (*kernel.Snapshot, error) {
-	var w wire
-	if err := c.get(ctx, "/connections", &w); err != nil {
+	resp, err := c.send(ctx, "/connections")
+	if err != nil {
 		return nil, err
 	}
-	s := &kernel.Snapshot{
-		UploadTotal:   w.UploadTotal,
-		DownloadTotal: w.DownloadTotal,
-		Conns:         make([]kernel.Conn, len(w.Connections)),
-	}
-	for i := range w.Connections {
-		wc := &w.Connections[i]
-		k := &s.Conns[i]
-		k.ID, k.Upload, k.Download = wc.ID, wc.Upload, wc.Download
-		// host holds the sniffed domain too; sing-box writes no sniffHost.
-		k.Host, k.Sniffed, k.DestIP = wc.Metadata.Host, wc.Metadata.SniffHost, wc.Metadata.DestinationIP
-		k.Process = processName(wc.Metadata.Process, wc.Metadata.ProcessPath)
-		// chains runs, as mihomo's, from the outbound that carries the
-		// connection up to the group the rule named.
-		if n := len(wc.Chains); n > 0 {
-			k.Node, k.Group = wc.Chains[0], wc.Chains[n-1]
-		}
-		k.Rule = normalizeRule(wc.Rule, wc.RulePayload)
-	}
-	return s, nil
+	defer resp.Body.Close()
+	c.parseMu.Lock()
+	defer c.parseMu.Unlock()
+	c.parser.Dialect = clashjson.SingBox
+	return c.parser.Read(resp.Body)
 }
 
 // Outbounds reads /proxies for the outbounds of type Direct and of the

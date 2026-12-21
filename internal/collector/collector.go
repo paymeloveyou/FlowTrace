@@ -8,7 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/netip"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -79,35 +83,39 @@ type Options struct {
 	// Proxy reads how this computer sends its traffic to a proxy:
 	// sysproxy.Detect when not set.
 	Proxy func() sysproxy.State
+	// Listeners lists the loopback addresses a process listens on, each as
+	// 127.0.0.1:port: sysproxy.ProcessListeners when not set.
+	Listeners func(pid uint32) []string
+	// AppName names a kernel found on this computer after the application
+	// that runs it ("Clash Party"), by its source's key: "" leaves it called
+	// as it calls itself. It is LocalAppName when neither Local nor Open is
+	// set, and asked once of each kernel, when it is found.
+	AppName func(snap *sysproxy.Snapshot, key string) string
 }
 
 // DiscoverLocal lists the controllers of every kernel found on this
 // computer, each as OpenLocal takes it: the kernel, a colon, and what the
 // kernel's package calls the controller.
 func DiscoverLocal() []string {
-	return discoverLocal(sysproxy.Detect())
+	snap := sysproxy.TakeSnapshot()
+	return discoverLocal(snap, sysproxy.DetectFrom(snap))
 }
 
-// discoverLocal is DiscoverLocal with what is known of the system proxy.
-// The kernels are found by their names; the program the system proxy
-// points to is asked as well when it is named after none of them, as a
-// kernel someone renamed.
-func discoverLocal(proxy sysproxy.State) []string {
-	singboxes, v2rays := singbox.Discover(), v2ray.Discover()
+// discoverLocal is DiscoverLocal with what is known of the system proxy,
+// in a snapshot of the system's processes and their ports. A mihomo and a
+// sing-box are found by what they answer (prober); a v2ray and an Xray,
+// whose API is gRPC, by their names, and the program the system proxy
+// points to is asked as one as well when it is named after no other kernel.
+func discoverLocal(snap *sysproxy.Snapshot, proxy sysproxy.State) []string {
+	v2rays := v2ray.DiscoverFrom(snap)
 	if proxy.ProxyEnabled && proxy.OwnerPID != 0 {
-		owner := map[uint32]bool{proxy.OwnerPID: true}
-		// A program named after a kernel is asked as that kernel alone: the
-		// ports of a mihomo are not asked, minute after minute, whether they
-		// are a sing-box's or an Xray's.
-		is := processKernel(proxy.OwnerProcess)
-		if is == "" || is == KernelSingBox {
-			singboxes = append(singboxes, singbox.DiscoverPIDs(owner)...)
-		}
-		if is == "" || is == KernelV2Ray {
-			v2rays = append(v2rays, v2ray.DiscoverPIDs(owner)...)
+		// The ports of a program named after a mihomo or a sing-box are not
+		// asked, minute after minute, whether they are an Xray's.
+		if is := processKernel(proxy.OwnerProcess); is == "" || is == KernelV2Ray {
+			v2rays = append(v2rays, v2ray.DiscoverPIDsFrom(snap, map[uint32]bool{proxy.OwnerPID: true})...)
 		}
 	}
-	return listLocal(mihomo.Discover(), singboxes, v2rays)
+	return listLocal(local.find(context.Background(), snap, proxy), v2rays)
 }
 
 // processKernel is the kernel a program is by its name, and none when it
@@ -133,22 +141,10 @@ func processKernel(exe string) string {
 	return ""
 }
 
-// listLocal names what the kernels' packages found for OpenLocal.
-func listLocal(pipes, singboxes, v2rays []string) []string {
-	var found []string
-	theirs := map[string]bool{}
-	for _, desc := range singboxes {
-		theirs[desc] = true
-	}
-	for _, pipe := range pipes {
-		// A pipe named after both kernels (clash-sing-box) is sing-box's.
-		if !theirs["pipe:"+pipe] {
-			found = append(found, KernelMihomo+":"+pipe)
-		}
-	}
-	for _, desc := range singboxes {
-		found = append(found, KernelSingBox+":"+desc)
-	}
+// listLocal adds to the controllers the prober found, named for OpenLocal
+// already, the APIs package v2ray found.
+func listLocal(found, v2rays []string) []string {
+	found = slices.Clone(found)
 	for _, desc := range v2rays {
 		found = append(found, KernelV2Ray+":"+desc)
 	}
@@ -156,9 +152,13 @@ func listLocal(pipes, singboxes, v2rays []string) []string {
 }
 
 // OpenLocal opens a controller DiscoverLocal listed. A name without a
-// kernel is a pipe of mihomo's.
+// kernel is a pipe of mihomo's. A controller at a port is given the secret
+// it was found to take.
 func OpenLocal(id string) kernel.Source {
 	if desc, ok := strings.CutPrefix(id, KernelSingBox+":"); ok {
+		if addr, tcp := strings.CutPrefix(desc, "tcp:"); tcp {
+			return singbox.NewTCP(addr, local.secret(id))
+		}
 		if c := singbox.NewLocal(desc); c != nil {
 			return c
 		}
@@ -170,10 +170,41 @@ func OpenLocal(id string) kernel.Source {
 		}
 		return nil
 	}
-	if c := mihomo.NewLocal(strings.TrimPrefix(id, KernelMihomo+":")); c != nil {
+	desc := strings.TrimPrefix(id, KernelMihomo+":")
+	if addr, tcp := strings.CutPrefix(desc, "tcp:"); tcp {
+		return mihomo.NewTCP(addr, local.secret(KernelMihomo+":"+desc))
+	}
+	if c := mihomo.NewLocal(desc); c != nil {
 		return c
 	}
 	return nil
+}
+
+// LocalAppName is the application that runs the kernel behind a source's
+// key, as its file names it: the process serving a pipe (pipe:...), or
+// listening at a loopback address (tcp:127.0.0.1:9090, and the like of
+// sing-box and v2ray). What names a client gives its pipes and its folders
+// says less: Clash Party still serves MihomoParty\mihomo-admin-....
+func LocalAppName(snap *sysproxy.Snapshot, key string) string {
+	kind, rest, ok := strings.Cut(key, ":")
+	if !ok {
+		return ""
+	}
+	if kind == "pipe" {
+		return sysproxy.AppName(sysproxy.PipeServer(`\\.\pipe\` + rest))
+	}
+	host, port, err := net.SplitHostPort(rest)
+	if err != nil {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(host); host != "localhost" && (err != nil || !ip.IsLoopback()) {
+		return ""
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return ""
+	}
+	return sysproxy.AppName(snap.PortOwner(uint16(n)))
 }
 
 // DialManual opens a controller added by hand, as the kernel it is.
@@ -216,17 +247,28 @@ const settingsKey = "collector"
 // Collector is the running collection.
 type Collector struct {
 	opt Options
-	// local lists the local controllers, given the system proxy as it was
-	// just read.
-	local func(sysproxy.State) []string
+	// The sources are looked for in one snapshot of the system each time,
+	// which proxy reads the system proxy from, local lists the local
+	// controllers from, given the system proxy as it was just read, and
+	// listeners the ports of a process from: what Options sets, or the
+	// same in the snapshot.
+	proxy     func(*sysproxy.Snapshot) sysproxy.State
+	local     func(*sysproxy.Snapshot, sysproxy.State) []string
+	listeners func(*sysproxy.Snapshot, uint32) []string
 
 	mu      sync.Mutex
 	set     settings
-	proxy   sysproxy.State // as the last look at the sources found it
+	sys     sysproxy.State // the system proxy, as the last look at the sources found it
 	workers map[string]*worker
 	ledgers map[string]tally.Ledger
 	scanned bool // the local controllers have been listed once
 	live    liveRing
+
+	// auth is what the ports of the program the system proxy points to
+	// answered when asked whether they are an API that wants a secret, and
+	// when. It is read and written while the sources are looked at, by Run's
+	// goroutine alone.
+	auth map[authPort]authAnswer
 
 	rescan chan struct{}
 	wg     sync.WaitGroup
@@ -258,12 +300,15 @@ func New(opt Options) (*Collector, error) {
 	if opt.Logf == nil {
 		opt.Logf = func(string, ...any) {}
 	}
-	local := func(sysproxy.State) []string { return opt.Local() }
+	local := func(*sysproxy.Snapshot, sysproxy.State) []string { return opt.Local() }
 	switch {
 	case opt.Local == nil && opt.Open == nil:
 		// The collector's own search takes the system proxy it has just
 		// read, rather than read it again.
 		opt.Local, opt.Open, local = DiscoverLocal, OpenLocal, discoverLocal
+		if opt.AppName == nil {
+			opt.AppName = LocalAppName
+		}
 	case opt.Local == nil:
 		// Whoever opens them takes the names of mihomo's pipes.
 		opt.Local = mihomo.Discover
@@ -273,15 +318,22 @@ func New(opt Options) (*Collector, error) {
 	if opt.Dial == nil {
 		opt.Dial = DialManual
 	}
+	proxy := func(*sysproxy.Snapshot) sysproxy.State { return opt.Proxy() }
 	if opt.Proxy == nil {
-		opt.Proxy = sysproxy.Detect
+		opt.Proxy, proxy = sysproxy.Detect, sysproxy.DetectFrom
+	}
+	listeners := func(_ *sysproxy.Snapshot, pid uint32) []string { return opt.Listeners(pid) }
+	if opt.Listeners == nil {
+		opt.Listeners, listeners = sysproxy.ProcessListeners, (*sysproxy.Snapshot).ProcessListeners
 	}
 	c := &Collector{
-		opt:     opt,
-		local:   local,
-		workers: map[string]*worker{},
-		ledgers: map[string]tally.Ledger{},
-		rescan:  make(chan struct{}, 1),
+		opt:       opt,
+		proxy:     proxy,
+		local:     local,
+		listeners: listeners,
+		workers:   map[string]*worker{},
+		ledgers:   map[string]tally.Ledger{},
+		rescan:    make(chan struct{}, 1),
 	}
 	raw, err := opt.Store.Setting(settingsKey)
 	if err != nil {
@@ -335,11 +387,14 @@ func (c *Collector) Run(ctx context.Context) {
 // sync starts a reader for each source that is there and stops those of
 // the sources that are gone.
 func (c *Collector) sync(ctx context.Context) {
-	proxy := c.opt.Proxy()
-	local := c.local(proxy)
+	// What runs and listens is asked of the system once for all of it.
+	snap := sysproxy.TakeSnapshot()
+	proxy := c.proxy(snap)
+	local := c.local(snap, proxy)
+	proxy.AuthAddr, proxy.AuthKernel = c.authHint(ctx, snap, proxy)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.proxy = proxy
+	c.sys = proxy
 
 	want := map[string]bool{}
 	for _, name := range local {
@@ -359,6 +414,11 @@ func (c *Collector) sync(ctx context.Context) {
 			// since: all it has carried is new.
 			w = &worker{src: src, tracker: newTracker(), fresh: c.scanned}
 			w.status = Status{Key: key, Name: src.Name(), Kernel: kernelOf(src)}
+			if c.opt.AppName != nil {
+				if name := c.opt.AppName(snap, key); name != "" {
+					w.status.Name = name
+				}
+			}
 			c.workers[key] = w
 		} else {
 			src.Close()
@@ -440,7 +500,18 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 		lastAt    time.Time
 		lastUp    int64
 		lastDown  int64
+		// beat is what the read being booked moved, path by path. Its
+		// paths are made only once something moved: a kernel read twice a
+		// second mostly idles.
+		beat pulse
 	)
+	each := func(d tally.Dims, up, down int64) {
+		if beat.moved == nil {
+			beat.moved = make(map[tally.Dims][2]int64, 4)
+		}
+		v := beat.moved[d]
+		beat.moved[d] = [2]int64{v[0] + up, v[1] + down}
+	}
 	wait := func(d time.Duration) bool {
 		t := time.NewTimer(d)
 		defer t.Stop()
@@ -532,14 +603,11 @@ func (c *Collector) read(ctx context.Context, w *worker, src kernel.Source, done
 			c.ledgers[key] = l
 		}
 		// What this read books is also the traffic of this moment.
-		beat := pulse{from: lastAt, to: now, moved: map[tally.Dims][2]int64{}}
+		beat = pulse{from: lastAt, to: now}
 		if lastAt.IsZero() {
 			beat.from = now.Add(-c.opt.Interval)
 		}
-		w.tracker.Each = func(d tally.Dims, up, down int64) {
-			v := beat.moved[d]
-			beat.moved[d] = [2]int64{v[0] + up, v[1] + down}
-		}
+		w.tracker.Each = each
 		w.tracker.ApplyAt(snap, now, l)
 		w.tracker.Each = nil
 		w.beat(beat)
@@ -756,7 +824,7 @@ func (c *Collector) Status() []Status {
 func (c *Collector) Proxy() sysproxy.State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := c.proxy
+	p := c.sys
 	p.TUNs = append([]string(nil), p.TUNs...)
 	return p
 }

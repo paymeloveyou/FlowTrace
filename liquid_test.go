@@ -297,7 +297,7 @@ func TestAppearance(t *testing.T) {
 	a.page = pageSettings
 	tt := ui.NewTester(a.view, 1060, 740)
 	tt.Frame()
-	for _, name := range append([]string{"外观"}, appearanceNames...) {
+	for _, name := range append([]string{"外观"}, appearanceNames()...) {
 		if !tt.HasText(name) {
 			t.Fatalf("the settings have no %q: %q", name, tt.Texts())
 		}
@@ -371,8 +371,7 @@ func TestAppearance(t *testing.T) {
 // than 4.
 func TestConcentric(t *testing.T) {
 	for _, tc := range []struct{ outer, pad, want float32 }{
-		{paneRadius, sidebarPad, 12},
-		{cardRadius, menuPad, 10},
+		{cardRadius, menuPad, 6},
 		{20, 3, 17},
 		{13, 2, 11},
 		{8, 8, 4},
@@ -382,9 +381,9 @@ func TestConcentric(t *testing.T) {
 			t.Errorf("concentric(%v, %v) = %v, want %v", tc.outer, tc.pad, got, tc.want)
 		}
 	}
-	if paneRadius != 20 || cardRadius != 16 || innerRadius != 8 || tipRadius != 12 || cardPad != 16 || inset != 12 {
-		t.Errorf("the tokens: pane %v, card %v, inner %v, tip %v, card pad %v, inset %v",
-			paneRadius, cardRadius, innerRadius, tipRadius, cardPad, inset)
+	if cardRadius != 10 || innerRadius != 6 || tipRadius != 8 || sidebarItemRadius != 8 || cardPad != 16 || inset != 12 || pagePad != 16 || contentMaxWidth != 1160 {
+		t.Errorf("the tokens: card %v, inner %v, tip %v, sidebarItem %v, cardPad %v, inset %v, pagePad %v, maxW %v",
+			cardRadius, innerRadius, tipRadius, sidebarItemRadius, cardPad, inset, pagePad, contentMaxWidth)
 	}
 }
 
@@ -500,54 +499,124 @@ func TestLiquidGlassGlintShader(t *testing.T) {
 	}
 }
 
-// TestBentoAlignment is the grid the panes stand on: the sidebar's pane
-// inset from the window's edges as far as the cards are from one another,
-// its top level with the page's top row and its bottom with the page's;
-// the cards as far from it as from one another. Neither it nor the
-// ranking's table follows the pointer: one moves the window, the other's
-// rows take clicks.
+// TestBentoAlignment checks the Variant A flush-sidebar layout, header-to-card
+// alignment under a hidden Windows title bar, unified 12-column overview grid
+// seams, wide-window centering, and non-glinting ranking table surfaces.
 func TestBentoAlignment(t *testing.T) {
 	panes := watchPanes(t)
 	a, _ := newTestApp(t)
 	const w, h = 1060, 740
 	tt := ui.NewTester(a.view, w, h)
-	tt.Frame()
-	side, ok := lastPane(*panes, glassKindSidebar)
-	if !ok {
-		t.Fatal("no sidebar")
+	*panes = (*panes)[:0]
+	tt.SetTitleBar(ui.TitleBar{Height: 32, Right: 138})
+
+	// The flush docked sidebar no longer floats as a rounded liquidGlass slab,
+	// avoiding corner clashes with Windows 11's 8px/0px window frame.
+	if _, ok := lastPane(*panes, glassKindSidebar); ok {
+		t.Error("expected flush docked sidebar, got floating glassKindSidebar pane")
 	}
-	if want := (ui.Rect{X: inset, Y: inset, W: sidebarWidth, H: h - 2*inset}); side.box != want {
-		t.Errorf("the sidebar's pane is at %v, want %v", side.box, want)
+	// The nav column sits inside the flush sidebar (0..sidebarWidth).
+	nav, ok := tt.Find("页面")
+	if !ok || nav.X != sidebarPad || nav.X+nav.W != sidebarWidth-sidebarPad {
+		t.Errorf("nav bounds = %v, want X=%d..%d", nav, sidebarPad, sidebarWidth-sidebarPad)
 	}
-	if side.glass.HoverGlow {
-		t.Error("the sidebar follows the pointer")
+	// The redundant 1-minute sparkline is removed from the slim status strip.
+	if _, ok := tt.Find("最近一分钟的下载速度"); ok {
+		t.Error("slim status strip should not render the redundant 1-minute sparkline")
 	}
-	// The cards: the first is the live card, under the page's top row.
+
+	// Overview cards: live (12/12), today/month/ring (4+4+4), clock/domains (4+8).
 	var cards []ui.Rect
 	for _, p := range *panes {
 		if p.glass.Kind == glassKindSurface {
 			cards = append(cards, p.box)
 		}
 	}
-	if len(cards) < 4 {
+	if len(cards) < 6 {
 		t.Fatalf("%d cards", len(cards))
 	}
-	left := float32(inset + sidebarWidth + inset)
-	if live := cards[0]; live.X != left || live.Y != inset+rowHeight+gapRow || live.X+live.W != w-inset {
-		t.Errorf("the live card is at %v, want from %v,%v to the right %v in", live, left, inset+rowHeight+gapRow, inset)
+	left := float32(sidebarWidth + pagePad)
+	right := float32(w - pagePad)
+	wantTop := float32(32 + 4 + rowHeight + gapRow)
+	if live := cards[0]; live.X != left || live.Y != wantTop || live.X+live.W != right {
+		t.Errorf("the live card is at %v, want X=%v..%v Y=%v", live, left, right, wantTop)
 	}
-	// The three under it: on its left edge and its right one, inset apart.
-	row := cards[1:4]
-	if row[0].X != left || row[2].X+row[2].W != w-inset {
-		t.Errorf("the row of three spans %v to %v, want %v to %v", row[0].X, row[2].X+row[2].W, left, w-inset)
+
+	// Header title and right-side period control sit below the 32px caption
+	// strip and align flush with the cards' left and right edges (never shifted
+	// left to dodge — □ ×).
+	title, ok := tt.Find("总览")
+	if !ok {
+		t.Fatal("missing page title")
 	}
-	for i := 1; i < 3; i++ {
-		if d := row[i].X - (row[i-1].X + row[i-1].W); d < inset-0.5 || d > inset+0.5 {
-			t.Errorf("cards %d and %d are %.1f apart, want %d", i-1, i, d, inset)
+	// Pick the page title (to the right of sidebar), not the sidebar nav item.
+	if title.X < sidebarWidth {
+		if seg, ok := tt.Find("下方卡片的统计范围"); !ok {
+			t.Fatal("missing period control")
+		} else {
+			if seg.Y < 32 {
+				t.Errorf("period control Y=%v overlaps 32px title bar", seg.Y)
+			}
+			if d := seg.X + seg.W - right; d < -1 || d > 1 {
+				t.Errorf("period control right = %.1f, want %.1f (aligned with cards)", seg.X+seg.W, right)
+			}
 		}
 	}
 
+	// Row 2 (today, month, ring): 4+4+4 equal thirds, inset apart.
+	row2 := cards[1:4]
+	if row2[0].X != left || row2[2].X+row2[2].W != right {
+		t.Errorf("row 2 spans %.1f..%.1f, want %.1f..%.1f", row2[0].X, row2[2].X+row2[2].W, left, right)
+	}
+	for i := 1; i < 3; i++ {
+		if d := row2[i].X - (row2[i-1].X + row2[i-1].W); d < inset-0.5 || d > inset+0.5 {
+			t.Errorf("row 2 cards %d and %d are %.1f apart, want %d", i-1, i, d, inset)
+		}
+	}
+	if d := row2[0].W - row2[2].W; d < -1 || d > 1 {
+		t.Errorf("row 2 unequal thirds: today=%.1f, ring=%.1f", row2[0].W, row2[2].W)
+	}
+
+	// Row 3 (clock 4/12, domains 8/12): left vertical seam aligns with row 2's
+	// first vertical seam to within 0.5px.
+	row3 := cards[4:6]
+	if d := row3[0].W - row2[0].W; d < -0.5 || d > 0.5 {
+		t.Errorf("row 3 clock width %.1f != row 2 today width %.1f (seam misaligned)", row3[0].W, row2[0].W)
+	}
+	if d := row3[1].X - row2[1].X; d < -0.5 || d > 0.5 {
+		t.Errorf("row 3 domains X=%.1f != row 2 month X=%.1f (seam misaligned)", row3[1].X, row2[1].X)
+	}
+	if row3[1].X+row3[1].W != right {
+		t.Errorf("row 3 right=%.1f, want %.1f", row3[1].X+row3[1].W, right)
+	}
+
+	// Wide / fullscreen display: content centers cleanly at contentMaxWidth,
+	// and the header period control stays flush with the centered cards' right edge.
+	*panes = (*panes)[:0]
+	tt.SetSize(1920, 1080)
+	tt.Frame()
+	var wideLive ui.Rect
+	for _, p := range *panes {
+		if p.glass.Kind == glassKindSurface {
+			wideLive = p.box
+			break
+		}
+	}
+	wantWideLeft := float32(sidebarWidth) + (1920-sidebarWidth-contentMaxWidth)/2
+	if d := wideLive.W - contentMaxWidth; d < -1 || d > 1 {
+		t.Errorf("fullscreen live card width = %.1f, want %d", wideLive.W, contentMaxWidth)
+	}
+	if d := wideLive.X - wantWideLeft; d < -1 || d > 1 {
+		t.Errorf("fullscreen live card X = %.1f, want %.1f (centered)", wideLive.X, wantWideLeft)
+	}
+	if seg, ok := tt.Find("下方卡片的统计范围"); !ok {
+		t.Fatal("missing period control in fullscreen")
+	} else if d := seg.X + seg.W - (wideLive.X + wideLive.W); d < -1 || d > 1 {
+		t.Errorf("fullscreen period control right = %.1f, want %.1f", seg.X+seg.W, wideLive.X+wideLive.W)
+	}
+
 	// The ranking's table has no glint; the cards round it do.
+	tt.SetSize(w, h)
 	*panes = (*panes)[:0]
 	if err := tt.Click("排行"); err != nil {
 		t.Fatal(err)

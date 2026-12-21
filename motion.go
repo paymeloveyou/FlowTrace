@@ -75,7 +75,7 @@ func (a *app) setCalm(on bool) {
 		v = "1"
 	}
 	if err := a.st.SetSetting(calmSetting, v); err != nil {
-		a.settingsErr = "保存设置失败：" + err.Error()
+		a.settingsErr = tr("保存设置失败：", "Could not save the setting: ") + err.Error()
 	}
 }
 

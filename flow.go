@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/egoist/mygo/ui"
@@ -168,7 +169,7 @@ func (a *app) flow(c *ui.Context) {
 		}
 		return a.nodeColor(l, n.Node, n.Proxied)
 	}
-	period := periodLabels[a.flowPeriod]
+	period := periodLabels()[a.flowPeriod]
 	// The flow chosen, drawn once the answer is of it.
 	pair := a.form.pair()
 	var m flowModel
@@ -178,20 +179,28 @@ func (a *app) flow(c *ui.Context) {
 	// What a name of a side shows as.
 	show := func(d store.Dim, name string) string {
 		if name == otherName {
-			return name
+			return tr("其他", "Others")
 		}
 		return displayName(d, name)
 	}
-	a.frame(c, false, func() { a.flowBar(c) }, func() {
-		if (pair.From == store.DimProcess || pair.To == store.DimProcess) && !a.col.ProcessTracking() {
-			a.processHint(c)
+	a.frameOf(c, false, flowMaxWidth, func() { a.flowBar(c) }, func() {
+		if pair.From == store.DimProcess || pair.To == store.DimProcess {
+			// Whether any process is told: the side of the processes names one.
+			side := m.left
+			if pair.To == store.DimProcess {
+				side = m.right
+			}
+			named := slices.ContainsFunc(side, func(n flowNode) bool { return n.Name != "" && n.Name != otherName })
+			if msg, canEnable := processHintKind(a.data.status, a.col.ProcessTracking(), named); msg != "" {
+				a.processHint(c, msg, canEnable)
+			}
 		}
 		card(c).Grow(1).Basis(0).Children(func() {
 			ui.Column(c).Gap(4).Children(func() {
 				kicker(c, pair.name()+" · "+period)
 				headline(c, flowHeadline(m, pair, a.hotGet("link"), a.hotGet("left"), a.hotGet("right")))
 			})
-			box := ui.Box(c).Grow(1).Basis(0).MinHeight(240).Label(dimNames[pair.From] + "到" + dimNames[pair.To] + "的流量")
+			box := ui.Box(c).Grow(1).Basis(0).MinHeight(240).Label(dimName(pair.From) + tr("到", " to ") + dimName(pair.To) + tr("的流量", " traffic"))
 			b := box.Bounds()
 			local := ui.Rect{W: b.W, H: b.H}
 			if b.W > 0 {
@@ -233,7 +242,7 @@ func (a *app) flow(c *ui.Context) {
 			t := a.drawn
 			box.Draw(func(p *ui.Painter, r ui.Rect) {
 				if m.total == 0 {
-					span := ui.Span{Text: "这段时间没有流量", Size: 13, Color: l.mute}
+					span := ui.Span{Text: tr("这段时间没有流量", "No traffic in this period"), Size: 13, Color: l.mute}
 					w, h := p.MeasureText(0, span)
 					p.RichText(r.X+(r.W-w)/2, r.Y+(r.H-h)/2, 0, span)
 					return
@@ -345,10 +354,10 @@ func (a *app) flow(c *ui.Context) {
 					}
 					p.RichText(x, r.Y+4, 0, span)
 				}
-				col(dimNames[pair.From], x0+10, true)
-				col(dimNames[pair.To], x1, false)
+				col(dimName(pair.From), x0+10, true)
+				col(dimName(pair.To), x1, false)
 			})
-			note(c, "带子越宽流量越多。点一条带子或一端的名称，到排行里看它的明细。").FontSize(11)
+			note(c, tr("带子越宽流量越多。点一条带子或一端的名称，到排行里看它的明细。", "The wider a band, the more traffic. Click a band or a name at either end to see its details in Ranking.")).FontSize(11)
 		})
 		a.errorLine(c)
 	})
@@ -375,7 +384,7 @@ func boolf(b bool, v float32) float32 {
 func flowHeadline(m flowModel, pair flowPair, link, left, right int) string {
 	show := func(d store.Dim, name string) string {
 		if name == otherName {
-			return name
+			return tr("其他", "Others")
 		}
 		return displayName(d, name)
 	}
@@ -385,17 +394,17 @@ func flowHeadline(m flowModel, pair flowPair, link, left, right int) string {
 	}
 	switch {
 	case m.total == 0:
-		return "这段时间没有流量"
+		return tr("这段时间没有流量", "No traffic in this period")
 	case link >= 0:
 		k := m.links[link]
-		return fmt.Sprintf("%s → %s：%s，占 %s", show(pair.From, m.left[k.From].Name), show(pair.To, m.right[k.To].Name),
+		return fmt.Sprintf(tr("%s → %s：%s，占 %s", "%s → %s: %s, %s"), show(pair.From, m.left[k.From].Name), show(pair.To, m.right[k.To].Name),
 			formatBytes(k.Bytes), formatShare(k.Bytes, m.total))
 	case left >= 0:
 		n := m.left[left]
-		return fmt.Sprintf("%s：%s，去往 %d 个%s", show(pair.From, n.Name), formatBytes(n.Bytes), n.Peers, dimNames[pair.To])
+		return fmt.Sprintf(tr("%s：%s，去往 %d 个%s", "%s: %s, to %d %s"), show(pair.From, n.Name), formatBytes(n.Bytes), n.Peers, dimNoun(pair.To))
 	case right >= 0:
 		n := m.right[right]
-		return fmt.Sprintf("%s：%s，来自 %d 个%s", show(pair.To, n.Name), formatBytes(n.Bytes), n.Peers, dimNames[pair.From])
+		return fmt.Sprintf(tr("%s：%s，来自 %d 个%s", "%s: %s, from %d %s"), show(pair.To, n.Name), formatBytes(n.Bytes), n.Peers, dimNoun(pair.From))
 	}
 	if pair.To != store.DimNode {
 		// The widest band: where most of it went.
@@ -406,13 +415,13 @@ func flowHeadline(m flowModel, pair flowPair, link, left, right int) string {
 			}
 		}
 		if most.Bytes == 0 {
-			return "合计 " + formatBytes(m.total)
+			return tr("合计 ", "Total ") + formatBytes(m.total)
 		}
-		return fmt.Sprintf("最宽的一条：%s → %s，占 %s", show(pair.From, m.left[most.From].Name),
+		return fmt.Sprintf(tr("最宽的一条：%s → %s，占 %s", "Widest band: %s → %s, %s"), show(pair.From, m.left[most.From].Name),
 			show(pair.To, m.right[most.To].Name), formatShare(most.Bytes, m.total))
 	}
 	direct := m.total - m.proxied
-	s := formatShare(direct, m.total) + " 直连"
+	s := formatShare(direct, m.total) + tr(" 直连", " direct")
 	// The node most of the proxied traffic took.
 	var best flowNode
 	for _, n := range m.right {
@@ -421,7 +430,7 @@ func flowHeadline(m flowModel, pair flowPair, link, left, right int) string {
 		}
 	}
 	if m.proxied > 0 && best.Bytes > 0 {
-		s += fmt.Sprintf("；代理流量有 %s 走 %s", formatShare(min(best.Bytes, m.proxied), m.proxied), best.Name)
+		s += fmt.Sprintf(tr("；代理流量有 %s 走 %s", "; %s of proxied traffic went via %s"), formatShare(min(best.Bytes, m.proxied), m.proxied), best.Name)
 	}
 	return s
 }

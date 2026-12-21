@@ -69,7 +69,10 @@ const (
 	rangeCustom
 )
 
-var rangeNames = []string{"今天", "昨天", "近 7 天", "近 30 天", "本月", "上月", "全部", "自定义"}
+func rangeNames() []string {
+	return []string{tr("今天", "Today"), tr("昨天", "Yesterday"), tr("近 7 天", "Last 7 days"), tr("近 30 天", "Last 30 days"),
+		tr("本月", "This month"), tr("上月", "Last month"), tr("全部", "All time"), tr("自定义", "Custom")}
+}
 
 func midnight(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
@@ -129,7 +132,7 @@ func barsOf(points []store.Point, hourly bool) []bar {
 		for _, p := range points {
 			label := p.Start.Format("2006-01")
 			if n := len(out); n == 0 || out[n-1].Label != label {
-				out = append(out, bar{Label: label, Title: p.Start.Format("2006 年 1 月")})
+				out = append(out, bar{Label: label, Title: p.Start.Format(tr("2006 年 1 月", "Jan 2006"))})
 			}
 			b := &out[len(out)-1]
 			b.Proxy = sum(b.Proxy, p.Proxy)
@@ -144,16 +147,21 @@ func barsOf(points []store.Point, hourly bool) []bar {
 		out[i].Totals = p.Totals
 		if hourly {
 			out[i].Label = p.Start.Format("15:00")
-			out[i].Title = p.Start.Format("1 月 2 日 15:00") + "–" + p.Start.Add(time.Hour).Format("15:00")
+			out[i].Title = p.Start.Format(tr("1 月 2 日 15:00", "Jan 2 15:00")) + "–" + p.Start.Add(time.Hour).Format("15:00")
 		} else {
 			out[i].Label = p.Start.Format("1/2")
-			out[i].Title = p.Start.Format("2006 年 1 月 2 日 ") + weekdays[p.Start.Weekday()]
+			out[i].Title = dayTitle(p.Start)
 		}
 	}
 	return out
 }
 
-var weekdays = [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+func weekdays() []string {
+	if english.Load() {
+		return []string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+	}
+	return []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+}
 
 func sum(a, b store.Amount) store.Amount {
 	return store.Amount{Upload: a.Upload + b.Upload, Download: a.Download + b.Download, Conns: a.Conns + b.Conns}
@@ -226,5 +234,5 @@ func formatChange(now, then int64) (s string, ok bool) {
 	case p <= -0.5:
 		return fmt.Sprintf("−%.0f%%", -p), true
 	}
-	return "持平", true
+	return tr("持平", "Flat"), true
 }

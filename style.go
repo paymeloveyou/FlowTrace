@@ -37,35 +37,37 @@ import (
 // the ink of the theme at one strength or another.
 //
 // One scale of space holds everywhere: 8 between the controls of a row, 12
-// between rows, between cards and from the window's edges, the sidebar's
-// pane too, so that its top and bottom are level with the page's; 16
-// inside a card, on every side. A row of controls is 40 high over the
-// window and 32 on a card.
+// between rows and between cards, 16 from the page's outer edges and inside
+// a card on every side. The sidebar docks flush against the window's left,
+// top and bottom edges so its silhouette never fights Windows 11's 8px
+// window corners or 0px maximized corners, while a dedicated title strip
+// above the page header keeps header controls aligned with the cards below
+// and clear of window caption buttons. On wide and fullscreen displays the
+// page header and body share a centered contentMaxWidth column.
 //
-// Corners are concentric: what lies inside a rounded thing, so far in, is
-// rounded by its radius less that (concentric), so that the two curves
-// run side by side. The sidebar's pane is 20 round and holds its items 8
-// in, at 12; a card, a table, a menu are 16 round, and the items of a menu
-// 6 in at 10; what is set inside a card, as a tile of a treemap, is 8
-// round at the most; a pill (a button, a field, a badge) is round at
-// half its height, and the drop inside a pill concentric with it; a tip
-// over a chart is 12 round.
+// Corners stay restrained and concentric with the 8px Windows 11 window
+// frame: cards, tables and menus are 10 round (items inside a menu 4 in at
+// 6), nav items and the slim sidebar status strip are 8 round, tiles inside
+// a card are 6 round at most, tooltips are 8 round, and pills are round at
+// half their height.
 const (
-	gapItem      = 8
-	gapRow       = 12
-	inset        = 12 // between cards, and from the window's edge
-	padding      = 16
-	cardPad      = 16 // inside a card, on every side
-	rowHeight    = 40
-	compact      = 32
-	sidebarWidth = 200
-	sidebarPad   = 8 // inside the sidebar's pane
+	gapItem           = 8
+	gapRow            = 12
+	inset             = 12   // between cards, and vertical gaps
+	pagePad           = 16   // left, right, and bottom breathing room around page content
+	contentMaxWidth   = 1160 // centered readable measure in wide and fullscreen windows
+	padding           = 16
+	cardPad           = 16 // inside a card, on every side
+	rowHeight         = 36
+	compact           = 32
+	sidebarWidth      = 200
+	sidebarPad        = 10 // inside the docked sidebar
+	sidebarItemRadius = 8  // nav items and compact status strip inside the sidebar
 
-	paneRadius  = 20 // the sidebar's pane
-	cardRadius  = 16 // a card, a table, a menu
-	innerRadius = 8  // what is set inside a card, at the most
-	tipRadius   = 12 // a tip or a hint over the page
-	menuPad     = 6  // round the items of a menu
+	cardRadius  = 10 // a card, a table, a menu
+	innerRadius = 6  // what is set inside a card, at the most
+	tipRadius   = 8  // a tip or a hint over the page
+	menuPad     = 4  // round the items of a menu
 )
 
 // concentric is the radius of what lies pad inside a thing rounded by
@@ -198,7 +200,7 @@ var (
 		line: ui.RGBA(24, 22, 18, 0.075), faint: ui.RGBA(24, 22, 18, 0.045),
 		hover: ui.RGBA(24, 22, 18, 0.038), press: ui.RGBA(24, 22, 18, 0.07),
 		tint: 0.14, halo: 0.06,
-		heat:    [6]ui.Color{ui.RGBA(28, 26, 22, 0.06), ui.Hex("#dce2f7"), ui.Hex("#b5c2ee"), ui.Hex("#899de2"), ui.Hex("#5f78d6"), ui.Hex("#3b50b4")},
+		heat:    [6]ui.Color{ui.RGBA(28, 26, 22, 0.06), ui.Hex("#bcc9f3"), ui.Hex("#92a4e7"), ui.Hex("#697eda"), ui.Hex("#485ac0"), ui.Hex("#2f3b97")},
 		hues:    [trendHues]ui.Color{ui.Hex("#4b64cf"), ui.Hex("#2494a6"), ui.Hex("#c4566c"), ui.Hex("#8468cc"), ui.Hex("#2d8f6b")},
 		surface: ui.Hex("#f6f5f1"),
 	}
@@ -555,7 +557,7 @@ func searchField(c *ui.Context, key any, query *string, ref *ui.Handle, placehol
 		clear := in.Shortcut(0, ui.KeyEscape) && *query != ""
 		if *query != "" {
 			b := ui.ButtonBase(c.Key("clear")).Size(h-8, h-8).Radius((h - 8) / 2).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).
-				Label("清除搜索").Tooltip("清除搜索")
+				Label(tr("清除搜索", "Clear search")).Tooltip(tr("清除搜索", "Clear search"))
 			if b.Hovered() {
 				b.Background(l.hover)
 			}

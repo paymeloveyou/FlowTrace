@@ -131,7 +131,7 @@ func (a *app) syncNodeSlots(active []string) {
 	}
 	a.slotsKept = kept
 	if err := a.st.SetSetting(nodeSlotsSetting, kept); err != nil {
-		a.settingsErr = "保存设置失败：" + err.Error()
+		a.settingsErr = tr("保存设置失败：", "Could not save the setting: ") + err.Error()
 	}
 }
 
@@ -207,14 +207,14 @@ type exitPart struct {
 	nodes     int // how many nodes it is, when several as one
 }
 
-const directName = "直连"
+func directName() string { return tr("直连", "Direct") }
 
 // otherProxies names several proxy nodes as one.
 func otherProxies(n int) string {
 	if n <= 0 {
-		return "其他代理"
+		return tr("其他代理", "Other proxies")
 	}
-	return fmt.Sprintf("其他 %d 个代理", n)
+	return fmt.Sprintf(tr("其他 %d 个代理", "%d other proxies"), n)
 }
 
 // exitParts sorts traffic by the node it left by: proxied is the bytes each
@@ -255,13 +255,13 @@ func (a *app) exitParts(l *look, proxied map[string]int64, direct int64) []exitP
 			rest.name, rest.nodes = only, 0
 		case rest.nodes == 1:
 			// Proxied, by a node that is not known.
-			rest.name, rest.nodes = "代理", 0
+			rest.name, rest.nodes = tr("代理", "Proxy"), 0
 			rest.color, rest.hi = l.proxy, l.proxyHi
 		}
 		parts = append(parts, rest)
 	}
 	if direct > 0 {
-		parts = append(parts, exitPart{name: directName, bytes: direct, color: l.direct, hi: l.directHi, direct: true})
+		parts = append(parts, exitPart{name: directName(), bytes: direct, color: l.direct, hi: l.directHi, direct: true})
 	}
 	return parts
 }

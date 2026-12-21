@@ -17,12 +17,12 @@ import (
 func (a *app) overview(c *ui.Context) {
 	d := &a.data
 	a.frame(c, true, func() {
-		pageTitle(c, "总览")
+		pageTitle(c, tr("总览", "Overview"))
 		if d.hasFirst {
-			note(c, "自 "+d.first.Format("2006 年 1 月 2 日")+" 起记录").NoWrap().Padding(4, 0, 0, 4)
+			note(c, fmt.Sprintf(tr("自 %s 起记录", "Recording since %s"), d.first.Format(tr("2006 年 1 月 2 日", "Jan 2, 2006")))).NoWrap().Padding(4, 0, 0, 4)
 		}
 		ui.Spacer(c)
-		glassSegmented(c, "period", &a.period, rowHeight, periodNames...).Label("下方卡片的统计范围")
+		glassSegmented(c, "period", &a.period, rowHeight, periodNames()...).Label(tr("下方卡片的统计范围", "Range of the cards below"))
 	}, func() {
 		a.liveCard(c)
 		ui.Row(c).Gap(inset).AlignItems(ui.Stretch).Children(func() {
@@ -35,8 +35,8 @@ func (a *app) overview(c *ui.Context) {
 			a.domainsCard(c)
 		})
 		ui.Row(c).Gap(inset).AlignItems(ui.Stretch).Children(func() {
-			a.barList(c, "节点", iconNode, store.DimNode, d.ov.nodes, d.ov.nodeSpark)
-			a.barList(c, "策略组", iconGroup, store.DimGroup, d.ov.groups, d.ov.groupSpark)
+			a.barList(c, tr("节点", "Node"), iconNode, store.DimNode, d.ov.nodes, d.ov.nodeSpark)
+			a.barList(c, tr("策略组", "Group"), iconGroup, store.DimGroup, d.ov.groups, d.ov.groupSpark)
 		})
 		a.errorLine(c)
 	})
@@ -73,9 +73,9 @@ func (a *app) liveCard(c *ui.Context) {
 			listed = listed || !s.Aggregate
 		}
 	}
-	connections := fmt.Sprintf("%d 条连接", open)
+	connections := counted(open, "%d 条连接", "%d connection", "%d connections")
 	if !listed {
-		connections = "按出站统计"
+		connections = tr("按出站统计", "By outbound")
 	}
 	var proxy, direct float64
 	for _, s := range live {
@@ -85,32 +85,32 @@ func (a *app) liveCard(c *ui.Context) {
 	// cardPad in on every side as every card, its figures on the line the
 	// cards under it start theirs on, and a hairline between them and the
 	// chart.
-	card(c).Height(252).Gap(0).Label("此刻").Children(func() {
+	card(c).Height(252).Gap(0).Label(tr("此刻", "Now")).Children(func() {
 		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 			ui.Column(c).Width(212).Shrink(0).Padding(0, cardPad, 0, 0).Gap(4).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Icon(c, iconLive).Size(16, 16).TextColor(l.mute)
-					kicker(c, "此刻")
+					kicker(c, tr("此刻", "Now"))
 				})
 				ui.Box(c).Height(10)
 				v, u := splitRate(down)
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Label("下载 " + v + " " + u).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Label(tr("下载 ", "Download ") + v + " " + u).Children(func() {
 					figure(c, v, u, 42)
 					ui.Icon(c, iconDown).Size(18, 18)
 				})
 				v, u = splitRate(up)
-				ui.Row(c).Gap(5).AlignItems(ui.Baseline).Label("上传 " + v + " " + u).Children(func() {
+				ui.Row(c).Gap(5).AlignItems(ui.Baseline).Label(tr("上传 ", "Upload ") + v + " " + u).Children(func() {
 					num(c, v).FontSize(22).FontWeight(600)
-					ui.Text(c, u+" 上传").FontSize(13).TextColor(l.mute).NoWrap()
+					ui.Text(c, u+tr(" 上传", " up")).FontSize(13).TextColor(l.mute).NoWrap()
 				})
 				ui.Box(c).Height(6)
 				switch len(names) {
 				case 0:
-					note(c, "等待内核运行…")
+					note(c, tr("等待内核运行…", "Waiting for a kernel…"))
 				case 1:
-					note(c, connections+"，来自 "+names[0]).SingleLine()
+					note(c, connections+tr("，来自 ", " from ")+names[0]).SingleLine()
 				default:
-					note(c, fmt.Sprintf("%s，来自 %d 个内核", connections, len(names))).SingleLine()
+					note(c, fmt.Sprintf(tr("%s，来自 %d 个内核", "%s from %d kernels"), connections, len(names))).SingleLine()
 				}
 				ui.Spacer(c)
 				// How the last five minutes left: proxied, or direct, each a
@@ -133,14 +133,14 @@ func (a *app) liveCard(c *ui.Context) {
 					ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 							dot(c, l.proxy)
-							num(c, "代理 "+percent(share)).FontSize(12)
+							num(c, tr("代理 ", "Proxy ")+percent(share)).FontSize(12)
 						})
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 							dot(c, l.direct)
-							num(c, "直连 "+percent(1-share)).FontSize(12)
+							num(c, tr("直连 ", "Direct ")+percent(1-share)).FontSize(12)
 						})
 					})
-					note(c, "近 5 分钟").FontSize(11)
+					note(c, tr("近 5 分钟", "Last 5 min")).FontSize(11)
 				}
 			})
 			ui.Box(c).Width(1).Shrink(0).Margin(4, 0).Background(l.line)
@@ -183,7 +183,7 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 		}
 		return s * 1.08
 	}
-	box := ui.Box(c).Label("最近 5 分钟的速度")
+	box := ui.Box(c).Label(tr("最近 5 分钟的速度", "Speed over the last 5 minutes"))
 	hover := -1
 	if x, _, over := box.PointerPosition(); over && n > 1 {
 		b := box.Bounds()
@@ -202,23 +202,37 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 			dp[i] = ui.Point{X: xAt(i), Y: mid - float32(down[i])/s}
 			upPts[i] = ui.Point{X: xAt(i), Y: mid + float32(up[i])/s}
 		}
-		traceArea(p, dp, mid, l.live, 0.26, t)
-		traceArea(p, upPts, mid, l.liveUp, 0.24, t)
-		p.Line(area.X, mid, area.X+area.W, mid, 1, l.line)
+		// Its marks change at every second, so none is a path, whose mask
+		// would be rasterized anew each time (see fillCircle): the lines go
+		// through points along their curves, and the areas and the halo
+		// are filled in columns under and around them. Drawing in, all of
+		// it goes as far as the line has reached.
+		var downs, ups []ui.Point
+		until := area.X + area.W + 1
 		if n > 1 && t > 0 {
-			glowStroke(p, curve(dp).Trim(0, t), 1.8, l.live, l.halo)
-			p.StrokePath(curve(upPts).Trim(0, t), 1.4, l.liveUp)
+			if t < 1 {
+				until = reach(dp, t)
+			}
+			downs, ups = splinePoints(nil, dp, until, 1.5), splinePoints(nil, upPts, until, 1.5)
+			fadeColumns(p, downs, mid, l.live, 0.26)
+			fadeColumns(p, ups, mid, l.liveUp, 0.24)
+		}
+		p.Line(area.X, mid, area.X+area.W, mid, 1, l.line)
+		if len(downs) > 0 {
+			haloColumns(p, downs, 1.8*5, l.live.Alpha(l.halo))
+			polyline(p, splinePoints(downs, dp, until, 4), 1.8, l.live)
+			polyline(p, splinePoints(ups, upPts, until, 4), 1.4, l.liveUp)
 			if k := tail(t); k > 0 {
 				end := dp[n-1]
-				p.FillPath((&ui.Path{}).Circle(end.X, end.Y, 9*k), l.live.Alpha(l.halo))
-				p.FillPath((&ui.Path{}).Circle(end.X, end.Y, 3.5*k), l.live)
+				fillCircle(p, end.X, end.Y, 9*k, l.live.Alpha(l.halo))
+				fillCircle(p, end.X, end.Y, 3.5*k, l.live)
 			}
 		}
 		if hover >= 0 {
 			x := xAt(hover)
 			p.Line(x, area.Y-8, x, area.Y+area.H, 1, l.mute.Alpha(0.5))
-			p.FillPath((&ui.Path{}).Circle(x, dp[hover].Y, 3.5), l.live)
-			p.FillPath((&ui.Path{}).Circle(x, upPts[hover].Y, 3), l.liveUp)
+			fillCircle(p, x, dp[hover].Y, 3.5, l.live)
+			fillCircle(p, x, upPts[hover].Y, 3, l.liveUp)
 		}
 		label := func(x, y float32, s string, end bool) {
 			span := ui.Span{Text: s, Size: 11, Color: l.mute}
@@ -228,11 +242,11 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 			}
 			p.RichText(x, y, 0, span)
 		}
-		label(area.X, area.Y+area.H+10, "5 分钟前", false)
-		label(area.X+area.W, area.Y+area.H+10, "现在", true)
-		label(area.X+area.W, area.Y-22, "下载", true)
+		label(area.X, area.Y+area.H+10, tr("5 分钟前", "5 min ago"), false)
+		label(area.X+area.W, area.Y+area.H+10, tr("现在", "now"), true)
+		label(area.X+area.W, area.Y-22, tr("下载", "Download"), true)
 		x, y := uploadLabelAt(p, upPts, area, mid)
-		label(x, y, "上传", true)
+		label(x, y, tr("上传", "Upload"), true)
 	})
 	box.Children(func() {
 		if hover < 0 {
@@ -250,8 +264,8 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 		ui.Box(c).Absolute().Top(6).Left(left).Width(w).PassThrough().Children(func() {
 			tip(c, func() {
 				num(c, at.Format("15:04:05")).FontSize(12).FontWeight(600)
-				tipLine(c, ui.Color{}, "下载", formatRate(down[hover]))
-				tipLine(c, ui.Color{}, "上传", formatRate(up[hover]))
+				tipLine(c, ui.Color{}, tr("下载", "Download"), formatRate(down[hover]))
+				tipLine(c, ui.Color{}, tr("上传", "Upload"), formatRate(up[hover]))
 			})
 		})
 	})
@@ -263,7 +277,7 @@ func (a *app) liveChart(c *ui.Context, live []collector.Rate) ui.Element {
 // the uploads where they reach down there, never on them nor on the labels
 // under the chart; else as far right as that can be.
 func uploadLabelAt(p *ui.Painter, up []ui.Point, area ui.Rect, mid float32) (x, y float32) {
-	w, h := p.MeasureText(0, ui.Span{Text: "上传", Size: 11})
+	w, h := p.MeasureText(0, ui.Span{Text: tr("上传", "Upload"), Size: 11})
 	lowest := area.Y + area.H + 6 // the labels under the chart start 10 under it
 	for x = area.X + area.W; x-w >= area.X; x -= 8 {
 		y = mid + 5
@@ -301,19 +315,19 @@ func (a *app) todayCard(c *ui.Context) {
 	l := lookOf(c.Theme())
 	ov := &a.data.ov
 	today := ov.today.All().Bytes()
-	card(c).Grow(3).Basis(0).MinWidth(0).Label("今天").Children(func() {
-		kicker(c, "今天")
+	card(c).Grow(1).Basis(0).MinWidth(0).Label(tr("今天", "Today")).Children(func() {
+		kicker(c, tr("今天", "Today"))
 		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Children(func() {
 			v, u := splitBytes(today)
 			figure(c, v, u, 34)
 			ui.Spacer(c)
 			if s, ok := formatChange(today, ov.yesterdaySoFar.All().Bytes()); ok {
-				badge(c, s+" 比昨天此时")
+				badge(c, s+tr(" 比昨天此时", " vs. yesterday"))
 			}
 		})
 		hour := a.now().Hour()
 		t := a.drawn
-		ui.Box(c).Height(76).Label("今天和昨天每小时的流量").Draw(func(p *ui.Painter, r ui.Rect) {
+		ui.Box(c).Height(76).Label(tr("今天和昨天每小时的流量", "Traffic per hour, today and yesterday")).Draw(func(p *ui.Painter, r ui.Rect) {
 			if len(ov.todayHours) < 24 {
 				return
 			}
@@ -343,12 +357,12 @@ func (a *app) todayCard(c *ui.Context) {
 			traceArea(p, pts, r.Y+r.H, l.ink, 0.2, t)
 			glowStroke(p, curve(pts).Trim(0, t), 1.6, l.ink, l.halo)
 			end := pts[len(pts)-1]
-			p.FillPath((&ui.Path{}).Circle(end.X, end.Y, 3*tail(t)), l.ink)
+			fillCircle(p, end.X, end.Y, 3*tail(t), l.ink)
 		})
 		ui.Row(c).Children(func() {
-			note(c, "0 时").FontSize(11)
+			note(c, tr("0 时", "0:00")).FontSize(11)
 			ui.Spacer(c)
-			note(c, "虚线：昨天").FontSize(11)
+			note(c, tr("虚线：昨天", "Dashed: yesterday")).FontSize(11)
 		})
 	})
 }
@@ -361,8 +375,8 @@ func (a *app) monthCard(c *ui.Context) {
 	month := ov.month.All().Bytes()
 	now := a.now()
 	end := ov.monthStart.AddDate(0, 1, 0)
-	card(c).Grow(3).Basis(0).MinWidth(0).Label("本月").Children(func() {
-		kicker(c, "本月")
+	card(c).Grow(1).Basis(0).MinWidth(0).Label(tr("本月", "This month")).Children(func() {
+		kicker(c, tr("本月", "This month"))
 		ui.Row(c).Gap(gapRow).AlignItems(ui.Center).Children(func() {
 			v, u := splitBytes(month)
 			figure(c, v, u, 34)
@@ -375,12 +389,12 @@ func (a *app) monthCard(c *ui.Context) {
 					}
 				}
 				if s, ok := formatChange(month, last); ok {
-					badge(c, s+" 比上月同期")
+					badge(c, s+tr(" 比上月同期", " vs. last month"))
 				}
 			}
 		})
 		t := a.drawn
-		ui.Box(c).Height(76).Label("本月和上月逐日累计的流量").Draw(func(p *ui.Painter, r ui.Rect) {
+		ui.Box(c).Height(76).Label(tr("本月和上月逐日累计的流量", "Running traffic of this month and last")).Draw(func(p *ui.Painter, r ui.Rect) {
 			days := max(int(end.Sub(ov.monthStart).Hours()/24+0.5), len(ov.lastMonthDays), 2)
 			cum := func(v []int64) []int64 {
 				out := make([]int64, len(v))
@@ -423,19 +437,19 @@ func (a *app) monthCard(c *ui.Context) {
 					glowStroke(p, curve(pts).Trim(0, t), 1.8, l.ink, l.halo)
 				}
 				e := pts[len(pts)-1]
-				p.FillPath((&ui.Path{}).Circle(e.X, e.Y, 3*tail(t)), l.ink)
+				fillCircle(p, e.X, e.Y, 3*tail(t), l.ink)
 			}
 		})
 		ui.Row(c).Gap(gapItem).Children(func() {
 			// Where the month is heading, once a day of it shows the pace.
 			if elapsed := now.Sub(ov.monthStart); elapsed >= 24*time.Hour && month > 0 {
 				proj := float64(month) * end.Sub(ov.monthStart).Seconds() / elapsed.Seconds()
-				note(c, "按目前速度，月底约 "+formatBytes(int64(proj))).FontSize(11).SingleLine()
+				note(c, fmt.Sprintf(tr("按目前速度，月底约 %s", "~%s by month end"), formatBytes(int64(proj)))).FontSize(11).SingleLine()
 			} else {
-				note(c, "1 日").FontSize(11)
+				note(c, tr("1 日", "1st")).FontSize(11)
 			}
 			ui.Spacer(c)
-			note(c, "虚线：上月").FontSize(11).NoWrap()
+			note(c, tr("虚线：上月", "Dashed: last month")).FontSize(11).NoWrap()
 		})
 	})
 }
@@ -473,10 +487,10 @@ func (a *app) ringCard(c *ui.Context) {
 	for _, part := range parts {
 		whole += part.bytes
 	}
-	card(c).Grow(2).Basis(0).MinWidth(0).Label("代理与直连").Children(func() {
-		kicker(c, "代理与直连 · "+periodLabels[a.period]).SingleLine()
+	card(c).Grow(1).Basis(0).MinWidth(0).Label(tr("代理与直连", "Proxy and direct")).Children(func() {
+		kicker(c, tr("代理与直连 · ", "Proxy and direct · ")+periodLabels()[a.period]).SingleLine()
 		t := float64(a.drawn)
-		ui.Box(c).Height(116).Label("各出口节点的份额").Draw(func(p *ui.Painter, r ui.Rect) {
+		ui.Box(c).Height(116).Label(tr("各出口节点的份额", "Share of each exit node")).Draw(func(p *ui.Painter, r ui.Rect) {
 			cx, cy := r.X+r.W/2, r.Y+r.H/2
 			rr := min(r.H/2-8, r.W/2-10)
 			const width = 10
@@ -515,18 +529,18 @@ func (a *app) ringCard(c *ui.Context) {
 			value := ui.Span{Text: percent(share), Size: 24, Weight: figureWeight, Color: l.ink, Features: "tnum"}
 			w, h := p.MeasureText(0, value)
 			p.RichText(cx-w/2, cy-h/2-7, 0, value)
-			name := ui.Span{Text: "代理", Size: 11, Color: l.mute}
+			name := ui.Span{Text: tr("代理", "Proxy"), Size: 11, Color: l.mute}
 			w2, _ := p.MeasureText(0, name)
 			p.RichText(cx-w2/2, cy+h/2-5, 0, name)
 		})
 		ui.Column(c).Gap(2).Children(func() {
 			if len(parts) == 0 {
-				note(c, "这段时间没有流量").FontSize(11)
+				note(c, tr("这段时间没有流量", "No traffic in this period")).FontSize(11)
 				return
 			}
 			for i, part := range exitLegend(l, parts, ringLegend) {
 				value := formatBytes(part.bytes)
-				ui.Row(c.Key(i)).Gap(6).AlignItems(ui.Center).Label("出口 " + part.name + " " + value).Children(func() {
+				ui.Row(c.Key(i)).Gap(6).AlignItems(ui.Center).Label(tr("出口 ", "Exit ") + part.name + " " + value).Children(func() {
 					dot(c, part.color)
 					name := ui.Text(c, part.name).FontSize(11).SingleLine().TruncateMiddle().Grow(1).Basis(0).MinWidth(0)
 					// A node is named in ink; the kinds, as before, quieter.
@@ -582,34 +596,36 @@ func (a *app) clockCard(c *ui.Context) {
 		return r0 + (r1-r0)*float32(math.Sqrt(float64(v)/float64(top)))
 	}
 	hover := a.hotGet("clock")
-	day := "今天"
+	day := tr("今天", "Today")
 	if a.period > 0 {
-		day = "平均每天"
+		day = tr("平均每天", "Average day")
 	}
-	card(c).Grow(5).Basis(0).MinWidth(0).Label("一天里的流量").Children(func() {
+	// 4/12 of the grid: matches todayCard's width so the vertical seam aligns
+	// cleanly down the overview page.
+	card(c).Grow(1).Basis(0).MinWidth(0).Label(tr("一天里的流量", "Traffic by hour")).Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
-			cardTop(c, "一天里的流量 · "+periodLabels[a.period], func() {
-				segmented(c, "clockForm", &a.form.Clock, 26, clockFormNames...).Label("一天里的流量：显示方式")
+			cardTop(c, tr("一天里的流量 · ", "Traffic by hour · ")+periodLabels()[a.period], func() {
+				segmented(c, "clockForm", &a.form.Clock, 26, clockFormNames()...).Label(tr("一天里的流量：显示方式", "Traffic by hour: view"))
 			})
 			switch {
 			case hover >= 0:
 				v := ov.clock[hover]
-				s := fmt.Sprintf("%d 时：%s", hover, formatBytes(v[0]+v[1]))
+				s := fmt.Sprintf(tr("%d 时：%s", "%d:00: %s"), hover, formatBytes(v[0]+v[1]))
 				if v[0]+v[1] > 0 {
-					s += "，代理占 " + formatShare(v[0], v[0]+v[1])
+					s += tr("，代理占 ", ", proxied ") + formatShare(v[0], v[0]+v[1])
 				}
 				headline(c, s)
 			case busiest >= 0 && all > 0:
-				headline(c, fmt.Sprintf("%s %d 时最忙，%s", day, busiest, formatBytes(ov.clock[busiest][0]+ov.clock[busiest][1])))
+				headline(c, fmt.Sprintf(tr("%s %d 时最忙，%s", "%s: busiest at %d:00, %s"), day, busiest, formatBytes(ov.clock[busiest][0]+ov.clock[busiest][1])))
 			default:
-				headline(c, "这段时间没有流量")
+				headline(c, tr("这段时间没有流量", "No traffic in this period"))
 			}
 		})
 		if a.form.Clock == clockColumns {
 			a.clockColumns(c, top, all, day)
 			return
 		}
-		box := ui.Box(c).Height(232).Label("每小时的流量")
+		box := ui.Box(c).Height(232).Label(tr("每小时的流量", "Traffic per hour"))
 		hover := -1
 		if x, y, over := box.PointerPosition(); over {
 			b := box.Bounds()
@@ -688,7 +704,7 @@ func (a *app) clockCard(c *ui.Context) {
 			p.RichText(cx-w2/2, cy+2, 0, sub)
 		})
 		if ov.hasAverage {
-			note(c, "虚线：之前 7 天每小时的平均").FontSize(11)
+			note(c, tr("虚线：之前 7 天每小时的平均", "Dashed: hourly average of the previous 7 days")).FontSize(11)
 		}
 	})
 }
@@ -701,7 +717,7 @@ func (a *app) clockColumns(c *ui.Context, top, all int64, day string) {
 	l := lookOf(c.Theme())
 	ov := &a.data.ov
 	now := a.now().Hour()
-	box := ui.Box(c).Height(232).Label("每小时的流量")
+	box := ui.Box(c).Height(232).Label(tr("每小时的流量", "Traffic per hour"))
 	plot := func(r ui.Rect) ui.Rect { return ui.Rect{X: r.X, Y: r.Y + 18, W: r.W, H: r.H - 40} }
 	hover := -1
 	if x, _, over := box.PointerPosition(); over {
@@ -783,7 +799,7 @@ func (a *app) clockColumns(c *ui.Context, top, all int64, day string) {
 		}
 	})
 	if ov.hasAverage {
-		note(c, "横线：之前 7 天这个小时的平均").FontSize(11)
+		note(c, tr("横线：之前 7 天这个小时的平均", "Line: this hour's average over the previous 7 days")).FontSize(11)
 	}
 }
 
@@ -809,19 +825,22 @@ func (a *app) domainsCard(c *ui.Context) {
 		}
 		a.rank(store.DimHost, periodRanges[a.period], step{store.DimDomain, name})
 	}
-	card(c).Grow(7).Basis(0).MinWidth(0).Label("流量去向").Children(func() {
+	// 8/12 of the grid: each card's zero flex basis floors to its horizontal
+	// padding (2*cardPad), so giving the 2-track card a basis of 4*cardPad+inset
+	// makes clockCard's width equal to todayCard's width at every window size.
+	card(c).Grow(2).Basis(4*cardPad + inset).MinWidth(0).Label(tr("流量去向", "Where traffic went")).Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
-			cardTop(c, "流量去向 · "+periodLabels[a.period], func() {
-				segmented(c, "domainsForm", &a.form.Domains, 26, domainsFormNames...).Label("流量去向：显示方式")
-				if button(c, "查看全部", iconChevronRight, 26).Label("域名：查看全部").Clicked() {
+			cardTop(c, tr("流量去向 · ", "Where traffic went · ")+periodLabels()[a.period], func() {
+				segmented(c, "domainsForm", &a.form.Domains, 26, domainsFormNames()...).Label(tr("流量去向：显示方式", "Where traffic went: view"))
+				if button(c, tr("查看全部", "See all"), iconChevronRight, 26).Label(tr("域名：查看全部", "Domains: see all")).Clicked() {
 					all()
 				}
 			})
 			if len(ov.domains) > 0 {
 				top := ov.domains[0]
-				headline(c, fmt.Sprintf("%s 一项占了%s的 %s", displayName(store.DimDomain, top.Name), periodLabels[a.period], formatShare(top.Bytes(), whole)))
+				headline(c, fmt.Sprintf(tr("%s 一项占了%s的 %s", "%[1]s alone took %[3]s of %[2]s"), displayName(store.DimDomain, top.Name), periodLabels()[a.period], formatShare(top.Bytes(), whole)))
 			} else {
-				headline(c, "这段时间没有流量")
+				headline(c, tr("这段时间没有流量", "No traffic in this period"))
 			}
 		})
 		if a.form.Domains == domainsList {
@@ -842,7 +861,7 @@ func (a *app) domainsCard(c *ui.Context) {
 				other -= d.Bytes()
 			}
 			if other > 0 {
-				lines = append(lines, line{name: fmt.Sprintf("其他 %d 个", ov.domainCount-len(lines)), bytes: other, color: l.other, rest: true})
+				lines = append(lines, line{name: fmt.Sprintf(tr("其他 %d 个", "%d others"), ov.domainCount-len(lines)), bytes: other, color: l.other, rest: true})
 			}
 			t := a.drawn
 			ui.Column(c).Height(232).Children(func() {
@@ -887,14 +906,14 @@ func (a *app) barList(c *ui.Context, title string, icon *ui.SVG, dim store.Dim, 
 	card(c).Grow(1).Basis(0).MinWidth(0).Label(title).Children(func() {
 		ui.Row(c).Gap(gapItem).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, icon).Size(16, 16).TextColor(l.mute)
-			kicker(c, title+" · "+periodLabels[a.period])
+			kicker(c, title+" · "+periodLabels()[a.period])
 			ui.Spacer(c)
-			if button(c, "查看全部", iconChevronRight, 26).Label(title + "：查看全部").Clicked() {
+			if button(c, tr("查看全部", "See all"), iconChevronRight, 26).Label(title + tr("：查看全部", ": see all")).Clicked() {
 				a.rank(dim, periodRanges[a.period])
 			}
 		})
 		if len(rows) == 0 {
-			note(c, "这段时间没有流量").Padding(gapItem, 0)
+			note(c, tr("这段时间没有流量", "No traffic in this period")).Padding(gapItem, 0)
 			return
 		}
 		top := rows[0].Bytes()

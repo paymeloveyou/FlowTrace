@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -358,12 +359,12 @@ func TestRangesChangeTheNumbers(t *testing.T) {
 	if len(a.data.spark["香港 01"]) != 24 {
 		t.Errorf("the line of a row: %v", a.data.spark["香港 01"])
 	}
-	a.rangeName = rangeNames[range7Days]
+	a.rangeName = rangeNames()[range7Days]
 	tt.Frame()
 	if week := a.data.totals.All().Bytes(); week <= today || len(a.data.bars) != 7 {
 		t.Errorf("7 days: %d bytes in %d bars; today had %d", week, len(a.data.bars), today)
 	}
-	a.rangeName = rangeNames[rangeAll]
+	a.rangeName = rangeNames()[rangeAll]
 	tt.Frame()
 	if len(a.data.bars) != 14 {
 		t.Errorf("all: %d bars, want the 14 days with traffic", len(a.data.bars))
@@ -803,52 +804,85 @@ func TestHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	// The 14 days of the ledger, chosen as the days since the first.
-	if !hasTextContaining(tt, "已选 11 月 24 日至 12 月 7 日，14 天") {
-		t.Errorf("the days chosen: %q", tt.Texts())
+	// The year the calendar shows, from the Monday 52 weeks back, and what
+	// it adds up to.
+	from, to := a.calendarDays()
+	if from.Format("2006-01-02") != "2025-12-08" || to.Format("2006-01-02") != "2026-12-07" {
+		t.Errorf("the calendar's days: %s to %s", from, to)
 	}
-	all := a.chosenTotals(a.selection())
-	if v, _ := splitBytes(all.All().Bytes()); !tt.HasText(v) {
-		t.Errorf("their total %s: %q", v, tt.Texts())
+	all := a.daysTotals(from, to)
+	if !hasTextContaining(tt, "过去一年，共 "+formatBytes(all.All().Bytes())) {
+		t.Errorf("the year: %q", tt.Texts())
+	}
+	if !hasTextContaining(tt, "按有记录的 14 天") {
+		t.Errorf("the days counted: %q", tt.Texts())
+	}
+	for _, gone := range []string{"一个月", "全年", "按住拖动"} {
+		if hasTextContaining(tt, gone) {
+			t.Errorf("%q still shows", gone)
+		}
 	}
 	snapshot(t, tt, "history")
 
-	// A drag over the calendar chooses days: here, the 3rd to the 5th of
-	// December, a Thursday to a Saturday of the last week but one.
 	grid, ok := tt.Find("每天的流量日历")
 	if !ok {
 		t.Fatal("no calendar")
 	}
-	cell := min((grid.W-26)/historyWeeks, 30)
+	cell := min((grid.W-calLabels)/historyWeeks, calMaxCell)
 	at := func(col, row int) (float32, float32) {
-		return grid.X + 26 + (float32(col)+0.4)*cell, grid.Y + 20 + (float32(row)+0.4)*cell
+		return grid.X + calLabels + (float32(col)+0.4)*cell, grid.Y + 20 + (float32(row)+0.4)*cell
 	}
-	x0, y0 := at(historyWeeks-2, 3)
-	x1, y1 := at(historyWeeks-2, 5)
-	tt.Press(x0, y0)
+
+	// A day under the pointer is told of in a tip; the last but one week's
+	// Thursday is the 3rd of December.
+	tt.Move(at(historyWeeks-2, 3))
 	tt.Frame()
-	tt.Move(x1, y1)
+	day, _ := a.data.hist.day(time.Date(2026, 12, 3, 0, 0, 0, 0, time.Local))
+	for _, s := range []string{"2026 年 12 月 3 日 周四", formatBytes(day.All().Bytes()), formatBytes(day.Proxy.Bytes()), "直连"} {
+		if !hasTextContaining(tt, s) {
+			t.Errorf("the tip of the 3rd of December: no %q in %q", s, tt.Texts())
+		}
+	}
+	snapshot(t, tt, "history-tip")
+	// A press chooses nothing.
+	x, y := at(historyWeeks-2, 3)
+	tt.Press(x, y)
 	tt.Frame()
-	tt.Release(x1, y1)
+	tt.Move(at(historyWeeks-2, 5))
 	tt.Frame()
+	tt.Release(at(historyWeeks-2, 5))
+	tt.Frame()
+	if !hasTextContaining(tt, "过去一年，共 "+formatBytes(all.All().Bytes())) {
+		t.Errorf("after a drag: %q", tt.Texts())
+	}
+	// Today, and a day before the first record, at the left, whose tip
+	// stands at its right.
+	tt.Move(at(historyWeeks-1, 0))
+	tt.Frame()
+	if !hasTextContaining(tt, "2026 年 12 月 7 日 周一，今天") {
+		t.Errorf("today's tip: %q", tt.Texts())
+	}
+	tt.Move(at(1, 6))
+	tt.Frame()
+	if !hasTextContaining(tt, "2025 年 12 月 21 日 周日") || !hasTextContaining(tt, "还没有开始记录") {
+		t.Errorf("the tip of a day before the record: %q", tt.Texts())
+	}
+	snapshot(t, tt, "history-tip-early")
 	tt.Move(10, 10)
 	tt.Frame()
-	from, to := a.selection()
-	if from.Format("01-02") != "12-03" || to.Format("01-02") != "12-05" {
-		t.Errorf("chose %s to %s", from, to)
-	}
-	if !hasTextContaining(tt, "已选 12 月 3 日至 12 月 5 日，3 天") {
-		t.Errorf("after the drag: %q", tt.Texts())
+	if hasTextContaining(tt, "还没有开始记录") {
+		t.Errorf("the tip stays: %q", tt.Texts())
 	}
 	tt.SetDark(true)
 	tt.Frame()
 	snapshot(t, tt, "history-dark")
+	tt.SetDark(false)
 
-	if err := tt.Click("在排行里查看这些日子"); err != nil {
+	if err := tt.Click("在排行里查看这一年"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if a.page != pageRank || a.rangeIndex() != rangeCustom || a.customFrom.Format("01-02") != "12-03" {
+	if a.page != pageRank || a.rangeIndex() != rangeCustom || a.customFrom.Format("2006-01-02") != "2025-12-08" {
 		t.Errorf("page %q, range %q from %s", a.page, a.rangeName, a.customFrom)
 	}
 }
@@ -993,6 +1027,18 @@ func TestFormat(t *testing.T) {
 			t.Errorf("kernelVersion(%+v) = %q, want %q", s, got, want)
 		}
 	}
+	// The foot names the kernel a client runs, but not twice.
+	for s, want := range map[collector.Status]string{
+		{Name: "Sparkle", Version: "v1.19.34"}:                                  "mihomo v1.19.34",
+		{Name: "v2rayN", Kernel: collector.KernelXray, Version: "gRPC"}:         "xray gRPC",
+		{Name: "mihomo 127.0.0.1:9090", Version: "v1.19.34"}:                    "v1.19.34",
+		{Name: "sing-box", Kernel: collector.KernelSingBox, Version: "v1.14.8"}: "v1.14.8",
+		{Name: "Clash Party", Kernel: collector.KernelMihomo}:                   "mihomo",
+	} {
+		if got := footKernel(s); got != want {
+			t.Errorf("footKernel(%+v) = %q, want %q", s, got, want)
+		}
+	}
 	from, to, hourly := spanOf(rangeLastMonth, testNow, time.Time{}, time.Time{}, time.Time{})
 	if from.Format("2006-01-02") != "2026-11-01" || to.Format("2006-01-02") != "2026-12-01" || hourly {
 		t.Errorf("last month: %s to %s", from, to)
@@ -1009,7 +1055,7 @@ func TestGlassControls(t *testing.T) {
 	if err := tt.Click("时间范围"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range rangeNames {
+	for _, name := range rangeNames() {
 		if !tt.HasText(name) {
 			t.Errorf("the menu has no %q: %q", name, tt.Texts())
 		}
@@ -1022,7 +1068,7 @@ func TestGlassControls(t *testing.T) {
 		t.Errorf("range %q with %d bars, want the 7 days", a.rangeName, len(a.data.bars))
 	}
 
-	a.rangeName = rangeNames[rangeCustom]
+	a.rangeName = rangeNames()[rangeCustom]
 	tt.SetTitleBar(ui.TitleBar{Height: 32, Right: 138, Bottom: 32})
 	tt.Frame()
 	if !tt.HasText("至") {
@@ -1198,5 +1244,396 @@ func TestReduceMotion(t *testing.T) {
 	tt.Frame()
 	if v, _ := a.st.Setting(calmSetting); a.calm || v != "0" {
 		t.Errorf("after turning it off: calm %v, kept %q", a.calm, v)
+	}
+}
+
+// TestProcessHintKind is why the ranking by process may tell no processes,
+// by the kernels that are connected: only a mihomo is mended by the switch
+// in the settings.
+func TestProcessHintKind(t *testing.T) {
+	const (
+		off     = "按进程统计尚未开启，内核不会报告连接属于哪个进程。"
+		counted = "当前连接的 v2ray / xray 仅提供按出站统计，不报告连接所属进程。"
+		singbox = "sing-box 需要在自身配置中开启 route.find_process 才会报告连接所属进程。"
+	)
+	mihomo := collector.Status{Key: `pipe:Sparkle\mihomo`, Kernel: collector.KernelMihomo, Connected: true}
+	unnamed := collector.Status{Key: `pipe:Sparkle\mihomo`, Connected: true}
+	sb := collector.Status{Key: "singbox:127.0.0.1:29091", Kernel: collector.KernelSingBox, Connected: true}
+	xray := collector.Status{Key: "v2ray:127.0.0.1:10085", Kernel: collector.KernelXray, Connected: true, Aggregate: true}
+	v2ray := collector.Status{Key: "v2ray:127.0.0.1:10086", Kernel: collector.KernelV2Ray, Connected: true, Aggregate: true}
+	gone := func(s collector.Status) collector.Status {
+		s.Connected = false
+		return s
+	}
+	for _, c := range []struct {
+		name              string
+		status            []collector.Status
+		tracking, hasRows bool
+		msg               string
+		canEnable         bool
+	}{
+		{"a mihomo that is not told to", []collector.Status{mihomo}, false, true, off, true},
+		{"a source that names no kernel", []collector.Status{unnamed}, false, false, off, true},
+		{"a mihomo that is told to", []collector.Status{mihomo}, true, false, "", false},
+		{"no kernel", nil, false, false, off, true},
+		{"no kernel, the switch on", nil, true, false, "", false},
+		{"a kernel that is gone", []collector.Status{gone(xray)}, false, true, off, true},
+		{"an Xray", []collector.Status{xray}, false, false, counted, false},
+		{"an Xray, the switch on", []collector.Status{xray}, true, true, counted, false},
+		{"a v2ray and an Xray", []collector.Status{v2ray, xray}, false, true, counted, false},
+		{"a sing-box that tells none", []collector.Status{sb}, false, false, singbox, false},
+		{"a sing-box that tells none, the switch on", []collector.Status{sb}, true, false, singbox, false},
+		{"a sing-box that tells them", []collector.Status{sb}, false, true, "", false},
+		{"a sing-box beside an Xray", []collector.Status{sb, xray}, false, false, singbox, false},
+		{"a sing-box that tells them beside an Xray", []collector.Status{sb, xray}, false, true, "", false},
+		{"a mihomo beside a sing-box", []collector.Status{mihomo, sb}, false, false, off, true},
+		{"a mihomo beside a sing-box, told to", []collector.Status{mihomo, sb}, true, false, "", false},
+		{"a mihomo beside an Xray, told to", []collector.Status{mihomo, xray}, true, false, "", false},
+		{"a sing-box and a mihomo that is gone", []collector.Status{gone(mihomo), sb}, false, true, "", false},
+	} {
+		if msg, canEnable := processHintKind(c.status, c.tracking, c.hasRows); msg != c.msg || canEnable != c.canEnable {
+			t.Errorf("%s: %q, %v; want %q, %v", c.name, msg, canEnable, c.msg, c.canEnable)
+		}
+	}
+}
+
+// TestProcessHintByKernel is the ranking by process with each kernel
+// connected: the hint says what that kernel needs, and offers the switch
+// only where the switch does something.
+func TestProcessHintByKernel(t *testing.T) {
+	const (
+		off     = "按进程统计尚未开启"
+		counted = "仅提供按出站统计"
+		singbox = "route.find_process"
+		button  = "去开启"
+	)
+	a, back := newTestApp(t)
+	tt := ui.NewTester(a.view, 1060, 740)
+	a.rank(store.DimProcess, rangeToday)
+	shows := func(when, hint string, enable bool) {
+		t.Helper()
+		a.ask(true)
+		tt.Frame()
+		tt.Frame()
+		for _, s := range []string{off, counted, singbox} {
+			if hasTextContaining(tt, s) != (s == hint) {
+				t.Errorf("%s: %q shows: %v, among %q", when, s, s != hint, tt.Texts())
+			}
+		}
+		if _, ok := tt.Find(button); ok != enable {
+			t.Errorf("%s: the button to the switch shows: %v", when, ok)
+		}
+	}
+	// A mihomo is told to look processes up by the switch.
+	shows("a mihomo", off, true)
+	hint, _ := tt.Find("按进程统计尚未开启，内核不会报告连接属于哪个进程。")
+	back.process = true
+	shows("a mihomo that is told to", "", false)
+	back.process = false
+
+	// A sing-box that tells processes needs nothing; the ledger has some.
+	back.status[0].Kernel = collector.KernelSingBox
+	if !tt.HasText("chrome.exe") {
+		t.Fatalf("no process among %q", tt.Texts())
+	}
+	shows("a sing-box that tells processes", "", false)
+
+	// A v2ray or an Xray knows of none, whatever the switch says.
+	xray := collector.Status{Key: "v2ray:127.0.0.1:10085", Name: "127.0.0.1:10085", Kernel: collector.KernelXray,
+		Local: true, Version: "gRPC", Connected: true, Aggregate: true}
+	back.status = []collector.Status{xray}
+	shows("an Xray", counted, false)
+	// The card is as high without the button as with it.
+	if r, ok := tt.Find("当前连接的 v2ray / xray 仅提供按出站统计，不报告连接所属进程。"); !ok || r.Y != hint.Y || r.X != hint.X {
+		t.Errorf("the hint without a button at %+v, with one at %+v", r, hint)
+	}
+	snapshot(t, tt, "process-xray")
+	back.process = true
+	shows("an Xray, the switch on", counted, false)
+	back.process = false
+
+	// The flow between processes and nodes says the same.
+	a.page, a.form.FlowView = pageFlow, flowTotal
+	for i, p := range flowPairs {
+		if p.From == store.DimProcess || p.To == store.DimProcess {
+			a.form.Flow = i
+		}
+	}
+	shows("the flow of an Xray", counted, false)
+	back.status = []collector.Status{{Key: `pipe:Sparkle\mihomo`, Name: "Sparkle", Local: true, Connected: true}}
+	shows("the flow of a mihomo", off, true)
+
+	// A sing-box that tells no process: nothing is listed by name.
+	path := filepath.Join(t.TempDir(), "flowtrace.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	hour := midnight(testNow).Add(9 * time.Hour).Unix()
+	if err := st.Write("singbox:127.0.0.1:29091", tally.Ledger{
+		{Hour: hour, Dims: tally.Dims{Kind: tally.Proxy, Host: "github.com", Domain: "github.com", Node: "香港 01", Group: "proxy"}}: {Upload: 1 << 20, Download: 9 << 20, Conns: 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	back = &fakeBackend{status: []collector.Status{{Key: "singbox:127.0.0.1:29091", Name: "127.0.0.1:29091",
+		Kernel: collector.KernelSingBox, Local: true, Version: "v1.14.8", Connected: true, Open: 3}}}
+	a = newApp(st, back, path)
+	a.now = func() time.Time { return testNow }
+	a.inline = true
+	tt = ui.NewTester(a.view, 1060, 740)
+	a.rank(store.DimProcess, rangeToday)
+	shows("a sing-box that tells no process", singbox, false)
+	if !tt.HasText("（未识别进程）") {
+		t.Errorf("the traffic of no process: %q", tt.Texts())
+	}
+	snapshot(t, tt, "process-singbox")
+	back.process = true
+	shows("a sing-box that tells no process, the switch on", singbox, false)
+}
+
+// TestFlowLiveOfACountingKernel is the flow of this moment with a kernel
+// that counts by outbound alone, as an Xray: it has outbounds, and neither
+// connections to count nor domains and groups to name.
+func TestFlowLiveOfACountingKernel(t *testing.T) {
+	a, back := newTestApp(t)
+	mihomo := back.status[0]
+	xray := collector.Status{Key: "v2ray:127.0.0.1:10085", Name: "127.0.0.1:10085", Kernel: collector.KernelXray,
+		Local: true, Version: "gRPC", Connected: true, Aggregate: true}
+	outbound := func(kind tally.Kind, node string, up, down float64) collector.Flow {
+		return collector.Flow{Dims: tally.Dims{Kind: kind, Node: node}, Up: up, Down: down}
+	}
+	outbounds := []collector.Flow{outbound(tally.Proxy, "proxy", 20<<10, 900<<10), outbound(tally.Direct, "direct", 4<<10, 60<<10)}
+	back.status, back.flows = []collector.Status{xray}, outbounds
+	a.page = pageFlow
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	tt.Frame()
+	count := func(text string) (n int) {
+		for _, s := range tt.Texts() {
+			if s == text {
+				n++
+			}
+		}
+		return n
+	}
+	absent := func(when string, wrong ...string) {
+		t.Helper()
+		for _, s := range wrong {
+			if hasTextContaining(tt, s) {
+				t.Errorf("%s: %q among %q", when, s, tt.Texts())
+			}
+		}
+	}
+	present := func(when string, want ...string) {
+		t.Helper()
+		for _, s := range want {
+			if _, ok := tt.Find(s); !ok {
+				t.Errorf("%s: no %q among %q", when, s, tt.Texts())
+			}
+		}
+	}
+	s := &a.live
+	if a.form.FlowView != flowLive || len(s.nodes[0]) != 0 || len(s.nodes[1]) != 0 || len(s.nodes[2]) != 2 || s.open != 0 || s.active != 2 {
+		t.Fatalf("view %d: %d domains, %d groups, %d nodes, %d open, %d active", a.form.FlowView,
+			len(s.nodes[0]), len(s.nodes[1]), len(s.nodes[2]), s.open, s.active)
+	}
+	present("an Xray", "实时 · 按出站统计", "按出站统计，2 个出站在传输", "此刻最忙的出站", "出站 · 2", "节点 proxy", "节点 direct",
+		"proxy "+formatRate(920<<10), "direct "+formatRate(64<<10),
+		"此刻 ↓ "+formatRate(960<<10)+"  ↑ "+formatRate(24<<10))
+	absent("an Xray", "条连接", "（未知）", "（无域名）", "域名 → 策略组", "此刻最忙的连接", "空闲")
+	// Each outbound listed says how it is counted, where a connection says
+	// its way.
+	if n := count("按出站统计"); n != 2 {
+		t.Errorf("%d outbounds say that they are counted by outbound: %q", n, tt.Texts())
+	}
+	snapshot(t, tt, "flow-live-xray")
+
+	// Under the pointer an outbound says what it carries, and a click ranks
+	// what went through it today.
+	box, _ := tt.Find("节点 proxy")
+	tt.Move(box.X+box.W/2, box.Y+box.H/2)
+	tt.Frame()
+	tt.Frame()
+	if s.overCol != 2 || s.overName != "proxy" || !hasTextContaining(tt, "proxy：↓ ") {
+		t.Errorf("over %d %q: %q", s.overCol, s.overName, tt.Texts())
+	}
+	absent("an outbound under the pointer", "条连接", "（未知）")
+	tt.Move(1, 1)
+	tt.Frame()
+
+	// Nothing moves: no outbounds, rather than no connections.
+	back.flows = nil
+	tt.Advance(liveLinger + 2*time.Second)
+	tt.Frame()
+	present("an Xray that idles", "实时 · 按出站统计", "按出站统计", "此刻没有流量在走", "此刻没有出站在传输", "没有正在传输的出站")
+	absent("an Xray that idles", "条连接", "个出站在传输", "此刻没有连接", "没有正在传输的连接", "（未知）")
+	capture(t, tt, "flow-live-xray-idle")
+
+	// Beside a kernel that lists its connections the page is of connections,
+	// and an outbound among the busiest is still named as one: it is no
+	// domain's and no group's.
+	// The busiest first, as the collector has them.
+	mixed := append(testFlows(), outbounds...)
+	sort.SliceStable(mixed, func(i, j int) bool { return mixed[i].Up+mixed[i].Down > mixed[j].Up+mixed[j].Down })
+	back.status, back.flows = []collector.Status{mihomo, xray}, mixed
+	a.ask(true)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if len(s.nodes[0]) != 6 || len(s.nodes[1]) != 4 || len(s.nodes[2]) != 5 || s.open != 14 || s.active != 12 {
+		t.Errorf("beside a mihomo: %d domains, %d groups, %d nodes, %d open, %d active",
+			len(s.nodes[0]), len(s.nodes[1]), len(s.nodes[2]), s.open, s.active)
+	}
+	present("beside a mihomo", "实时 · 域名 → 策略组 → 节点", "14 条连接，12 条在传输", "此刻最忙的连接", "节点 · 5",
+		"节点 proxy", "proxy "+formatRate(920<<10), "rr3---sn-abc.googlevideo.com")
+	absent("beside a mihomo", "（未知）", "此刻最忙的出站", "出站 ·", "实时 · 按出站统计")
+	if n := count("按出站统计"); n != 1 {
+		t.Errorf("%d rows are counted by outbound beside a mihomo: %q", n, tt.Texts())
+	}
+	capture(t, tt, "flow-live-mixed")
+
+	// The kernel gone, the page waits as it does for any.
+	back.status = []collector.Status{{Key: xray.Key, Name: xray.Name, Kernel: collector.KernelXray, Local: true, Aggregate: true}}
+	back.flows = nil
+	a.ask(true)
+	tt.Advance(liveLinger + 2*time.Second)
+	tt.Frame()
+	present("an Xray that is gone", "实时 · 域名 → 策略组 → 节点", "没有内核在运行")
+	absent("an Xray that is gone", "按出站统计", "条连接")
+}
+
+// TestControllerWithASecret is the settings with a system proxy whose
+// program serves its API with a secret, which the search for sources could
+// not open: the address is said, and a button writes it into the form for
+// adding a controller by hand, with the kernel, and leaves the secret to
+// type.
+func TestControllerWithASecret(t *testing.T) {
+	a, back := newTestApp(t)
+	back.status[0].Kernel = collector.KernelMihomo
+	back.proxy = sysproxy.State{Mode: sysproxy.ModeSystemProxy, ProxyEnabled: true, ProxyServer: "127.0.0.1:28191",
+		Loopback: true, Port: 28191, OwnerPID: 4321, OwnerProcess: "sing-box.exe",
+		AuthAddr: "127.0.0.1:28091", AuthKernel: collector.KernelSingBox}
+	a.page = pageSettings
+	tt := ui.NewTester(a.view, 1060, 740)
+	tt.Frame()
+	tt.Frame()
+	const (
+		found   = "发现设了密钥的本地控制接口 127.0.0.1:28091，填入地址并输入密钥即可接入。"
+		general = "检测到系统代理但尚未连上内核"
+		button  = "填入地址"
+	)
+	if _, ok := tt.Find(found); !ok {
+		t.Fatalf("no word of the controller with a secret: %q", tt.Texts())
+	}
+	if _, ok := tt.Find("系统代理 · 127.0.0.1:28191 (sing-box.exe)"); !ok {
+		t.Errorf("the system proxy: %q", tt.Texts())
+	}
+	snapshot(t, tt, "settings-secret")
+	// At the window's least size the note is whole, with its button beside
+	// it.
+	tt.SetSize(860, 600)
+	tt.Frame()
+	note, _ := tt.Find(found)
+	fill, ok := tt.Find(button)
+	if !ok || note.X < 0 || note.W < 200 || note.X+note.W > fill.X || fill.X+fill.W > 860 {
+		t.Errorf("in a window 860 wide: the note at %+v, the button at %+v", note, fill)
+	}
+	capture(t, tt, "settings-secret-narrow")
+	tt.SetSize(1060, 740)
+	tt.Frame()
+
+	// The form holds what was typed for another controller, of a kernel
+	// that takes no secret, and an error of before.
+	a.newKernel, a.newAddr, a.newSecret, a.settingsErr = 2, "10.0.0.9:10085", "left-over", "这个地址已经添加过了。"
+	tt.Frame()
+	if err := tt.Click(button); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.newAddr != "127.0.0.1:28091" || a.manualKernel() != collector.KernelSingBox || a.settingsErr != "" {
+		t.Fatalf("filled in: address %q, kernel %s, error %q", a.newAddr, a.manualKernel(), a.settingsErr)
+	}
+	if hasTextContaining(tt, "这个地址已经添加过了") {
+		t.Errorf("the error of before still shows: %q", tt.Texts())
+	}
+	// The focus is in the field for the secret, what it held selected: what
+	// is typed now is the secret, whole.
+	tt.Type("flowtally-test")
+	tt.Frame()
+	if a.newSecret != "flowtally-test" || a.newAddr != "127.0.0.1:28091" {
+		t.Fatalf("typed after filling in: secret %q, address %q", a.newSecret, a.newAddr)
+	}
+	snapshot(t, tt, "settings-secret-filled")
+	if err := tt.Click("添加"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	want := collector.Manual{Kernel: collector.KernelSingBox, Addr: "127.0.0.1:28091", Secret: "flowtally-test"}
+	if len(back.manual) != 1 || back.manual[0] != want {
+		t.Fatalf("manual %+v, want %+v", back.manual, want)
+	}
+	// Added, it is no longer offered, though the collector has not looked
+	// again yet.
+	if _, ok := tt.Find(button); ok || hasTextContaining(tt, "发现设了密钥的本地控制接口") {
+		t.Errorf("the controller added is still offered: %q", tt.Texts())
+	}
+	if _, ok := tt.Find("移除 sing-box 127.0.0.1:28091"); !ok {
+		t.Errorf("the controller added does not show: %q", tt.Texts())
+	}
+
+	// A mihomo's is added as a mihomo. With no kernel read, the address
+	// says more than that none is.
+	back.manual = nil
+	back.status[0].Connected = false
+	back.proxy.OwnerProcess, back.proxy.AuthAddr, back.proxy.AuthKernel = "mihomo.exe", "127.0.0.1:9097", collector.KernelMihomo
+	a.newKernel = 1
+	a.ask(true)
+	tt.Frame()
+	tt.Frame()
+	if !hasTextContaining(tt, "发现设了密钥的本地控制接口 127.0.0.1:9097") || hasTextContaining(tt, general) {
+		t.Errorf("a mihomo with a secret: %q", tt.Texts())
+	}
+	if err := tt.Click(button); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.newAddr != "127.0.0.1:9097" || a.manualKernel() != collector.KernelMihomo {
+		t.Errorf("filled in: address %q, kernel %s", a.newAddr, a.manualKernel())
+	}
+
+	// Without such a controller there is no button, and the general hint
+	// is back.
+	back.proxy.AuthAddr, back.proxy.AuthKernel = "", ""
+	a.ask(true)
+	tt.Frame()
+	tt.Frame()
+	if _, ok := tt.Find(button); ok || !hasTextContaining(tt, general) {
+		t.Errorf("no controller with a secret: %q", tt.Texts())
+	}
+}
+
+// TestFootKernel: the sidebar's foot names the kernel beside the client,
+// and under it where a long name leaves no room, each whole and within the
+// sidebar.
+func TestFootKernel(t *testing.T) {
+	for _, name := range []string{"Sparkle", "Clash Verge Rev"} {
+		a, back := newTestApp(t)
+		back.status[0].Name, back.status[0].Kernel = name, collector.KernelMihomo
+		tt := ui.NewTester(a.view, 1060, 740)
+		a.ask(true)
+		tt.Frame()
+		tt.Frame()
+		n, ok1 := tt.Find(name)
+		k, ok2 := tt.Find("mihomo v1.19.34")
+		if !ok1 || !ok2 {
+			t.Fatalf("%s: the name or the kernel is missing: %q", name, tt.Texts())
+		}
+		right := float32(sidebarWidth - sidebarPad)
+		wrapped := k.Y >= n.Y+n.H
+		if n.X+n.W > right+0.5 || k.X+k.W > right+0.5 || (k.X < n.X+n.W && !wrapped) || wrapped != (name != "Sparkle") {
+			t.Errorf("%s: the name at %+v and the kernel at %+v", name, n, k)
+		}
+		snapshot(t, tt, "foot-"+strings.ReplaceAll(strings.ToLower(name), " ", "-"))
 	}
 }

@@ -11,12 +11,17 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	// MyGo's own words, its calendars' and menus', in Chinese.
+	_ "github.com/egoist/mygo/locales/zh-Hans"
 
 	"flowtrace/internal/collector"
 	"flowtrace/internal/store"
@@ -36,6 +41,45 @@ type shell struct {
 	// own is false when the data is elsewhere than its usual place, as in
 	// a trial run: the system's settings are then left alone.
 	own bool
+	// lean is whether the icon is all that shows, and the heap is kept
+	// close to what is live (trayGC); windowGC is the percent the process
+	// had before, which the window gets back.
+	lean     bool
+	windowGC int
+}
+
+// trayGC is the garbage collector's percent while the window is closed:
+// the heap grows a quarter past what is live before it is collected, not
+// twice as large, as little is made then.
+const trayGC = 25
+
+// setLean keeps the heap lean while the window is closed, and gives it
+// its usual room while it shows.
+func (s *shell) setLean(on bool) {
+	switch {
+	case on && !s.lean:
+		s.windowGC = debug.SetGCPercent(trayGC)
+	case !on && s.lean:
+		debug.SetGCPercent(s.windowGC)
+	}
+	s.lean = on
+}
+
+// isUnseen reports whether nothing of the open window shows (unseen).
+func (a *app) isUnseen() bool { return a.unseen != nil && a.unseen() }
+
+// forget drops what the window showed, to be read again when it opens:
+// the answer, the rows listed, the live flow and the rows in view. The
+// treemap's zoom goes with them: the tiles it remembers were of that answer.
+// So do the tiles expanded in place in it, and what was read to show inside
+// each.
+func (a *app) forget() {
+	a.data = data{}
+	a.list = listing{}
+	a.live = liveState{}
+	a.inView, a.inViewKey = nil, ""
+	a.mapZoom.clear()
+	a.mapExp.clear()
 }
 
 func main() {
@@ -72,11 +116,11 @@ func main() {
 	path := filepath.Join(dir, "flowtrace.db")
 	st, err := store.Open(path)
 	if err != nil {
-		fatal("打不开数据库 " + path + "：\n" + err.Error())
+		fatal(tr("打不开数据库 ", "Cannot open the database ") + path + tr("：\n", ":\n") + err.Error())
 	}
 	col, err := collector.New(collector.Options{Store: st, Logf: log.Printf})
 	if err != nil {
-		fatal("读不了设置：\n" + err.Error())
+		fatal(tr("读不了设置：\n", "Cannot read the settings:\n") + err.Error())
 	}
 
 	// The collector runs from here to the end, whether a window is open
@@ -97,6 +141,10 @@ func main() {
 			fn()
 			if s.win != nil {
 				s.win.Invalidate()
+			} else {
+				// An answer that came once the window closed is kept for
+				// no one.
+				s.app.forget()
 			}
 		})
 	}
@@ -125,7 +173,23 @@ func main() {
 	})
 	// The system may end the process as soon as this returns, at logout.
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { stop() })
-	mygo.App.WhenReady(func() { s.ready(*hidden) })
+	// The interface speaks Chinese or English, as the user reads, or as
+	// the settings chose: MyGo keeps the choice, and says when the
+	// language changes.
+	mygo.App.SetLanguages("en", "zh-Hans")
+	s.app.setLocale = mygo.App.SetLocale
+	mygo.App.OnLocaleChanged(func(locale string) {
+		s.app.speaks(locale)
+		if s.win != nil {
+			s.win.Invalidate()
+		}
+	})
+	mygo.App.WhenReady(func() {
+		s.app.language = languageOf(mygo.App.ChosenLocale())
+		s.app.languageKept = s.app.language
+		s.app.speaks(mygo.App.Locale())
+		s.ready(*hidden)
+	})
 	if err := mygo.App.Run(); err != nil {
 		log.Print(err)
 	}
@@ -184,6 +248,26 @@ func (s *shell) ready(hidden bool) {
 	// Started with the session, it stays in the notification area.
 	if s.tray == nil || !(hidden || mygo.App.WasOpenedAtLogin()) {
 		s.open()
+	} else {
+		s.setLean(true)
+	}
+}
+
+// The window's least size, with its pages; and while the live flow's card
+// has it alone, which reads at a panel's size.
+const (
+	windowMinW, windowMinH = 860, 600
+	soloMinW, soloMinH     = 520, 340
+)
+
+// atLeast makes a window that is smaller than its usual least size that
+// size, where the user sizes it.
+func atLeast(win *mygo.Window) {
+	if win.IsMaximized() || win.IsFullScreen() {
+		return
+	}
+	if w, h := win.Size(); w < windowMinW || h < windowMinH {
+		win.SetSize(max(w, windowMinW), max(h, windowMinH))
 	}
 }
 
@@ -198,39 +282,88 @@ func (s *shell) open() {
 		s.win.Focus()
 		return
 	}
+	s.setLean(false)
 	s.win = mygo.NewWindow(mygo.WindowOptions{
 		Title:     "FlowTrace",
 		Width:     1060,
 		Height:    740,
-		MinWidth:  860,
-		MinHeight: 600,
+		MinWidth:  windowMinW,
+		MinHeight: windowMinH,
 		StateKey:  "main",
 		// The view draws to the top of the window, under its buttons: the
 		// window is one field of color for the glass to lie on.
 		TitleBarStyle: mygo.TitleBarHidden,
 		Content:       ui.View(s.app.view),
 	})
-	// While it shows, the live rate moves every second, and the numbers of
-	// the store follow the traffic every few.
+	win := s.win
+	// A window that was left small, while a card had it alone, opens at
+	// its usual least size: it opens with its pages.
+	s.app.solo, s.app.pinned = false, false
+	atLeast(win)
+	// While a card has it alone it may be as small as a panel beside the
+	// others, and over them; given back, it is its usual least size again.
+	s.app.soloWindow = func(on bool) {
+		if s.win != win {
+			return
+		}
+		if on {
+			win.SetMinimumSize(soloMinW, soloMinH)
+			return
+		}
+		win.SetMinimumSize(windowMinW, windowMinH)
+		atLeast(win)
+	}
+	s.app.pinWindow = func(on bool) {
+		if s.win == win {
+			win.SetAlwaysOnTop(on)
+		}
+	}
+	// While some of it shows, the live rate moves every second, and the
+	// numbers of the store follow the traffic every few. Where nothing of it
+	// shows, minimized or under other windows, it draws nothing, as what
+	// moves in it only moves to be looked at; it draws at once when it shows
+	// again.
+	var unseen atomic.Bool
+	s.app.unseen = unseen.Load
+	tick := func() {
+		if s.win != win || !win.IsVisible() || win.IsMinimized() || unseen.Load() {
+			return
+		}
+		now := time.Now()
+		if s.app.refreshDue(now) {
+			s.app.ask(true)
+		}
+		win.Invalidate()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stopTick = cancel
-	win := s.win
 	go func() {
 		t := time.NewTicker(liveTick)
+		look := time.NewTicker(unseenEvery)
 		defer t.Stop()
+		defer look.Stop()
+		var hwnd atomic.Uintptr
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				mygo.RunOnMain(func() {
-					if s.win == win && win.IsVisible() && !win.IsMinimized() {
-						if s.app.refreshDue(time.Now()) {
-							s.app.ask(true)
+				mygo.RunOnMain(tick)
+			case <-look.C:
+				h := hwnd.Load()
+				if h == 0 {
+					mygo.RunOnMain(func() { hwnd.Store(win.NativeHandle()) })
+					continue
+				}
+				if u := windowUnseen(h); u != unseen.Load() {
+					unseen.Store(u)
+					mygo.RunOnMain(func() {
+						tick()
+						if s.win == win {
+							win.Invalidate()
 						}
-						win.Invalidate()
-					}
-				})
+					})
+				}
 			}
 		}
 	}()
@@ -240,9 +373,14 @@ func (s *shell) open() {
 			s.win = nil
 		}
 		// What the window's frames allocated goes back to the system, so
-		// that the icon alone weighs what it did before the window opened.
-		s.app.data = data{}
+		// that the icon alone weighs what it did before the window opened:
+		// what it showed, the answers the store kept and the pages its
+		// connections read. The store is asked off the main thread, as it
+		// may wait for the collector's writes.
+		s.app.forget()
+		s.setLean(true)
 		go func() {
+			s.st.ShrinkMemory()
 			time.Sleep(time.Second)
 			releaseMemory()
 		}()
@@ -256,11 +394,11 @@ func (s *shell) open() {
 // menu opens the icon's menu, on a right click.
 func (s *shell) menu() {
 	items := []*mygo.MenuItem{
-		{Label: "打开统计窗口", Click: func(*mygo.MenuItem, *mygo.Window) { s.open() }},
+		{Label: tr("打开统计窗口", "Open FlowTrace"), Click: func(*mygo.MenuItem, *mygo.Window) { s.open() }},
 	}
 	if s.own {
 		items = append(items, &mygo.MenuItem{
-			Label: "开机自启", Type: mygo.MenuItemCheckbox, Checked: mygo.App.OpenAtLogin(),
+			Label: tr("开机自启", "Open at login"), Type: mygo.MenuItemCheckbox, Checked: mygo.App.OpenAtLogin(),
 			Click: func(it *mygo.MenuItem, _ *mygo.Window) {
 				if err := mygo.App.SetOpenAtLogin(!mygo.App.OpenAtLogin()); err != nil {
 					log.Print("open at login: ", err)
@@ -268,33 +406,65 @@ func (s *shell) menu() {
 			},
 		})
 	}
-	items = append(items, mygo.Separator(), &mygo.MenuItem{Label: "退出 FlowTrace", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }})
+	items = append(items, mygo.Separator(), &mygo.MenuItem{Label: tr("退出 FlowTrace", "Quit FlowTrace"), Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }})
 	// Set for this popup alone, so that a click still opens the window.
 	s.tray.SetMenu(mygo.NewMenu(items))
 	defer s.tray.SetMenu(nil)
 	s.tray.PopUpMenu()
 }
 
-// tooltips keeps the icon's tooltip at today's traffic and the rate now.
+// tooltips keeps the icon's tooltip at today's traffic and the rate now,
+// telling the icon only what changed.
 func (s *shell) tooltips() {
+	p := &tipper{gen: s.st.Gen, totals: s.st.Totals, status: s.col.Status}
 	for {
-		var lines []string
-		today := midnight(time.Now())
-		if t, err := s.st.Totals(store.Filter{From: today, To: today.AddDate(0, 0, 1)}); err == nil {
-			lines = append(lines, "今日 "+formatBytes(t.All().Bytes()))
+		if tip, changed := p.next(time.Now()); changed {
+			mygo.RunOnMain(func() { s.tray.SetToolTip(tip) })
 		}
-		connected := false
-		for _, st := range s.col.Status() {
-			if st.Connected {
-				connected = true
-				lines = append(lines, fmt.Sprintf("%s  ↓ %s  ↑ %s", st.Name, formatRate(st.DownRate), formatRate(st.UpRate)))
-			}
-		}
-		if !connected {
-			lines = append(lines, "等待内核运行…")
-		}
-		tip := appName + "\n" + strings.Join(lines, "\n")
-		mygo.RunOnMain(func() { s.tray.SetToolTip(tip) })
 		time.Sleep(5 * time.Second)
 	}
+}
+
+// tipper makes the icon's tooltip. Today's traffic is read again only once
+// the store was written to (gen) or the day changed: the icon alone asks
+// nothing of the database while nothing moves.
+type tipper struct {
+	gen    func() uint64
+	totals func(store.Filter) (store.Totals, error)
+	status func() []collector.Status
+
+	day   time.Time    // the day read last
+	at    uint64       // the store's writes then
+	read  bool         // whether it was read
+	total store.Totals // what that day carried
+	tip   string       // the tooltip made last
+}
+
+// next is the tooltip at now, and whether it is another than the last.
+func (p *tipper) next(now time.Time) (tip string, changed bool) {
+	var lines []string
+	today := midnight(now)
+	// The writes are counted first: one made while the day is read is read
+	// the next time.
+	if g := p.gen(); !p.read || g != p.at || !today.Equal(p.day) {
+		t, err := p.totals(store.Filter{From: today, To: today.AddDate(0, 0, 1)})
+		p.day, p.at, p.read, p.total = today, g, err == nil, t
+	}
+	if p.read {
+		lines = append(lines, tr("今天 ", "Today ")+formatBytes(p.total.All().Bytes()))
+	}
+	connected := false
+	for _, st := range p.status() {
+		if st.Connected {
+			connected = true
+			lines = append(lines, fmt.Sprintf("%s  ↓ %s  ↑ %s", st.Name, formatRate(st.DownRate), formatRate(st.UpRate)))
+		}
+	}
+	if !connected {
+		lines = append(lines, tr("等待内核运行…", "Waiting for a kernel…"))
+	}
+	tip = appName + "\n" + strings.Join(lines, "\n")
+	changed = tip != p.tip
+	p.tip = tip
+	return tip, changed
 }

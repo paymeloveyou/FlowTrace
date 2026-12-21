@@ -58,6 +58,13 @@ type State struct {
 	OwnerProcess string
 	// TUNs are the virtual adapters of proxy kernels that are up, by name.
 	TUNs []string
+	// AuthAddr is a local loopback controller address owned by OwnerPID that
+	// answered 401/403 (requires a secret) and therefore could not be opened
+	// automatically, together with the inferred kernel ("mihomo" or
+	// "sing-box"). Detect does not look for it: whoever reads the kernels
+	// does, as it knows which controllers are read already.
+	AuthAddr   string
+	AuthKernel string
 }
 
 // stateOf is the State of the system's settings, as they are read: whether
@@ -225,38 +232,43 @@ func ClassifyMode(proxyEnabled bool, pacURL string, tuns []string) Mode {
 // detectTUNs is the virtual adapters of proxy kernels that are up, in the
 // order of their names.
 func detectTUNs() []string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
 	var tuns []string
-	for _, i := range ifaces {
-		if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 && IsProxyTUN(i.Name) {
-			tuns = append(tuns, i.Name)
+	for _, name := range upAdapters() {
+		if IsProxyTUN(name) {
+			tuns = append(tuns, name)
 		}
 	}
 	sort.Strings(tuns)
 	return tuns
 }
 
-// Summary says the state in a line, for the settings to show.
-func (s State) Summary() string {
-	tuns := strings.Join(s.TUNs, "、")
+// Summary says the state in a line, for the settings to show, in Chinese.
+func (s State) Summary() string { return s.SummaryIn(false) }
+
+// SummaryIn says the state in a line, in English or in Chinese.
+func (s State) SummaryIn(english bool) string {
+	tr := func(zh, en string) string {
+		if english {
+			return en
+		}
+		return zh
+	}
+	tuns := strings.Join(s.TUNs, tr("、", ", "))
 	switch s.Mode {
 	case ModeSystemProxy:
 		if s.OwnerProcess != "" {
-			return "系统代理 · " + s.ProxyServer + " (" + s.OwnerProcess + ")"
+			return tr("系统代理 · ", "System proxy · ") + s.ProxyServer + " (" + s.OwnerProcess + ")"
 		}
-		return "系统代理 · " + s.ProxyServer
+		return tr("系统代理 · ", "System proxy · ") + s.ProxyServer
 	case ModePAC:
-		return "自动配置脚本 (PAC)"
+		return tr("自动配置脚本 (PAC)", "Auto-config script (PAC)")
 	case ModeTUN:
-		return "虚拟网卡 (TUN) · " + tuns
+		return tr("虚拟网卡 (TUN) · ", "Virtual adapter (TUN) · ") + tuns
 	case ModeBoth:
 		if !s.ProxyEnabled {
-			return "自动配置脚本 (PAC) + 虚拟网卡 (" + tuns + ")"
+			return tr("自动配置脚本 (PAC) + 虚拟网卡 (", "Auto-config script (PAC) + virtual adapter (") + tuns + ")"
 		}
-		return "系统代理 (" + s.ProxyServer + ") + 虚拟网卡 (" + tuns + ")"
+		return tr("系统代理 (", "System proxy (") + s.ProxyServer + tr(") + 虚拟网卡 (", ") + virtual adapter (") + tuns + ")"
 	}
-	return "未检测到系统代理或虚拟网卡"
+	return tr("未检测到系统代理或虚拟网卡", "No system proxy or virtual adapter found")
 }
