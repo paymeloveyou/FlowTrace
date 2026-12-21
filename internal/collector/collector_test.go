@@ -1175,7 +1175,7 @@ func waitStatus(t *testing.T, c *Collector, ok func(Status) bool) {
 // it, asked once when it is found; one no application is known for keeps
 // the name it gives itself.
 func TestLocalKernelCalledAfterItsApp(t *testing.T) {
-	party := &fake{key: `pipe:MihomoParty\mihomo-admin-LiHang-11936`}
+	party := &fake{key: `pipe:MihomoParty\mihomo-admin-alice-11936`}
 	bare := &fake{key: "tcp:127.0.0.1:9090"}
 	srcs := map[string]*fake{"party": party, "bare": bare}
 	var mu sync.Mutex

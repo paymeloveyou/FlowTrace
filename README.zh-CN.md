@@ -106,3 +106,7 @@ go run ./cmd/flowtrace-collect -kernel sing-box -addr 127.0.0.1:29091 -secret s 
 - [MyGo](https://github.com/egoist/mygo)：FlowTrace 所用的框架。
 - [Kubai Icons](assets/kubai)：图标，MIT 许可。
 - FlowTrace 读取其数据的内核：[mihomo](https://github.com/MetaCubeX/mihomo)、[sing-box](https://github.com/SagerNet/sing-box)、[Xray](https://github.com/XTLS/Xray-core) 和 [v2ray](https://github.com/v2fly/v2ray-core)。
+
+## 许可
+
+FlowTrace 基于 [MIT 许可证](LICENSE) 开源。
